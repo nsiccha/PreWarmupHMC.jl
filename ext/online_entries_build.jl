@@ -1,0 +1,929 @@
+# The resumable entries (online_entries.jl) compiled for a `Target` and a chart family (online_family.jl), with native
+# bindings: the model's Julia functions and the warm-up's methods prepared natively. `online_closed_bindings` gives
+# bindings that are ReactiveKernels kernels throughout, for a model written as graphs, from which the entries emit to
+# portable C++.
+
+using PreWarmupHMC: OnlineSettings, window_size, ONLINE_TARGET, ONLINE_GAIN, POOLED_STEP_GROWTH,
+                    POOLED_OWN_GAIN, ChartFamily, EffectChartFamily, Chart, chart_vector
+
+# The maps' outputs; a method with one output gives it bare (`resolved_kernel`), so the entries read `sits` and
+# `model_points` as values.
+const MAPS_OUTPUTS = (; model_rows = (:X, :GX, :LP), frame_rows = (:R, :F, :G), sits = :sits, model_points = :X)
+
+"""
+    OnlineMapMethods
+
+The chart's maps on many points (online_maps.jl) as methods for one target: `methods` compiled for four points (their
+resolved kernels take any number, for the closed bindings), and `prepared` the natively prepared methods by kind and
+number of points, compiled on first use (a natively prepared method takes inputs of its prototypes' sizes, its
+`data` excepted).
+"""
+struct OnlineMapMethods{T,B,M,D}
+    target::T
+    bindings::B
+    methods::M            # (; model_rows, frame_rows, sits, model_points), each (; method)
+    prepared::Dict{Tuple{Symbol,Int},Any}
+    data::D
+end
+
+# One map of the chart (`kind`) compiled for `N` points.
+function online_map_method(t::Target, bindings, kind::Symbol, N::Int, data::NamedTuple = NamedTuple())
+    J, p, d = length(t.effects), length(t.shared), dimension(t)
+    effects, shared, form = collect(Int, t.effects), collect(Int, t.shared), collect(Float64, t.form)
+    chart = (; cd = zeros(J), cbeta = zeros(J, p), crho = zeros(J), cm = zeros(p), cL = Matrix{Float64}(I, p, p))
+    # exemplars of every value a helper or a bound function computes: they give the layouts
+    M, NJ, v = zeros(N, d), zeros(N, J), zeros(N)
+    pr, theta, parts = (NJ, NJ, v), zeros(N, p), (NJ, NJ, NJ, NJ)
+    rowbind = (; prior_rows = bindings.prior_rows, pullback_rows = bindings.pullback_rows)
+    priorbind = (; prior_rows = bindings.prior_rows)
+    make(kernel, inputs, b, hints) = compile_state_transition(kernel, online_evaluate!, inputs; bindings = b, hints,
+                                                              outputs = MAPS_OUTPUTS[kind])
+    kind === :model_rows ? make(online_model_rows_point, (; RR = M, GR = M, FR = v, chart..., effects, shared, form, data),
+                                rowbind, (; Q = M, pr, theta, parts, X = M, GQ = M, cot = (NJ, NJ, NJ, v, zeros(N, p)),
+                                          pulled = M, GX = M, logvol = v)) :
+    kind === :frame_rows ? make(online_frame_rows_point, (; X = M, GX = M, LP = v, chart..., effects, shared, form, data),
+                                rowbind, (; pr, theta, rows = (NJ, NJ, NJ, NJ, v, zeros(N, p)), pulled = M, parts,
+                                          frame = (M, v, M))) :
+    kind === :sits ? make(online_sits_point, (; X = M, chart..., effects, shared, form, data), priorbind,
+                          (; pr, theta, parts, FROM = M, R = M, Q2 = M, pr2 = pr, theta2 = theta, parts2 = parts,
+                             BACK = M, sits = false)) :
+    kind === :model_points ? make(online_model_points_point, (; RR = M, chart..., effects, shared, form, data), priorbind,
+                                  (; Q = M, pr, theta, parts, X = M)) :
+    throw(ArgumentError("no map $kind"))
+end
+
+function online_map_methods(t::Target; bindings = online_bindings(t), data::NamedTuple = NamedTuple())
+    methods = NamedTuple{(:model_rows, :frame_rows, :sits, :model_points)}(
+        map(k -> (; method = online_map_method(t, bindings, k, 4, data)), (:model_rows, :frame_rows, :sits, :model_points)))
+    OnlineMapMethods(t, bindings, methods, Dict{Tuple{Symbol,Int},Any}(), data)
+end
+
+# The map `kind` prepared natively for `N` points.
+map_prepared(maps::OnlineMapMethods, kind::Symbol, N::Integer) =
+    get!(() -> prepare_with_data(online_map_method(maps.target, maps.bindings, kind, Int(N), maps.data)),
+         maps.prepared, (kind, Int(N)))
+
+# The NUTS segment's arguments, in the order the entries call `segment_model` and `segment_frame`.
+const SEGMENT_ARGUMENTS = (:variates, :position, :logdensity, :gradient, :step_size, :inverse_mass, :adaptation, :control,
+                           :n_transitions, :max_depth, :divergence_threshold)
+
+# The step-size search's arguments, in the order the entries call `search_model` and `search_frame`
+# (`nuts_step_size_search_inputs(search; cached = false)` of the `:prewarmuphmc` rule), and what they read of its result.
+const SEARCH_ARGUMENTS = (:normals, :position, :inverse_mass, :control, :settings, :initial_step_size,
+                          :acceptance_threshold, :max_iterations, :max_step_size, :min_step_size, :step_size_floor)
+const SEARCH_FOUND = (:step_size, :search_iterations)
+
+# ReactiveKernelMethods' step-size search with PreWarmupHMC's rule (Stan's heuristic, `first_step_size`) on `target`.
+online_search_method(target) = nuts_step_size_search_method(; value_and_gradient = target, rule = :prewarmuphmc)
+
+# The search's portable entry (`nuts_step_size_search_kernel`, for a target written as graphs) for positions of length
+# `d` and the chart record `fc`, without a cached log density and gradient: the search evaluates them at the start.
+function online_search_kernel(target, d, fc)
+    K = nuts_step_size_search_kernel(online_search_method(target); cached = false, normals = zeros(d),
+                                     position = zeros(d), control = fc, inverse_mass = ones(d), initial_step_size = 1.0)
+    K.have == SEARCH_ARGUMENTS || throw(ArgumentError(
+        "the entries call the step-size search with $(SEARCH_ARGUMENTS), but it takes $(K.have)"))
+    K
+end
+
+# The same search on a frame density's Julia function (`online_frame_function`), prepared natively (ReactiveKernelMethods'
+# native route: the method resolved with its workspace as locals): `(normals, position, inverse_mass, control vector,
+# settings, step, ...) -> (step_size, search_iterations)`, in the order of `SEARCH_ARGUMENTS`. `L`: the control's length.
+function online_native_search(t::Target, frame, L::Integer)
+    d = dimension(t)
+    m = online_search_method(online_joint_target(frame))
+    inputs = nuts_step_size_search_inputs(m; cached = false)
+    inputs == SEARCH_ARGUMENTS || throw(ArgumentError(
+        "the entries call the step-size search with $(SEARCH_ARGUMENTS), but it takes $(inputs)"))
+    program = resolve_method(m; valid = inputs, outputs = SEARCH_FOUND, locals = nuts_step_size_search_locals(m))
+    prototypes = nuts_step_size_search_prototypes(m; normals = zeros(d), position = zeros(d), control = zeros(L),
+                                                  inverse_mass = ones(d), initial_step_size = 1.0)
+    ws = prepare_julia(program, prototypes; gradient = :eval)
+    oracle!(gradient, q, control) = (v = frame(control, q); gradient .= v[2]; v[1])
+    (args...) -> (found = transition!(ws, (nothing, nothing), oracle!; inputs = args);
+                  (Float64(found[1]), Int(found[2])))
+end
+
+# A prepared method's outputs as a NamedTuple, the arrays copied out of its buffers; one output (a Symbol) bare.
+outputs_of(out, names::Tuple) = NamedTuple{names}(map(k -> (v = getproperty(out, k); v isa AbstractArray ? copy(v) : v), names))
+outputs_of(out, name::Symbol) = (v = getproperty(out, name); v isa AbstractArray ? copy(v) : v)
+# The same as a tuple, in the order of `names`: what a binding gives the entries.
+tuple_of(out, names::Tuple) = Tuple(outputs_of(out, names))
+
+"""
+    online_native_bindings(t, nuts, chart, steps; frame, L) -> NamedTuple
+
+The entries' bindings for a target given as Julia functions: the NUTS segment of `nuts` (a `SegmentOnlineNUTS`, the
+transition the plain loop takes with `OnlineSeeds`), ReactiveKernelMethods' step-size search, the frame density
+`frame` (`online_frame_function` of the chart family), the chart's bindings `chart` (`online_chart_bindings`) and the
+bookkeeping of `steps` (`online_step_methods`), all run natively. `L` is the control's length.
+"""
+function online_native_bindings(t::Target, nuts, chart, steps; frame, L::Integer)
+    trace(res) = Tuple(res[k] for k in SEGMENT_TRACE)
+    variates(seed, first, n, dim, D) = nuts_variates(seed, first, n, dim, D)
+    # the model's own coordinates take a control of zeros, a chart's frame the chart's control (`fc.control`)
+    segment_model(v, r, f, g, step, inverse_mass, adaptation, fc, n, D, threshold) =
+        trace(segment_tapes(nuts, v, r, f, g, step, zeros(L), n))
+    segment_frame(v, r, f, g, step, inverse_mass, adaptation, fc, n, D, threshold) =
+        trace(segment_tapes(nuts, v, r, f, g, step, fc.control, n))
+    search = online_native_search(t, frame, L)
+    search_model(p, r, inverse_mass, fc, settings, e, threshold, rounds, most, least, floor) =
+        search(p, r, inverse_mass, zeros(L), settings, e, threshold, rounds, most, least, floor)
+    search_frame(p, r, inverse_mass, fc, settings, e, threshold, rounds, most, least, floor) =
+        search(p, r, inverse_mass, fc.control, settings, e, threshold, rounds, most, least, floor)
+    vg_model(q, fc) = frame(zeros(L), q)[1:2]
+    vg_frame(q, fc) = frame(fc.control, q)[1:2]
+    book_segment(lp_now, acceptance, log_step, S, LP, now, in_since, evidence, keep, forget, band, bulk_band, target,
+                 gain, floor_log_step, learn_bulk) =
+        tuple_of(transition!(steps.segment_prepared; lp_now, acceptance, log_step, S, LP, now, in_since, evidence,
+                             keep, forget, band, bulk_band, target, gain, floor_log_step, learn_bulk), SEGMENT_OUTPUTS)
+    book_end(transitions, most, taken, loss, in_since, ring, losses, mark, since, flat_segments, flat_tol) =
+        tuple_of(transition!(steps.ending_prepared; transitions, most, taken, loss, in_since, ring, losses, mark,
+                             since, flat_segments, flat_tol), END_OUTPUTS)
+    book_pooled(ended, acceptance, step, count, metric_since, step_count, step_weight, inverse_step, log_step, step_lag,
+                step_since, own_reports, own_steps, own_metric_since, own_step_since, own_start, completed, own_step,
+                anchor, pool_settled, warming, arrived, own_gain, tolerance, target, growth) =
+        tuple_of(transition!(steps.pooled_prepared; ended, acceptance, step, count, metric_since, step_count,
+                             step_weight, inverse_step, log_step, step_lag, step_since, own_reports, own_steps,
+                             own_metric_since, own_step_since, own_start, completed, own_step, anchor, pool_settled,
+                             warming, arrived, own_gain, tolerance, target, growth), POOLED_OUTPUTS)
+    (; variates, segment_model, segment_frame, search_model, search_frame, vg_model, vg_frame, chart.model_rows,
+       chart.frame_rows, chart.sits, chart.model_points, chart.refit, book_segment, book_end, book_pooled)
+end
+
+"""
+    OnlineEntries
+
+The resumable entries for one target, number of chains and settings (see online_entries.jl): `start` (cold start),
+`carried` (carried-chart start), `draws` (a chart fitted from carried draws, for `carried`) and `step`, compiled with
+`bindings` and prepared natively (`start_prepared`, `carried_prepared`, `draws_prepared`, `step_prepared`); `inputs` are the step entry's inputs that stay the same on every call but the
+seeds, `state0` a state of the right shapes. With the model's `layout`, `entry_inputs` is the entry that gives a
+dataset's inputs from its runtime data (online_inputs.jl), compiled with `entry_inputs_bindings` and prepared natively
+(`entry_inputs_prepared`, by ReactiveKernels for data of any size); `nothing` without one.
+"""
+struct OnlineEntries{S,K,DR,T,SP,KP,DP,TP,B}
+    start::S
+    carried::K
+    draws::DR
+    step::T
+    start_prepared::SP
+    carried_prepared::KP
+    draws_prepared::DP
+    step_prepared::TP
+    bindings::B
+    start_inputs::NamedTuple
+    carried_inputs::NamedTuple
+    draws_inputs::NamedTuple
+    weigh::Any
+    weigh_prepared::Any
+    weigh_inputs::NamedTuple
+    result::Any
+    result_prepared::Any
+    result_inputs::NamedTuple
+    inputs::NamedTuple
+    reports0::NamedTuple
+    state0::NamedTuple
+    chains::Int
+    rows::Int
+    entry_inputs::Any
+    entry_inputs_prepared::Any
+    entry_inputs_bindings::Any
+    # with `groups = true`: the group, absorb and coordinate entries, prepared natively, and an
+    # exemplar of what a group leaves for the barrier; `nothing` without
+    groups::Any
+end
+
+# An exemplar of the state (`ONLINE_STATE`): its layout and cold-start defaults, for `d` coordinates, `C` chains,
+# `J` effects, `p` shared values, a window of `N` rows, `F` flat segments, a chart's control of `L` numbers and a
+# store of `K` kept draws a chain.
+function online_state_exemplar(d, C, J, p, N, F, L, K)
+    z, i, b, M = zeros(C), zeros(Int, C), fill(false, C), zeros(d, C)
+    (; phase = 0, R = M, F = z, G = M, X = M, LP = z, GX = M, log_step = z, next_t = i, control = zeros(L),
+       next_control = zeros(L), WX = zeros(N, d), WGX = zeros(N, d), WS = zeros(N), WLP = zeros(N), wnext = 0,
+       wfilled = 0, lp_now = fill(-Inf, C), in_since = -1.0, ring = zeros(F), losses = 0.0, mark = 0.0, since = -1.0,
+       learned = false, transitions = 0, segments = 0, learned_at = 0, n_nuts = 0, n_first_step = 0,
+       n_model_evaluations = 0, n_divergent = 0, n_kept_nuts = 0, step = z, pool_count = 0.0, metric_since = 0.0,
+       step_count = 0.0, step_weight = 0.0, inverse_step = 0.0, pool_log_step = 0.0, step_lag = 0.0, step_since = 0.0,
+       own_reports = z, own_steps = z, own_metric_since = z, own_step_since = z, own_start = z, completed = z,
+       own_step = z, anchor = 0.0, pool_settled = false, warming = ones(C), pool_change = NaN, pool_error = NaN,
+       settled_pooled = z,
+       start = i, PR = M, PF = z, PG = M, Pacc = z, Pn = i, Pdiv = b, ended_round = i, kept = i, records = 0,
+       first_batch = true, rounds = 0, pool_round = 0, counted = b, cut = 0, status = 0, KS = zeros(d, K * C),
+       kstored = i, kstride = 1, look_mark = 0.0, ess_bulk = NaN, ess_tail = NaN, rhat = NaN, stopped = false)
+end
+
+# An exemplar of the reports (`ONLINE_REPORTS`), for `d` coordinates and a kept draws' buffer of `B`.
+online_reports_exemplar(d, B) =
+    (; finished = false, progress = 0.0, learning = 0.0, trace = fill(NaN, length(ONLINE_TRACE_FIELDS)), kept_count = 0,
+       kept_X = zeros(d, B), kept_chain = zeros(Int, B), kept_round = zeros(Int, B), kept_acc = zeros(B),
+       kept_steps = zeros(Int, B), kept_div = fill(false, B), look_row = fill(NaN, 8))
+
+# Exemplars of every value a helper or a binding computes in the entries, by the name the entries hold it under:
+# they give the layouts (ReactiveKernelMethods infers none through a call). `fc` is the record of
+# `online_frame_control`, `L` the chart's control's length, `n` the transitions of a segment, `D` the depth limit, `B`
+# the kept draws' buffer, `K` the store's kept draws a chain.
+# The daily update's weighing (online_daily.jl): the window's `N` rows as the exemplar's number of carried draws.
+weigh_hints(d, N) =
+    (; X = zeros(d, N), lw0 = zeros(N), lp0 = zeros(N), lp1 = zeros(N), ncarried = 0, ess_prev = 0.0, u = 0.0,
+     carried = 0, lr = zeros(N), smoothed = (zeros(N), 0.0), lw_s = zeros(N), khat = 0.0, prior = zeros(N),
+     share = 0.0, ess_raw = 0.0, gated = false, ess_carried = 0.0, enough = false,
+     pruned = (zeros(N), 0, 0.0), lw = zeros(N), kept = 0, dropped_weight = 0.0, m = 0, count = zeros(N),
+     moments = (zeros(d), zeros(d)), mean_c = zeros(d), sd_c = zeros(d))
+
+# The weighing entry alone, for `d` model coordinates and up to `N` carried draws (as `online_entries` builds it, and for
+# a host that weighs without the sampler's entries): `(; weigh, weigh_prepared, weigh_inputs, rows)`, which
+# `daily_weigh` takes in place of the entries.
+function weigh_entry(d::Integer, N::Integer, ess_target::Real; prepare::Bool = true)
+    daily = PreWarmupHMC.DailySettings()
+    weigh_inputs = (; X = zeros(d, N), lw0 = zeros(N), lp0 = zeros(N), lp1 = zeros(N), ncarried = N, ess_prev = 0.0,
+                    u = 0.5, ess_target = Float64(ess_target), k_gate = daily.k_gate, gate_share = daily.gate_share,
+                    prune = daily.prune, chart_rows = daily.chart_rows)
+    weigh = compile_state_transition(online_weigh_phase, online_daily_weigh!, weigh_inputs; hints = weigh_hints(d, N),
+                                     outputs = DAILY_WEIGH_OUTPUTS)
+    (; weigh, weigh_prepared = prepare ? prepare_julia(weigh) : nothing, weigh_inputs, rows = Int(N))
+end
+
+function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc)
+    v = zeros(d)
+    tapes(k, depth) = (zeros(d, k), fill(false, depth, k), zeros((1 << depth) - 1, k), zeros(depth, k))
+    seg(k) = (zeros(d, k), zeros(d, k), zeros(k), zeros(k), zeros(Int, k), zeros(Int, k), fill(false, k))
+    refitted = (zeros(L), zeros(7))
+    nC, bC, bn = n * C, fill(false, C), fill(false, n * C)
+    frame(k) = (zeros(k, d), zeros(k), zeros(k, d))
+    start = merge(online_state_exemplar(d, C, J, p, N, F, L, K), online_reports_exemplar(d, B),
+                  (; starts = zeros(d, C), C = 0, dim = 0, fc, x0c = v, at = (0.0, v), chains_checked = 0))
+    carried = merge(start,
+                    (; carried_control = zeros(L), carried_log_step = zeros(C), valid = false, cfc = fc,
+                       XT = zeros(C, d), csits = false, GXT = zeros(C, d), cinto = frame(C),
+                       cand_R = zeros(d, C), cand_F = zeros(C), cand_G = zeros(d, C)))
+    # a chart from carried draws: the window's `N` rows as the exemplar's number of draws
+    draws = (; D = zeros(d, N), GD = zeros(d, N), logw = zeros(N), ndraws = 0, w = zeros(N), used = 0, X0 = zeros(d, C),
+             control = zeros(L), numbers = zeros(7), previous = fc, DX = zeros(N, d), DG = zeros(N, d), fit = refitted)
+    # the day's result (online_daily.jl): the window's `N` columns, the step's store of `K` draws a chain
+    result = (; X = zeros(d, N), lw = zeros(N), lpc = zeros(N), ncarried = 0, ess_c = 0.0, KS = zeros(d, K * C),
+              kstride = 0, counted = fill(false, C), cut = 0, ess_f = 0.0, carried = 0,
+              got = (zeros(d, N), zeros(N), zeros(N), 0, 0, 0, 0.0), X_next = zeros(d, N), lw_next = zeros(N),
+              lp_next = zeros(N), n_next = 0, fresh = 0, fresh_wanted = 0, ess_next = 0.0)
+    step = (; inverse_mass = v, adaptation = online_fixed_adaptation(1.0),
+        # search!
+        dim = 0, C = 0, charted = false, fc, single_count = 0, no_depth = 0, longest = 0, e = 0.0, seed_c = Int64(0),
+        first_c = 0, normals = tapes(1, 0), new_next_t = 0, p0 = v, r0 = v, search_rounds = 0, search_max = 0.0,
+        search_min = 0.0, search_floor = 0.0, search_settings = online_search_settings(0.8), found = (0.0, 0),
+        tries = 0, new_log_step = 0.0,
+        # learn!
+        n = 0, threshold = 0.0, acceptance = zeros(C), steps_taken = zeros(Int, C), divergent = 0,
+        NX = zeros(nC, d), NGX = zeros(nC, d), NLP = zeros(nC), tapes = tapes(n, D), rc = v, f_c = 0.0, gc = v,
+        step_c = 0.0, seg = seg(n), SP = zeros(d, n), SG = zeros(d, n), SL = zeros(n), SA = zeros(n),
+        SN = zeros(Int, n), SD = fill(false, n), total = 0.0, taken_steps = 0, a = 0.0, new_R = v, new_F = 0.0,
+        new_G = v, SPT = zeros(n, d), SGT = zeros(n, d), mapped = (zeros(n, d), zeros(n, d), zeros(n)),
+        RX = zeros(n, d), RGX = zeros(n, d), RLP = zeros(n), first_row = 0, new_X = v, new_GX = v, new_LP = 0.0,
+        new_lp_now = 0.0, edge = 0.0, t_now = 0.0,
+        pushed = (zeros(N, d), zeros(N, d), zeros(N), zeros(N), 0, 0, bn), use = bn, evidence = true,
+        book = (0.0, bC, bC, false, 0.0, zeros(N), zeros(C)), arrived = bC, inside = bC, most = false, first_in = 0.0,
+        w = zeros(N), next_log_step = zeros(C), watched = bn, learn_edge = 0.0,
+        row = zeros(length(ONLINE_TRACE_FIELDS)), taken = false,
+        found_anew = false, new_effect = 0.0, new_population = 0.0, previous = fc, fit = refitted,
+        new_control = zeros(L), nfc = fc, XT = zeros(C, d),
+        GXT = zeros(C, d), into = frame(C), fresh = frame(nC), losses_new = (0.0, 0.0), again = bC, searched = 0,
+        loss_now = 0.0, flat = 0.0, ending = (0.0, zeros(F), 0.0, 0.0, 0.0, false), learning_over = false,
+        # begin!
+        single = tapes(1, D), single_out = seg(1), new_PR = v, new_PF = 0.0, new_PG = v, new_Pacc = 0.0, new_Pn = 0,
+        new_Pdiv = false,
+        # stream_start!, stream!, step!
+        N = 0, bad_step = bC, buf = 0, kept_F = zeros(B), kept_G = zeros(d, B),
+        pool = (zeros(C), 0.0, zeros(C), 0.0), first_round = 0, yielded = false, lowest = 0, next_batch = 0,
+        now_round = 0, next_round = 0, was_warming = zeros(C), done = bC, ended = bC, ended_mask = zeros(C),
+        ended_acc = zeros(C), in_bulk_now = zeros(C),
+        pooled = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, zeros(C), zeros(C), zeros(C), zeros(C), zeros(C), zeros(C),
+                  zeros(C), 0.0, false, zeros(C), 0.0, 0.0, false, zeros(C)),
+        nobody_arrived = zeros(C), was_settled = false, nobody_done = bC, before = zeros(C), after_round = 0,
+        got = 0, new_kept_X = v, new_kept_F = 0.0, new_kept_G = v, new_kept_acc = 0.0, new_kept_steps = 0,
+        new_kept_div = false, new_kept = 0, new_step = 0.0, warm_over = false, at_batch = false,
+        k_padded_R = zeros(d, B), k_padded_G = zeros(d, B), k_padded_F = zeros(B), KT = zeros(B, d), KGT = zeros(B, d),
+        kmapped = (zeros(B, d), zeros(B, d), zeros(B)), KMX = zeros(B, d), KMGX = zeros(B, d), KMLP = zeros(B),
+        KMXT = zeros(d, B), kstamp = 0.0, kpushed = (zeros(N, d), zeros(N, d), zeros(N), zeros(N), 0, 0),
+        firsts = (0, 0.0), which = (bC, 0, 0.0), ffc = fc, RT = zeros(C, d), fpoints = zeros(C, d), kw = zeros(N),
+        kprev = fc, kfit = refitted, knew = zeros(L), knfc = fc, FXT = zeros(C, d), ktaken = false, everyone = bC,
+        # the store and the look (online_ess.jl)
+        stored_now = (zeros(d, K * C), zeros(Int, C), 0), due = (false, 0.0), reached = false, lwhich = (bC, 0, 0.0),
+        lcounted = bC, lcut = 0, lstored = 0, diag = (0.0, 0.0, 0.0, false),
+        rhat_all = 0.0, awhich = (bC, 0), acounted = bC, acut = 0, astored = 0, adiag = (0.0, 0.0, 0.0, false),
+        afinite = false, gradients = 0.0, z_agree = 0.0, need = 0.0, agreement = (0.0, false), z_cut = 0.0, reached_b = false,
+        # chains in groups: a segment's chains and divergences, a group's stretch of the stream, the
+        # coordinator's replay and merge, the absorb entry's widths
+        mine = bC, chain_div = 0, seg_div = zeros(Int, C), none = 0, slot = 0, acc_c = 0.0, acc_r = 0.0, step_r = 0.0,
+        raw = 0.0, own_c = 0.0, own_now = 0.0, new_w = 0, new_n = 0, at = (zeros(C), zeros(C), zeros(C), false),
+        step_at = zeros(C), order_count = (zeros(Int, B), 0), order = zeros(Int, B), all_ran = false, one = 0, W = 0,
+        span = 0, r = 0,
+        # every point: its chain count, checked
+        chains_checked = 0)
+    # each point takes the hints of its locals: a name it holds as a parameter takes its input's layout
+    hints_for(params) = NamedTuple(k => v for (k, v) in pairs(step) if !(k in params))
+    (; start, carried, draws, result, step = hints_for(STEP_PARAMS), group = hints_for(GROUP_PARAMS),
+     coord = hints_for(COORD_PARAMS), absorb = (; chains_checked = 0, one = 0, n = 0, W = 0))
+end
+
+# An exemplar of what a group leaves for the barrier (`GROUP_OUT`), for `d` coordinates, `C` chains, segments of `n`
+# transitions and batches of `W` rounds.
+online_group_out_exemplar(d, C, n, W) =
+    (; NX = zeros(n * C, d), NGX = zeros(n * C, d), NLP = zeros(n * C), acceptance = zeros(C),
+       steps_taken = zeros(Int, C), seg_div = zeros(Int, C), r_round = zeros(Int, W * C), r_acc = zeros(W * C),
+       r_step = zeros(W * C), r_n = zeros(Int, C), g_X = zeros(d, W * C), g_F = zeros(W * C), g_G = zeros(d, W * C),
+       g_round = zeros(Int, W * C), g_acc = zeros(W * C), g_steps = zeros(Int, W * C), g_div = fill(false, W * C),
+       g_n = zeros(Int, C), w_div = zeros(Int, C), ran = fill(false, C))
+
+# Layout-only `Target` for compiling closed bindings / entries from a model record carrying `(names, effects, form)`
+# without triggering native Enzyme preparation on a full `Target(built, plan; cells)`.
+function layout_only_target(model::NamedTuple)
+    uncalled(args...) = error("layout-only target carries no native closures; pass closed bindings")
+    Target(model.names, model.effects, model.form, uncalled, uncalled, uncalled;
+           coupled = get(model, :coupled, falses(length(model.effects))))
+end
+
+function PreWarmupHMC.online_entries(t::Target; chains::Integer, settings::OnlineSettings = PreWarmupHMC.default_settings(t; chains),
+                                     max_depth::Integer = settings.max_depth, rows::Integer = window_size(settings),
+                                     family::ChartFamily = PreWarmupHMC.default_family(t), nuts = nothing,
+                                     bindings = nothing, data::NamedTuple = NamedTuple(), layout = nothing,
+                                     prepare::Bool = true, groups::Bool = false)
+    settings.ending === :evidence || throw(ArgumentError("the entries run the warm-up with ending = :evidence"))
+    settings.learn in (:bulk, :band) || throw(ArgumentError("settings.learn is $(repr(settings.learn)); :bulk or :band"))
+    settings.ess > 0 || throw(ArgumentError("the stream ends when the bulk and tail ESS reach settings.ess > 0"))
+    settings.look > 0 || throw(ArgumentError("the stream looks every settings.look > 0 kept draws of the median chain"))
+    K = Int(settings.capacity)
+    (K >= 16 && iseven(K)) ||
+        throw(ArgumentError("the store holds settings.capacity kept draws a chain, an even number of at least 16"))
+    C, N, F = Int(chains), Int(rows), Int(settings.flat_segments)
+    # a thinned store holds at least half its capacity a chain: fewer draws than the ESS asked for could never show it
+    C * K >= 2 * settings.ess || throw(ArgumentError("$C chains of at most $K stored kept draws cannot show an ESS of " *
+                                                     "$(settings.ess): raise settings.capacity"))
+    J, p, d = length(t.effects), length(t.shared), dimension(t)
+    effects, shared, form = collect(Int, t.effects), collect(Int, t.shared), collect(Float64, t.form)
+    sized = online_inputs_record(effects, shared, form, family, settings)
+    default_control = sized.default_control
+    L = length(default_control)
+    if bindings === nothing
+        nuts = nuts === nothing ? PreWarmupHMC.segment_online_nuts(t; max_depth, family) : nuts
+        nuts isa SegmentOnlineNUTS && nuts.control_length != L && throw(ArgumentError(
+            "`nuts` runs on a chart control of $(nuts.control_length) numbers, but $(family)'s is $L: build it with " *
+            "segment_online_nuts(t; family) for the same family"))
+        chart = online_chart_bindings(t, family; rows = N, settings, data)
+        steps = PreWarmupHMC.online_step_methods(d, C, N; settings)
+        bindings = online_native_bindings(t, nuts, chart, steps; frame = online_frame_function(t, family), L)
+    end
+    # the kept draws of a call: up to one a chain in every round of a batch, since the stream yields only at its barriers
+    buffer = C * Int(settings.rounds_per_batch)
+    fc = online_frame_control(default_control, effects, shared, form, data)
+    hints = entry_hints(d, C, J, p, N, F, L, Int(settings.segment), Int(max_depth), buffer, K, fc)
+    start_inputs = (; X0 = zeros(d, C), rows = N, default_control, effects, shared, form, flat_segments = F,
+                    trace_length = length(ONLINE_TRACE_FIELDS), buffer, capacity = K, data)
+    start = compile_state_transition(online_start_phase, online_start!, start_inputs;
+                                     bindings = (; vg_model = bindings.vg_model), hints = hints.start,
+                                     outputs = (ONLINE_STATE..., ONLINE_REPORTS...))
+    if prepare
+        start_prepared = prepare_with_data(start)
+        start0 = transition!(start_prepared; X0 = zeros(d, C), data)
+        state0, reports0 = outputs_of(start0, ONLINE_STATE), outputs_of(start0, ONLINE_REPORTS)
+    else
+        start_prepared = nothing
+        state0 = online_state_exemplar(d, C, J, p, N, F, L, K)
+        reports0 = online_reports_exemplar(d, buffer)
+    end
+    carried_inputs = (; X0 = zeros(d, C), control = zeros(L), log_step = zeros(C), rows = N, default_control, effects,
+                      shared, form, flat_segments = F, trace_length = length(ONLINE_TRACE_FIELDS), buffer, capacity = K,
+                      data)
+    carried_bindings = (; vg_model = bindings.vg_model, frame_rows = bindings.frame_rows, sits = bindings.sits)
+    carried = compile_state_transition(online_carried_phase, online_carried_start!, carried_inputs;
+                                       bindings = carried_bindings, hints = hints.carried,
+                                       outputs = (ONLINE_STATE..., ONLINE_REPORTS...))
+    carried_prepared = prepare ? prepare_with_data(carried) : nothing
+    draws_inputs = (; D = zeros(d, N), GD = zeros(d, N), logw = zeros(N), ndraws = N, chains = C, default_control,
+                    effects, shared, form, sized.min_rows, levels = Int(settings.levels), data)
+    draws = compile_state_transition(online_draws_phase, online_draws_fit!, draws_inputs;
+                                     bindings = (; refit = bindings.refit), hints = hints.draws,
+                                     outputs = (:control, :X0, :numbers, :used))
+    draws_prepared = prepare ? prepare_with_data(draws) : nothing
+    (; weigh, weigh_prepared, weigh_inputs) = weigh_entry(d, N, settings.ess; prepare)
+    result_inputs = (; X = zeros(d, N), lw = fill(-Inf, N), lpc = zeros(N), ncarried = 0, ess_c = 0.0,
+                     KS = zeros(d, K * C), kstride = 1, counted = fill(false, C), cut = 0, ess_f = 0.0)
+    result = compile_state_transition(online_result_phase, online_daily_result!, result_inputs; hints = hints.result,
+                                      outputs = DAILY_RESULT_OUTPUTS)
+    result_prepared = prepare ? prepare_julia(result) : nothing
+    inputs = (; n_seg = Int(settings.segment), max_depth = Int(max_depth), effects, shared, form, default_control,
+              sized.band, sized.bulk_band,
+              learn_bulk = settings.learn === :bulk, keep = Float64(settings.keep),
+              forget = Float64(settings.forget), target = PreWarmupHMC.online_target(settings.target), gain = ONLINE_GAIN,
+              floor_log_step = log(1e-290), flat_segments = F, flat_tol = Float64(settings.flat_tol),
+              cap = Int(settings.cap), sized.min_rows, levels = Int(settings.levels),
+              tolerance = Float64(settings.tolerance),
+              growth = POOLED_STEP_GROWTH, own_gain = POOLED_OWN_GAIN, ess_target = Float64(settings.ess),
+              rhat_below = Float64(settings.rhat), look_every = Float64(settings.look),
+              rounds_per_batch = Int(settings.rounds_per_batch), buffer, sized.log_first_step,
+              ess_carried = 0.0, mean_c = zeros(d), sd_c = ones(d), agree = PreWarmupHMC.DailySettings().agree,
+              stop = false, data)
+    step_inputs = merge((; seeds = collect(Int64, 1:C)), inputs, state0, reports0)
+    step = compile_state_transition(online_step_point, :step!, step_inputs; bindings,
+                                    hints = hints.step,
+                                    outputs = (ONLINE_STATE..., ONLINE_REPORTS...))
+    step_prepared = prepare ? prepare_with_data(step) : nothing
+    grouped = groups ? online_group_entries(step_inputs, state0, bindings, hints, d, C, Int(settings.segment),
+                                            Int(settings.rounds_per_batch); prepare) : nothing
+    entry_inputs, entry_inputs_bindings, entry_inputs_prepared = nothing, nothing, nothing
+    if layout !== nothing
+        entry_inputs, entry_inputs_bindings = online_inputs_entry(layout, family, settings, data)
+        if prepare
+            entry_inputs_prepared = online_inputs_prepared(entry_inputs, entry_inputs_bindings)
+            got = Base.invokelatest(entry_inputs_prepared, data, Float64(settings.bulk))
+            all(k -> isequal(got[k], sized[k]), ONLINE_INPUTS) || throw(ArgumentError(
+                "the model's `layout` on the exemplar data gives $(NamedTuple{ONLINE_INPUTS}(got)), but the target's " *
+                "inputs are $sized"))
+        end
+    end
+    OnlineEntries(start, carried, draws, step, start_prepared, carried_prepared, draws_prepared, step_prepared, bindings,
+                  start_inputs, carried_inputs, draws_inputs, weigh, weigh_prepared, weigh_inputs, result,
+                  result_prepared, result_inputs, inputs, reports0, state0, C, N, entry_inputs, entry_inputs_prepared,
+                  entry_inputs_bindings, grouped)
+end
+
+# The group, absorb and coordinate entries, from the step's inputs and its start state's layout.
+function online_group_entries(step_inputs, state0, bindings, hints, d, C, n, W; prepare::Bool)
+    out0 = online_group_out_exemplar(d, C, n, W)
+    group_inputs = merge(NamedTuple{GROUP_FIXED}(map(k -> k === :mine ? fill(true, C) : step_inputs[k], GROUP_FIXED)),
+                         NamedTuple{GROUP_CHAINS}(map(k -> state0[k], GROUP_CHAINS)), out0)
+    group = compile_state_transition(online_group_point, :group!, group_inputs;
+                                     bindings = NamedTuple{GROUP_BINDINGS}(map(k -> bindings[k], GROUP_BINDINGS)),
+                                     hints = hints.group, outputs = (GROUP_CHAINS..., GROUP_OUT...))
+    record0 = merge(state0, out0)
+    fields = NamedTuple{ABSORB_FIELDS}(map(k -> record0[k], ABSORB_FIELDS))
+    absorb_inputs = merge((; mine = fill(true, C), n_seg = n, rounds_per_batch = W), fields,
+                          NamedTuple{map(online_absorbed, ABSORB_FIELDS)}(values(fields)))
+    absorb = compile_state_transition(online_absorb_point, :absorb!, absorb_inputs; hints = hints.absorb,
+                                      outputs = ABSORB_FIELDS)
+    coordinate = compile_state_transition(online_coord_point, :coordinate!, merge(step_inputs, out0); bindings,
+                                          hints = hints.coord, outputs = (ONLINE_STATE..., :ran, ONLINE_REPORTS...))
+    # The group and coordinate entries read the model's `data`, which `prepare_with_data` declares the same for every
+    # call of a run (so one preparation runs any dataset of the model, as `online_step`'s does); absorb reads none.
+    (; group, absorb, coordinate, group_prepared = prepare ? prepare_with_data(group) : nothing,
+     absorb_prepared = prepare ? prepare_julia(absorb) : nothing,
+     coordinate_prepared = prepare ? prepare_with_data(coordinate) : nothing, out0, group_inputs, absorb_inputs)
+end
+
+function PreWarmupHMC.online_entries(model::NamedTuple; chains::Integer,
+                                     settings::OnlineSettings = PreWarmupHMC.default_settings(model; chains),
+                                     max_depth::Integer = settings.max_depth, rows::Integer = window_size(settings),
+                                     family::ChartFamily = PreWarmupHMC.default_family(model), bindings = nothing,
+                                     data::NamedTuple = get(model, :data, NamedTuple()), prepare::Bool = true,
+                                     groups::Bool = false)
+    t = layout_only_target(model)
+    closed = bindings === nothing ?
+        PreWarmupHMC.online_closed_bindings(t, model; chains, settings, max_depth, rows, family, data) : bindings
+    PreWarmupHMC.online_entries(t; chains, settings, max_depth, rows, family, bindings = closed, data,
+                                layout = get(model, :layout, nothing), prepare, groups)
+end
+
+"""
+    online_start(E, X0; data = E.start_inputs.data) -> state
+
+The start entry: every chain's log density and gradient at its starting point (columns of `X0`, model coordinates)
+under `data`, and the rest of the state empty.
+"""
+function PreWarmupHMC.online_start(E::OnlineEntries, X0::AbstractMatrix; data::NamedTuple = E.start_inputs.data)
+    E.start_prepared === nothing && throw(ArgumentError(
+        "these entries were built with `prepare = false` (for emission only); rebuild with `prepare = true` to run natively"))
+    outputs_of(transition!(E.start_prepared; X0 = collect(Float64, X0), data), (ONLINE_STATE..., ONLINE_REPORTS...))
+end
+
+"""
+    carried_start(E, X0, control, log_step = fill(NaN, E.chains); data = E.carried_inputs.data) -> state
+    carried_start(E, X0, chart, log_step = fill(NaN, E.chains); data = E.carried_inputs.data) -> state
+
+The carried start entry: validates `control` (or `Chart`, or `nothing` for fallback) on `X0` under `data`, maps the
+chains into the carried frame without extra model gradients, and returns a `phase = 2` state ready for
+[`online_step`](@ref) (or falls back cleanly to the cold `phase = 0` state on any failure).
+"""
+function PreWarmupHMC.carried_start(E::OnlineEntries, X0::AbstractMatrix, control::AbstractVector,
+                                    log_step::AbstractVector = fill(NaN, E.chains);
+                                    data::NamedTuple = E.carried_inputs.data)
+    E.carried_prepared === nothing && throw(ArgumentError(
+        "these entries were built with `prepare = false` (for emission only); rebuild with `prepare = true` to run natively"))
+    # The emitted entry starts cold from a control of another length; natively its prepared shape cannot take one.
+    L = length(E.carried_inputs.control)
+    length(control) == L || throw(DimensionMismatch(
+        "a carried control of $(length(control)) numbers, but these entries' chart takes $L: a chart for a model of " *
+        "another dimension does not fit this one. Fit this model's chart from the carried draws (`draws_start`), or " *
+        "pass `nothing` to start cold"))
+    outputs_of(transition!(E.carried_prepared; X0 = collect(Float64, X0), control = collect(Float64, control),
+                           log_step = collect(Float64, log_step), data),
+               (ONLINE_STATE..., ONLINE_REPORTS...))
+end
+PreWarmupHMC.carried_start(E::OnlineEntries, X0::AbstractMatrix, control::AbstractVector, log_step::Real;
+                           data::NamedTuple = E.carried_inputs.data) =
+    PreWarmupHMC.carried_start(E, X0, control, fill(Float64(log_step), E.chains); data)
+function PreWarmupHMC.carried_start(E::OnlineEntries, X0::AbstractMatrix, chart::Chart, log_step = fill(NaN, E.chains);
+                                    data::NamedTuple = E.carried_inputs.data)
+    control = vcat(1.0, chart_vector(chart))
+    length(control) == length(E.carried_inputs.control) || throw(ArgumentError(
+        "a `Chart` is the effects chart's (`EffectChartFamily`); these entries take a control of " *
+        "$(length(E.carried_inputs.control)) numbers"))
+    PreWarmupHMC.carried_start(E, X0, control, log_step; data)
+end
+PreWarmupHMC.carried_start(E::OnlineEntries, X0::AbstractMatrix, ::Nothing, log_step = fill(NaN, E.chains);
+                           data::NamedTuple = E.carried_inputs.data) =
+    PreWarmupHMC.carried_start(E, X0, zeros(length(E.carried_inputs.control)), log_step; data)
+
+function PreWarmupHMC.draws_chart(E::OnlineEntries, D::AbstractMatrix, GD::AbstractMatrix,
+                                  logw::AbstractVector = zeros(size(D, 2));
+                                  data::NamedTuple = E.draws_inputs.data)
+    E.draws_prepared === nothing && throw(ArgumentError(
+        "these entries were built with `prepare = false` (for emission only); rebuild with `prepare = true` to run natively"))
+    size(GD) == size(D) || throw(DimensionMismatch("the gradients GD are $(size(GD)), the draws D $(size(D))"))
+    length(logw) == size(D, 2) || throw(DimensionMismatch("$(length(logw)) log weights for $(size(D, 2)) draws"))
+    d, M, N = size(E.draws_inputs.D, 1), size(D, 2), E.rows
+    size(D, 1) == d || throw(DimensionMismatch("the draws have $(size(D, 1)) coordinates, the model $d"))
+    M > 0 || throw(ArgumentError("no draws to fit a chart from or to start chains at"))
+    M <= N || throw(ArgumentError("$M draws, but the draws entry takes at most the learning window's $N rows: pass a " *
+                                  "subset, for instance the columns `round.(Int, range(1, $M; length = $N))`"))
+    # the window's shape: the draws first, then padding that weighs 0
+    Dp, GDp, lw = zeros(d, N), zeros(d, N), zeros(N)
+    Dp[:, 1:M] .= D
+    GDp[:, 1:M] .= GD
+    lw[1:M] .= logw
+    outputs_of(transition!(E.draws_prepared; D = Dp, GD = GDp, logw = lw, ndraws = M, data),
+               (:control, :X0, :numbers, :used))
+end
+
+function PreWarmupHMC.daily_weigh(E::Union{OnlineEntries,NamedTuple}, X::AbstractMatrix, lw0::AbstractVector,
+                                   lp0::AbstractVector,
+                                   lp1::AbstractVector; ess_prev::Real, u::Real = 0.5,
+                                   daily::PreWarmupHMC.DailySettings = PreWarmupHMC.DailySettings(),
+                                   ess_target::Real = E.weigh_inputs.ess_target)
+    E.weigh_prepared === nothing && throw(ArgumentError(
+        "these entries were built with `prepare = false` (for emission only); rebuild with `prepare = true` to run natively"))
+    d, M, N = size(E.weigh_inputs.X, 1), size(X, 2), E.rows
+    size(X, 1) == d || throw(DimensionMismatch("the carried draws have $(size(X, 1)) coordinates, the model $d"))
+    length(lw0) == length(lp0) == length(lp1) == M || throw(DimensionMismatch(
+        "$M carried draws, but $(length(lw0)) log weights, $(length(lp0)) values of lp0 and $(length(lp1)) of lp1"))
+    M > 0 || throw(ArgumentError("no carried draws to weigh"))
+    M <= N || throw(ArgumentError("$M carried draws, but the weighing entry takes at most the learning window's $N " *
+                                  "rows: carry fewer (the result's pruning and thinning keep about 2 ESS fresh draws)"))
+    0 <= u < 1 || throw(ArgumentError("the resampling offset u is $u; it is in [0, 1)"))
+    # the window's shape: the carried draws first, then padding the entry ignores
+    Xp, a, b, c = zeros(d, N), zeros(N), zeros(N), zeros(N)
+    Xp[:, 1:M] .= X
+    a[1:M] .= lw0
+    b[1:M] .= lp0
+    c[1:M] .= lp1
+    out = outputs_of(transition!(E.weigh_prepared; X = Xp, lw0 = a, lp0 = b, lp1 = c, ncarried = M,
+                                 ess_prev = Float64(ess_prev), u = Float64(u), ess_target = Float64(ess_target),
+                                 daily.k_gate, daily.gate_share, daily.prune, daily.chart_rows), DAILY_WEIGH_OUTPUTS)
+    merge(out, (; lw = out.lw[1:M], count = out.count[1:M]))
+end
+
+function PreWarmupHMC.daily_result(E::OnlineEntries, X::AbstractMatrix, lp1::AbstractVector, weighed::NamedTuple,
+                                    state::Union{NamedTuple,Nothing} = nothing)
+    E.result_prepared === nothing && throw(ArgumentError(
+        "these entries were built with `prepare = false` (for emission only); rebuild with `prepare = true` to run natively"))
+    d, M, N = size(E.result_inputs.X, 1), size(X, 2), E.rows
+    size(X, 1) == d || throw(DimensionMismatch("the carried draws have $(size(X, 1)) coordinates, the model $d"))
+    length(lp1) == length(weighed.lw) == M || throw(DimensionMismatch(
+        "$M carried draws, but $(length(lp1)) values of lp1 and $(length(weighed.lw)) weights from the weighing"))
+    M <= N || throw(ArgumentError("$M carried draws, but the result entry takes at most the window's $N rows"))
+    state === nothing && !weighed.enough && throw(ArgumentError(
+        "the carried draws count for $(weighed.ess_carried) of the target ESS$(weighed.gated ? " (gated)" : ""): run the " *
+        "step entry to the shortfall and pass its final state"))
+    Xp, lw, lpc = zeros(d, N), fill(-Inf, N), zeros(N)
+    Xp[:, 1:M] .= X
+    lw[1:M] .= weighed.lw
+    lpc[1:M] .= lp1
+    fresh = state === nothing ?
+        (; KS = E.result_inputs.KS, kstride = 1, counted = E.result_inputs.counted, cut = 0, ess_f = 0.0) :
+        (; KS = state.KS, kstride = Int(state.kstride), counted = collect(Bool, state.counted), cut = Int(state.cut),
+           ess_f = (b = Float64(state.ess_bulk); t = Float64(state.ess_tail);
+                    isfinite(b) && isfinite(t) ? min(b, t) : throw(ArgumentError(
+                        "the fresh run's last look has bulk ESS $b and tail ESS $t; it ended before a look at kept draws"))))
+    out = outputs_of(transition!(E.result_prepared; X = Xp, lw, lpc, ncarried = M,
+                                 ess_c = Float64(weighed.ess_carried), fresh...), DAILY_RESULT_OUTPUTS)
+    n = out.n_next
+    sampling = state === nothing ? 0 : online_finished_gradients(state)
+    # a day the carried draws are enough fits no chart: its rows cost no gradient
+    cost = (; weighing_evaluations = M, chart_gradients = state === nothing ? 0 : count(>(0), weighed.count),
+            sampling_gradients = sampling)
+    (; X = out.X_next[:, 1:n], lw = out.lw_next[1:n], lp = out.lp_next[1:n], ess = out.ess_next, fresh = out.fresh,
+     fresh_wanted = out.fresh_wanted, cost)
+end
+
+function PreWarmupHMC.draws_start(E::OnlineEntries, D::AbstractMatrix, GD::AbstractMatrix,
+                                  logw::AbstractVector = zeros(size(D, 2));
+                                  log_step = fill(NaN, E.chains), data::NamedTuple = E.draws_inputs.data)
+    fit = PreWarmupHMC.draws_chart(E, D, GD, logw; data)
+    PreWarmupHMC.carried_start(E, fit.X0, fit.control, log_step; data)
+end
+
+"""
+    online_step(E, seeds, state; stop = false, data = E.inputs.data) -> (state, reports)
+
+The step entry: from `state` to the next report point, with the chains' `seeds` and runtime model `data`.
+"""
+function PreWarmupHMC.online_step(E::OnlineEntries, seeds::AbstractVector{<:Integer}, state::NamedTuple;
+                                  stop::Bool = false, data::NamedTuple = E.inputs.data, carried = nothing)
+    E.step_prepared === nothing && throw(ArgumentError(
+        "these entries were built with `prepare = false` (for emission only); rebuild with `prepare = true` to run natively"))
+    # a state from `online_start` or with a call's reports carries its reports; one without takes the empty ones
+    record = merge(E.reports0, state)
+    names = (ONLINE_STATE..., ONLINE_REPORTS...)
+    rule = online_carried_rule(E, carried)
+    out = transition!(E.step_prepared; seeds = collect(Int64, seeds), stop, data, rule...,
+                      NamedTuple{names}(map(k -> copy_value(record[k]), names))...)
+    outputs_of(out, ONLINE_STATE), outputs_of(out, ONLINE_REPORTS)
+end
+copy_value(x) = x isa AbstractArray ? copy(x) : x
+
+# The daily update's carried draws (rule B), or none: the standard end.
+function online_carried_rule(E::OnlineEntries, carried)
+    d = length(E.inputs.mean_c)
+    rule = carried === nothing ? (; ess_carried = 0.0, mean_c = zeros(d), sd_c = ones(d), agree = E.inputs.agree) :
+           (; ess_carried = Float64(carried.ess_carried), mean_c = collect(Float64, carried.mean_c),
+              sd_c = collect(Float64, carried.sd_c), agree = Float64(get(carried, :agree, E.inputs.agree)))
+    length(rule.mean_c) == length(rule.sd_c) == d || throw(DimensionMismatch(
+        "the carried estimate has $(length(rule.mean_c)) means and $(length(rule.sd_c)) standard deviations, the model $d coordinates"))
+    rule
+end
+
+# The group, absorb and coordinate entries of `E`, prepared natively.
+function online_grouped(E::OnlineEntries)
+    E.groups === nothing && throw(ArgumentError(
+        "these entries were built without the group entries; rebuild them with `groups = true`"))
+    E.groups.coordinate_prepared === nothing && throw(ArgumentError(
+        "these entries were built with `prepare = false` (for emission only); rebuild with `prepare = true` to run natively"))
+    E.groups
+end
+
+function PreWarmupHMC.online_group(E::OnlineEntries, seeds::AbstractVector{<:Integer}, record::NamedTuple,
+                                   mine::AbstractVector{Bool}; data::NamedTuple = E.inputs.data)
+    G = online_grouped(E)
+    out = transition!(G.group_prepared; online_group_inputs(E, seeds, record, mine; data)...)
+    outputs_of(out, (GROUP_CHAINS..., GROUP_OUT...))
+end
+
+# Every input of the group entry for the chains `mine` of `record` (the C++ entry takes them all).
+function online_group_inputs(E::OnlineEntries, seeds, record::NamedTuple, mine::AbstractVector{Bool};
+                             data::NamedTuple = E.inputs.data)
+    length(mine) == E.chains || throw(DimensionMismatch("`mine` has $(length(mine)) entries for $(E.chains) chains"))
+    r = merge(E.groups.out0, record)
+    fixed = map(GROUP_FIXED) do k
+        k === :seeds ? collect(Int64, seeds) : k === :data ? data : k === :mine ? collect(Bool, mine) :
+        haskey(E.inputs, k) ? E.inputs[k] : copy_value(r[k])
+    end
+    names = (GROUP_CHAINS..., GROUP_OUT...)
+    merge(NamedTuple{GROUP_FIXED}(fixed), NamedTuple{names}(map(k -> copy_value(r[k]), names)))
+end
+
+function PreWarmupHMC.online_absorb(E::OnlineEntries, record::NamedTuple, part::NamedTuple,
+                                    mine::AbstractVector{Bool})
+    G = online_grouped(E)
+    out = transition!(G.absorb_prepared; online_absorb_inputs(E, record, part, mine)...)
+    merge(G.out0, record, outputs_of(out, ABSORB_FIELDS))
+end
+
+# Every input of the absorb entry: the coordinator's fields, the group's (`b_` and the name) and `mine`.
+function online_absorb_inputs(E::OnlineEntries, record::NamedTuple, part::NamedTuple, mine::AbstractVector{Bool})
+    length(mine) == E.chains || throw(DimensionMismatch("`mine` has $(length(mine)) entries for $(E.chains) chains"))
+    r = merge(E.groups.out0, record)
+    merge((; mine = collect(Bool, mine), n_seg = E.inputs.n_seg, rounds_per_batch = E.inputs.rounds_per_batch),
+          NamedTuple{ABSORB_FIELDS}(map(k -> copy_value(r[k]), ABSORB_FIELDS)),
+          NamedTuple{map(online_absorbed, ABSORB_FIELDS)}(map(k -> copy_value(part[k]), ABSORB_FIELDS)))
+end
+
+function PreWarmupHMC.online_coordinate(E::OnlineEntries, seeds::AbstractVector{<:Integer}, record::NamedTuple;
+                                        stop::Bool = false, data::NamedTuple = E.inputs.data, carried = nothing)
+    G = online_grouped(E)
+    r = merge(E.reports0, G.out0, record)
+    names = (ONLINE_STATE..., GROUP_OUT..., ONLINE_REPORTS...)
+    out = transition!(G.coordinate_prepared; seeds = collect(Int64, seeds), stop, data,
+                      online_carried_rule(E, carried)..., NamedTuple{names}(map(k -> copy_value(r[k]), names))...)
+    reports = outputs_of(out, ONLINE_REPORTS)
+    merge(r, outputs_of(out, (ONLINE_STATE..., :ran)), reports), reports
+end
+
+"""
+    online_entry_inputs(t, settings; data = NamedTuple(), family = default_family(t)) -> (; start, carried, step)
+    online_entry_inputs(model, settings; data = model.data, family = default_family(model)) -> (; start, carried, step)
+    online_entry_inputs(E; data = E.inputs.data, bulk = E.entry_inputs.inputs.bulk) -> (; start, carried, step)
+
+The dataset- and dimension-dependent fixed inputs of `online_start`, `carried_start` and `online_step` (`effects`,
+`shared`, `form`, `default_control`, `data`, plus `band`, `bulk_band`, `min_rows`, `log_first_step` for `step`), the
+chart family's `default_control` and `min_rows`: for a target `t` its own; for a model record with a `layout` (as from
+`online_rkppl_model`) the inputs entry's (online_inputs.jl) under `data` and `settings.bulk`, as for entries `E` built
+with one under `data` and `bulk` (by default the settings' `bulk` the entries were built with); for a model record
+without, its `effects` and `form`.
+"""
+function PreWarmupHMC.online_entry_inputs(t::Target, settings::OnlineSettings; data::NamedTuple = NamedTuple(),
+                                          family::ChartFamily = PreWarmupHMC.default_family(t))
+    online_entry_inputs_of(online_inputs_record(t.effects, t.shared, t.form, family, settings), data)
+end
+function PreWarmupHMC.online_entry_inputs(model::NamedTuple, settings::OnlineSettings;
+                                          data::NamedTuple = get(model, :data, NamedTuple()),
+                                          family::ChartFamily = PreWarmupHMC.default_family(model))
+    layout = get(model, :layout, nothing)
+    if layout === nothing
+        # online_rkppl_model leaves `layout` empty where a cell owns part of an entry that moves with the data
+        hasproperty(model, :layout) && !isequal(data, get(model, :data, NamedTuple())) && throw(ArgumentError(
+            "this model has no layout for runtime data (a cell owns part of a ReactiveKernelsPPL layout entry whose " *
+            "place depends on the data): build the model on this dataset's plan for its inputs"))
+        return PreWarmupHMC.online_entry_inputs(layout_only_target(model), settings; data, family)
+    end
+    entry, bindings = online_inputs_entry(layout, family, settings, data)
+    online_entry_inputs_of(Base.invokelatest(online_inputs_prepared(entry, bindings), data, Float64(settings.bulk)),
+                           data)
+end
+function PreWarmupHMC.online_entry_inputs(E::OnlineEntries; data::NamedTuple = E.inputs.data,
+                                          bulk::Real = E.entry_inputs === nothing ? NaN : E.entry_inputs.inputs.bulk)
+    E.entry_inputs === nothing && throw(ArgumentError(
+        "these entries were built without the model's `layout`, so they have no inputs entry; build them from a model " *
+        "record with one (`online_rkppl_model`) or pass `layout` to `online_entries`"))
+    prepared = E.entry_inputs_prepared === nothing ? online_inputs_prepared(E.entry_inputs, E.entry_inputs_bindings) :
+               E.entry_inputs_prepared
+    online_entry_inputs_of(Base.invokelatest(prepared, data, Float64(bulk)), data)
+end
+
+# ------------------------------------------------------------------------------------------------ closed bindings
+
+# A method resolved as one ReactiveKernels kernel, bound as a pure kernel that takes `have` in order and gives its
+# outputs as one record.
+function closed(method, bindings, have, outputs)
+    Tuple(method.program.inputs) == have ||
+        throw(ArgumentError("the entries call this method with $(have), but it takes $(Tuple(method.program.inputs))"))
+    tupled(ReactiveKernelMethods.resolved_kernel(method; bindings, outputs), have, outputs)
+end
+
+# A kernel whose one result is a record of `outputs` (a resolved method's), as a pure kernel giving them as a tuple
+# in that order (the entries read a binding's result by position); one output stays bare.
+function tupled(K, have, outputs)
+    outputs isa Symbol && return PureKernel(K; have, want = :result)
+    kname, name = gensym(:online_closed_kernel), gensym(:online_closed_tuple)
+    Core.eval(@__MODULE__, :(const $kname = $K))
+    wants = Tuple(Symbol(:out_, o) for o in outputs)
+    body = Any[:(res = $kname($(have...)))]
+    for (w, o) in zip(wants, outputs)
+        push!(body, :($w = res.$o))
+    end
+    Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $name($(have...)) = begin
+        $(body...)
+    end))
+    PureKernel(getfield(@__MODULE__, name); have, want = wants)
+end
+
+# A kernel whose one result is a record of `outputs` (as `tupled` makes it), called with the entries' record
+# (`online_frame_control`) in the place of its argument `control`, which takes the chart family's own record: that is
+# `unpack(control, FRAME_FIELDS...)` of the entries' record, made once per call.
+function unpacking(K, have, outputs, unpack::Symbol)
+    kname, name = gensym(:online_unpacking_kernel), gensym(:online_unpacking)
+    Core.eval(@__MODULE__, :(const $kname = $K))
+    wants = Tuple(Symbol(:out_, o) for o in outputs)
+    args = map(h -> h === :control ? :family_control : h, have)
+    body = Any[:(family_control = $unpack(control.control, $((:(control.$f) for f in FRAME_FIELDS)...))),
+               :(res = $kname($(args...)))]
+    for (w, o) in zip(wants, outputs)
+        push!(body, :($w = res.$o))
+    end
+    Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $name($(have...)) = begin
+        $(body...)
+    end))
+    PureKernel(getfield(@__MODULE__, name); have, want = wants)
+end
+
+# Adapt a model kernel `k` to accept a trailing `data` input when the caller passed a legacy data-free kernel
+# (`has_data == false` and `k.have` omits `:data`).
+function adapt_data_kernel(k::PureKernel, expected_have::Tuple, has_data::Bool, role::Symbol)
+    k.have == expected_have && return k
+    short_have = expected_have[1:end-1]
+    if k.have == short_have
+        has_data && throw(ArgumentError(
+            "`model.$role` takes $(k.have), which has no trailing `:data` input, but `data` is non-empty"))
+        wants = k.want isa Symbol ? (k.want,) : k.want
+        sub = ReactiveKernels.extract(k.spec; have = short_have, want = wants)
+        kname, name = gensym(Symbol(:online_legacy_kernel_, role)), gensym(Symbol(:online_legacy_wrap_, role))
+        Core.eval(@__MODULE__, :(const $kname = $sub))
+        if k.want isa Symbol
+            Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $name($(expected_have...)) = begin
+                $(k.want) = $kname($(short_have...))
+            end))
+            return PureKernel(getfield(@__MODULE__, name); have = expected_have, want = k.want)
+        else
+            Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $name($(expected_have...)) = begin
+                ($(k.want...),) = $kname($(short_have...))
+            end))
+            return PureKernel(getfield(@__MODULE__, name); have = expected_have, want = k.want)
+        end
+    end
+    throw(ArgumentError("`model.$role` must have inputs $(expected_have)" *
+                        (has_data ? "" : " (or data-free $(short_have))") * ", got $(k.have)"))
+end
+
+# The model's density `(x, data) -> (lp, gx)` as a target `(position, control) -> (logdensity, gradient)` reading
+# `control.data` (so callers do not need to duplicate `model.target` beside `model.density`).
+function closed_model_target(density::PureKernel)
+    density.have == (:x, :data) || throw(ArgumentError(
+        "`model.density` must have inputs `(:x, :data)`, got $(density.have)"))
+    density.want isa Tuple && length(density.want) == 2 || throw(ArgumentError(
+        "`model.density` must return two outputs `(lp, gx)`, got $(density.want)"))
+    sub = ReactiveKernels.extract(density.spec; have = (:x, :data), want = density.want)
+    kname, name = gensym(:online_density_kernel), gensym(:online_model_target)
+    Core.eval(@__MODULE__, :(const $kname = $sub))
+    Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $name(position, control) = begin
+        (logdensity, gradient) = $kname(position, control.data)
+    end))
+    PureKernel(getfield(@__MODULE__, name); have = (:position, :control), want = (:logdensity, :gradient))
+end
+
+# The frame density of `frame` (a chart family's frame method, its inputs the position and then fields of the family's
+# record, by name) as a target `(position, control) -> (logdensity, gradient)` whose control is that record
+# (`online_effect_record`, `few_record`), the runtime `data` among its fields.
+function closed_frame_target(frame, bindings)
+    K = ReactiveKernelMethods.resolved_kernel(frame; bindings, outputs = (:f, :g))
+    kname, name = gensym(:online_frame_kernel), gensym(:online_frame_target)
+    fields = Tuple(frame.program.inputs)[2:end]               # after the position, the chart record's fields by name
+    Core.eval(@__MODULE__, :(const $kname = $K))
+    Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $name(position, control) = begin
+        out = $kname(position, $((:(control.$f) for f in fields)...))
+        logdensity = out.f
+        gradient = out.g
+    end))
+    PureKernel(getfield(@__MODULE__, name); have = (:position, :control), want = (:logdensity, :gradient))
+end
+
+"""
+    online_closed_bindings(t, model; chains, settings, max_depth, rows, family = default_family(t),
+                           data = get(model, :data, NamedTuple())) -> NamedTuple
+    online_closed_bindings(model; chains, settings, max_depth, rows, family = default_family(model),
+                           data = get(model, :data, NamedTuple())) -> NamedTuple
+
+The entries' bindings as ReactiveKernels kernels throughout, for a target whose model is written as graphs: `model`
+holds `density`, `prior`, `pullback`, `prior_rows` and `pullback_rows` as pure kernels taking a trailing `data` record
+(or omitting `data` when `data === NamedTuple()`; see bench/online_cpp_check.jl), plus optionally `target` (a pure
+kernel `(position, control) -> (logdensity, gradient)`; when omitted, derived from `density(position, control.data)`).
+The chart's bindings are the chart family's (`online_closed_chart_bindings`, given the model's kernels as they take
+`data`); pass the same `family` to `online_entries`. With these the entries emit to portable C++.
+"""
+function PreWarmupHMC.online_closed_bindings(t::Target, model; chains::Integer,
+                                             settings::OnlineSettings = PreWarmupHMC.default_settings(t; chains),
+                                             max_depth::Integer = settings.max_depth, rows::Integer = window_size(settings),
+                                             family::ChartFamily = PreWarmupHMC.default_family(t),
+                                             data::NamedTuple = get(model, :data, NamedTuple()))
+    C, N, F = Int(chains), Int(rows), Int(settings.flat_segments)
+    J, p, d = length(t.effects), length(t.shared), dimension(t)
+    effects, shared, form = collect(Int, t.effects), collect(Int, t.shared), collect(Float64, t.form)
+    has_data = !isempty(data)
+    density = adapt_data_kernel(model.density, (:x, :data), has_data, :density)
+    prior = adapt_data_kernel(model.prior, (:q, :data), has_data, :prior)
+    pullback = adapt_data_kernel(model.pullback, (:q, :cmu, :cls, :clambda, :data), has_data, :pullback)
+    prior_rows = adapt_data_kernel(model.prior_rows, (:X, :data), has_data, :prior_rows)
+    pullback_rows = adapt_data_kernel(model.pullback_rows, (:X, :CMU, :CLS, :CL, :data), has_data, :pullback_rows)
+    kernels = (; density, prior, pullback, prior_rows, pullback_rows)
+    chart = online_closed_chart_bindings(t, family, kernels; rows = N, settings, data)
+    steps = PreWarmupHMC.online_step_methods(d, C, N; settings, prepare = false)
+    vg_model = hasproperty(model, :target) ? model.target : closed_model_target(density)
+    # the entries' record, which the model's target takes (reading only its `data`), and the family's, which the
+    # frame's takes
+    fc = online_frame_control(online_default_control(t, family), effects, shared, form, data)
+    unpack = nameof(chart.unpack)
+    # The NUTS segment's portable entry (`nuts_segment_kernel`, what `nuts_segment_cpp_source` emits): its workspaces
+    # are created inside the call, so it takes only the segment's arguments. Its result carries the trace and the
+    # state; the entries read the trace as a tuple, so `tupled` wraps the kernel's specification.
+    function segment(target, control)
+        m = nuts_segment_method(; value_and_gradient = target)
+        K = nuts_segment_kernel(m; variates = nuts_variates(0, 1, 1, d, max_depth), position = zeros(d),
+                                logdensity = 0.0, gradient = zeros(d), step_size = 0.1, inverse_mass = ones(d),
+                                adaptation = ONLINE_FIXED_STEP, control, n_transitions = 1,
+                                max_depth = Int(max_depth), divergence_threshold = 1000.0)
+        K.have == SEGMENT_ARGUMENTS || throw(ArgumentError(
+            "the entries call the NUTS segment with $(SEGMENT_ARGUMENTS), but it takes $(K.have)"))
+        K.spec
+    end
+    # The step-size search's portable entry (`nuts_step_size_search_kernel`), its result read as a tuple likewise.
+    search(target, control) = online_search_kernel(target, d, control).spec
+    variates = nuts_variates_kernel()
+    (; variates,
+       segment_model = tupled(segment(vg_model, fc), SEGMENT_ARGUMENTS, SEGMENT_TRACE),
+       segment_frame = unpacking(segment(chart.vg_frame, chart.record), SEGMENT_ARGUMENTS, SEGMENT_TRACE, unpack),
+       search_model = tupled(search(vg_model, fc), SEARCH_ARGUMENTS, SEARCH_FOUND),
+       search_frame = unpacking(search(chart.vg_frame, chart.record), SEARCH_ARGUMENTS, SEARCH_FOUND, unpack),
+       vg_model, vg_frame = unpacking(chart.vg_frame.spec, (:position, :control), (:logdensity, :gradient), unpack),
+       chart.model_rows, chart.frame_rows, chart.sits, chart.model_points, chart.refit,
+       book_segment = closed(steps.segment, NamedTuple(), (:lp_now, :acceptance, :log_step, :S, :LP, :now, :in_since,
+                             :evidence, :keep, :forget, :band, :bulk_band, :target, :gain, :floor_log_step,
+                             :learn_bulk), SEGMENT_OUTPUTS),
+       book_end = closed(steps.ending, NamedTuple(), (:transitions, :most, :taken, :loss, :in_since, :ring, :losses,
+                         :mark, :since, :flat_segments, :flat_tol), END_OUTPUTS),
+       book_pooled = closed(steps.pooled, NamedTuple(), (:ended, :acceptance, :step, :count, :metric_since,
+                            :step_count, :step_weight, :inverse_step, :log_step, :step_lag, :step_since, :own_reports,
+                            :own_steps, :own_metric_since, :own_step_since, :own_start, :completed, :own_step, :anchor,
+                            :pool_settled, :warming, :arrived, :own_gain, :tolerance, :target, :growth), POOLED_OUTPUTS))
+end
+
+PreWarmupHMC.online_closed_bindings(model::NamedTuple; chains::Integer,
+                                    settings::OnlineSettings = PreWarmupHMC.default_settings(model; chains),
+                                    max_depth::Integer = settings.max_depth, rows::Integer = window_size(settings),
+                                    family::ChartFamily = PreWarmupHMC.default_family(model),
+                                    data::NamedTuple = get(model, :data, NamedTuple())) =
+    PreWarmupHMC.online_closed_bindings(layout_only_target(model), model; chains, settings, max_depth, rows, family,
+                                        data)

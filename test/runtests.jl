@@ -1,0 +1,20 @@
+using Test
+using LinearAlgebra
+using Statistics
+using PreWarmupHMC
+using ReactiveKernels, ReactiveKernelsPPL
+
+include("toy.jl")
+
+@testset "PreWarmupHMC" begin
+    include("test_coordinates.jl")
+    include("test_standins.jl")
+    include("test_direction.jl")
+    include("test_model.jl")
+    include("test_lanes.jl")
+    include("test_threads.jl")
+    include("test_reactive.jl")
+    include("test_online.jl")
+    include("test_first.jl")
+    include("test_completion.jl")
+end

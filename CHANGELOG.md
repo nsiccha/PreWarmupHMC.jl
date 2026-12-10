@@ -1,0 +1,330 @@
+# Changelog
+
+## 0.1.12
+
+- **A finished run's gradients are counted once.** `daily_result`'s `cost.sampling_gradients` read the run's state
+  after its end through the look's count (`online_gradient_total`), which adds the stream's first evaluation and one
+  gradient per chain a round. The end had already added the stream's rounds until its pool round to the NUTS count,
+  so those were counted twice: `chains * (1 + pool_round)` too many, 2% to 24% of a day's sampling gradients on an
+  EpiNow2 daily update (16 chains, pool rounds of 64 to 1,344). `online_finished_gradients(state)` counts a finished
+  run as the plain loop does (`nuts + kept_nuts`, the first step-size search and the chart's model evaluations), and it
+  equals the count of the look that ended the run.
+- **WarmupHMC's quorum sampler runs PreWarmupHMC's route.** With WarmupHMC 0.3.36 or later loaded beside
+  ReactiveKernels and ReactiveKernelMethods, `WarmupHMC.completion_warmup_mcmc(rngs, t::Target; adaptation = :chart,
+  init)` runs the first stage from the points in `init` (a `d × m` matrix, `m` at least the number of RNGs, or one
+  vector a chain), then the warm-up that learns its chart and the pooled stream, ended on evidence, and returns the
+  `(; results, completion)` WarmupHMC's completion returns. Each RNG gives its chain two seeds, the first stage's and
+  the warm-up's, so the same RNGs give the same draws.
+  - A counted chain's result holds its first `cut` kept draws (those the end's evidence read) with their gradients and
+    log densities, evaluated at the end (`completion.result_gradient_calls`, one gradient a draw), its bulk ESS per
+    coordinate, its step size, its divergent draws and its gradients.
+  - `completion` has WarmupHMC's fields (`policy = :chart_route`) and the route's own: the run's ESS and R-hat, `cut`,
+    the chart, the first stage and the seeds. A chain that does not count is `:stuck`, with `stuck_reason`
+    `:not_finite`, `:warming` or `:lagging`.
+  - Costs: `gradient_calls` and `attempt_gradient_calls` are `nothing`. In WarmupHMC they count actual gradient
+    requests, and the route counts the online run in lockstep, as the method's cost: `chains` gradients a round of
+    the stream and the longest step-size search for every chain. (The entries compute a chain's whole trajectory
+    when it starts, so a trajectory in flight at the end or at a learning barrier costs requests that count does not
+    hold, and a chain's own search fewer.) `lockstep_gradient_calls` is the first stage's
+    `initialization_gradient_calls`, the whole online run's `online_lockstep_gradient_calls` (learning, step sizes
+    and the stream) and the `result_gradient_calls`, one gradient at each returned draw. `sampling_gradient_calls` counts the leapfrog steps behind every
+    chain's kept draws, those of a chain left out and those beyond `cut` included, a chain's in its `chains` entry;
+    `retained_sampling_gradient_calls` only those of the returned draws. The route counts gradients for the run, so a
+    chain's `gradient_calls` is `nothing`. `elapsed_seconds` includes the results' gradients and ESS.
+  - `min_completed` is a floor on the counted chains, none by default; below it, or when the run was stopped
+    (`stop_requested`) or ended with a status, the call throws `WarmupHMC.CompletionQuorumError` with the outcome.
+    `settings`, `family` and `first_stage` (`seconds`, `max_steps`, `states`, `rounds`) pass through to the route.
+  - Keywords of WarmupHMC's windowed adaptation that the route cannot honour (`n_draws`, `checkpoint_dir`, `resume`,
+    `overwrite`, `scale_centering`, `callback`, the admission thresholds, `progress`, `description`) are refused by
+    name, before any RNG is read. Without `adaptation = :chart` the call is WarmupHMC's own, as before.
+
+## 0.1.11
+
+- `daily_result`'s `cost.chart_gradients` is 0 on a day the carried draws are enough (no run state passed). Such
+  a day fits no chart, so the chart's rows cost no gradient, but they were still counted: on one day of an EpiNow2
+  daily update the cost read 1,410 chart gradients for a day that spent none.
+- A chain stuck at a non-finite log density no longer stops every chain's warm-up. Learning takes such a chain's step
+  size to its floor (1e-290), where its own `1 / step^2` is infinite, and the median of those values that decides which
+  chains pool the step size (`online_lane_median` in the entries, `pooled_lane_median` in plain Julia) was then
+  infinite: no chain agreed with it, none ended its warm-up, and the stream ran to the host's bound with no kept draws.
+  Only finite values take part in that median now. The stuck chain is left out of the pool, warms on, keeps no draws and
+  is not counted; the others end their warm-up and the run ends on their evidence, in the resumable entries, in
+  `online_warmup` and in `pooled_stream!` alike. Without such a chain nothing changes.
+- The effects chart's refit costs what the rows with weight cost. Each effect's search scores its log scale at 133
+  candidates (4 levels of 33 points, then the best), and each candidate summed every row of the learning window, rows of
+  weight 0 included, with the whole normal matrix. So a refit cost the same whether 40 of the window's 4,000 rows
+  carried weight or all of them: 4.2 to 5.1 s a refit in an EpiNow2 model compiled to a browser module (45 effects, 15
+  shared values), over 60% of its run, while learning used 40 to 360 rows. Now a candidate sums only the rows with
+  weight, the normal matrix's upper triangle (then mirrors it), and each row's `exp(-2 ls)` once per effect, in the
+  entries' `online_profile` and in plain Julia's `effect_profile` alike. Measured at that size as a wasm32 module in
+  Node: 0.09 s a refit with 40 rows of weight (4.1 s before), 0.27 s with 360 (4.3 s), 0.44 s with 680 (4.4 s), 1.05 s
+  with 2,000 (4.3 s) and 2.34 s with all 4,000 (4.2 s); natively within 20% of these. The charts are the same to
+  rounding (every `rho` the same, the rest within 3e-14): the lower triangle is now the upper one's mirror instead of a
+  sum of the same products in another order.
+- **Emitted entries refuse a call whose inputs hold different numbers of chains**. The group entry took its chain
+  count from `seeds` alone: with `seeds` one short of an 8-chain record it ran 7 chains and returned status 0 with a
+  7-chain result, where the native entry, whose preparation fixes every input's axes, refuses the call. `step`, the
+  coordinating entry and `absorb` had the same gap: on the toy, one entry or column more or fewer in `seeds`, `mine`,
+  `log_step`, the record's `R`, `F` or `next_t`, a group's part or the counts returned status 0 in some phase.
+  `carried` copied a `log_step` of any length into the state. Each of these entries now checks first that every input
+  holding one entry or one column a chain holds as many as the record (the columns of `R`; of `X0` for `carried`):
+  otherwise `DimensionMismatch`, which an emitted module returns as status 1 with no output written
+  (`online_chains_checked`, `online_same_chains`). Calls whose inputs agree run as before, and the chain count `C` is
+  still written as `length(seeds)` in every routine, so it stays a size JAX knows while it traces. Checked on the toy
+  (8 chains; groups of 3, 2 and 3), every entry emitted to C++ beside native: 54 step calls, 0 mismatches (worst
+  3.4e-11), and 54 group calls, 0 mismatches (worst 5.6e-12), as before. Each entry called again with one input a
+  chain longer or shorter: 165 calls (`step` in phases 0 to 3, the coordinating entry in 0, 1 and 3, the group and
+  `absorb` entries in 1 and 3, `carried`), each status 1 with every output unchanged. test/test_online.jl: 6408 of
+  6408.
+
+## 0.1.10
+
+- **`bulk` and `levels` are run-time inputs too.** Since 0.1.9 an emitted module takes every numeric setting at call
+  time but these two:
+  - `settings.bulk` was written into the inputs entry, so the emitted `online_inputs` gave the `bulk_band` of the
+    build's `bulk` only, and a host that changed `bulk` had to compute `bulk * sqrt(d / 2)` itself. The entry now
+    takes `bulk` beside `data` (`online_inputs(data, bulk)`) and gives `band`, `bulk_band` and `log_first_step` for
+    it. `online_entry_inputs(entries; data, bulk)` runs it natively; `bulk` defaults to the one the entries were built
+    with (`entries.entry_inputs.inputs.bulk`).
+  - `settings.levels` (the zooms of the effects chart's search for each `rho`) was a constant of that chart's refit
+    kernel, one of 1 to 16. It is now an input of `step`, the coordinating entry and `draws` (`entries.inputs.levels`,
+    `entries.draws_inputs.levels`), which pass it to the chart family's refit binding, now
+    `refit(X, GX, w, levels, fc)`. The few-directions chart's refit has no such search and ignores it.
+
+  A host that emits the entries passes `bulk` to `online_inputs` and `levels` with the other inputs. What stays
+  compiled: the model's code and the chart family. Checked on the toy, entries emitted to C++ for `levels = 4` and
+  run with `levels = 2` against native entries built for 2: `step` 41 calls and the group entries 41 calls, 0
+  mismatches, floats within 1.4e-13; `draws` the same chart bit for bit (the two `levels` give charts 1.6% apart).
+  Before, the same step run differed by up to 3%. The emitted inputs entry at `bulk = 5` gives the inputs of entries
+  built with `bulk = 5`, bit for bit. All emitted entries beside native ones (`entries_cpp`), 0 mismatches: effects
+  chart 94 calls (worst 3.4e-11), few-directions chart 93 calls (worst 3.2e-10, in the trajectory's `PG`).
+  test/test_online.jl: 6408 of 6408.
+
+## 0.1.9
+
+- **Barriers in the entries.** The `step` entry ends a chain's warm-up only at the end of a stream batch, as
+  `pooled_stream!(...; barrier = true)` (0.1.6) does: a chain whose step size settles mid-batch warms on to the batch's
+  end with the pooled step size as it settled, and a call yields only at batch ends, so it keeps up to
+  `chains * rounds_per_batch` draws (`buffer`). The entries equal `online_warmup(...; barrier = true)` bit for bit. Its
+  cost against the entries as they were, on the plain loop ended by the entries' evidence, 8 chains and 8 seeds a
+  target:
+  - the median paired ratio of ESS per gradient is 1.02 on the hierarchical toy with 8 units, 1.01 with 40 units and
+    0.95 on eight schools. Single seeds range from 0.69 to 1.31, the spread of two runs whose chains end warming at different times;
+  - 0 to 3 % more gradients, from warming on to the batch's end;
+  - the same warm-up divergences, and none among the kept draws either way;
+  - with 16 rounds a batch the ratios are 1.02, 1.00 and 0.97.
+- **Group entries** (`online_entries(...; groups = true)`):
+  - `online_group` steps any subset of the chains from one barrier to the next;
+  - `online_absorb` copies a group's chains into the coordinator's record;
+  - `online_coordinate` does the work at the barrier. In learning that is the learning barrier. In the stream it
+    replays the warming chains' reports in (round, chain) order through the pooled step size, merges the kept draws
+    in that order, then does the endings, the window, the store and the look.
+
+  Any grouping gives `step`'s draws bit for bit, also one that changes between barriers. Checked: groupings 8,
+  4 + 4, 1 each and 3 + 2 + 3 on the toy from a cold and a carried start, and on eight schools. A group's entry holds
+  only its chains' state and its buffers for the barrier; the window and the store stay with the coordinator. The
+  three emit to C++ as `step` does and equal the native entries (54 calls, 0 mismatches).
+- **Settings at run time.** In an emitted module these are call inputs, not compiled:
+  - the chain count;
+  - `target`, `max_depth`, `segment` and `rounds_per_batch` (the two barrier cadences);
+  - the other numeric settings, which enter the same way (`ess`, `rhat`, `look`, `tolerance`, `cap`, ...).
+
+  Checked: C++ modules of `start` and `step` compiled for 8 chains at the default settings ran 6 and 12 chains,
+  targets 0.7 and 0.9, depths 3 and 8, segments of 3 and batches of 16 and 32. One compiled for depth 3 ran depths 4
+  and 10. Each run equalled native entries built for its settings: 0 mismatches in 409 calls. Depth 3 binds on that
+  toy: it changes the run natively. The group entries, compiled for 8 chains, ran 6 chains in groups of 2 and 4 at
+  other settings (89 calls, 0 mismatches).
+
+  What stays compiled:
+  - the model's code (density, gradient, prior) and the chart family's kernels, which the bindings close over. The
+    data record's type is compiled, not its values: `online_entry_inputs` gives another dataset's inputs;
+  - `settings.levels`, which is written into the refit's binding.
+
+  Native entries are prepared for a fixed chain count and fixed settings: another chain count or other settings
+  natively need another `online_entries`. Another dataset of the model does not: the group and coordinate entries
+  take the model's `data` as `step` does since 0.1.8 (`prepare_with_data`).
+
+## 0.1.8
+
+- **Native entries take another dataset's runtime data without a new preparation** (ReactiveKernelMethods 0.1.55, which
+  this version requires). Every native preparation whose method takes the model's `data` record now declares it the same
+  for every call of a run (`prepare_julia(method; data = (:data,))`, one helper `prepare_with_data` in the extension):
+  the online entries' start, carried start, draws chart and step, the first stage's start and step (`first_start`,
+  `first_step`, `first_stage_run`), and the native chart bindings' maps and methods (effects and few-directions charts).
+  Entries prepared on one dataset of a model therefore run another dataset's `data` of the same type, also one of other
+  array lengths (a series of another length), with the same results as entries prepared on that dataset, bitwise;
+  before, the native driver refused it (`DimensionMismatch: Julia transition array axes`), which the emitted C++ and
+  wasm modules never did. The dataset's parameter layout (`effects`, `shared`, `form`) must still be the exemplar's;
+  another dimension or other cells take the emitted module and `entry_inputs`. Tested in test/test_online.jl ("runtime
+  data port and online_rkppl_model"), whose `toy_rkppl` now binds its observations (`| (; y)`): a keyword `y` only fixed
+  it, so that model had no likelihood.
+
+## 0.1.7
+
+- **A cell can say `coupled = true`, and then the entries learn the few-directions chart by default.** A coupled cell is
+  one whose effects the data hold only in combination, as a Gaussian process's or a spline's coefficients; a
+  hierarchical model's groups, each with its own observations, are not.
+  `cells = (eta = (location = 0.0, log_scale = 0.0, target = 0.0, coupled = true),)` in `Target(built, plan; cells)` and
+  `online_rkppl_model`. The new `default_family(t)` / `default_family(model)` is `FewChartFamily()` (8 directions, at
+  most the number of effects) when any cell is coupled, `EffectChartFamily()` otherwise, and it is now the default
+  `family` of `online_entries`, `online_entry_inputs`, `online_closed_bindings` and `segment_online_nuts`. Why: the
+  per-effect chart fits each effect's scale from gradients, which is its spread with every other coordinate fixed; for
+  coupled effects that is several times their spread given the shared values. On an EpiNow2 model the learned per-effect
+  frame had a condition number of 23.9 against 12.5 for a diagonal metric, and four directions gave 1.4.
+- **A coupled cell also sets the entries' target acceptance to 0.95** (`default_settings(t)` /
+  `default_settings(model)`, the new default `settings` of `online_entries` and `online_closed_bindings`;
+  `COUPLED_TARGET`). A `target` passed wins; `default_settings(t; chains, cap = 2000)` changes other settings and keeps
+  it. Why: at 0.8 the few-directions chart's larger steps diverge where a Gaussian process's scale is large and its
+  data-pinned combinations narrow. On an EpiNow2 model (emitted modules, 8 chains, the same starts), the few-directions
+  chart at 0.8 had not ended after 10.2M gradients, 13.3% of its kept draws divergent, against 0.54M and 7.6% for the
+  per-effect chart. At 0.95 it ended in 0.33M gradients with 0.17% divergent (1.83 bulk and 3.12 tail ESS per 1,000
+  gradients), and the per-effect chart in 1.16M with 0.07%.
+- Both families were run on gp_pois_regr's eleven coupled coefficients from the same prior draws. Over 10 seeds of 8
+  chains at `OnlineSettings(; target = 0.95)` the few-directions chart reached the end in a median 0.28M gradients
+  against 0.46M, faster on every seed, with no divergences in either. At the default target 0.8 both diverged in the
+  upper tail of the process's scale (median 3.2% and 1.7% of kept draws) and the medians were alike (0.60M and 0.52M),
+  with runs from 0.18M to 10.3M.
+- `Target` has a new field `coupled` (per effect), and the hand-written constructor a keyword `coupled =
+  falses(length(effects))`; `online_rkppl_model`'s record a field `coupled`.
+- `online_warmup` learns only the per-effect chart, as before. A `segment_online_nuts` transition of another family
+  now refuses the per-effect chart's control with an `ArgumentError` (before, it would have read it as its own), and
+  `online_entries` refuses a `nuts` built for another family than its `family`.
+- Unchanged without a coupled cell: every default and every number the entries take. `online_warmup` keeps
+  `OnlineSettings()`.
+
+## 0.1.6
+
+- **The daily update** (ext/online_daily.jl). Two entries and an end rule carry yesterday's weighted posterior draws
+  into today's run:
+  - **Weighing** (`weigh(X, lw0, lp0, lp1, ncarried, ess_prev, u; ess_target, k_gate, gate_share, prune,
+    chart_rows)`): yesterday's log weights plus today's log density minus yesterday's at each draw, Pareto-smoothed
+    as arviz_stats' `psislw` with `r_eff = 1` (equal to rounding on its reference vectors, test/psis_reference.jl).
+    `share` is Kish's size of the smoothed weights over yesterday's, and the carried draws count for
+    `ess_carried = ess_prev * share` unless `khat > k_gate` (0.7) or that falls below `gate_share` (0.1) of the
+    target (`gated`: they count for nothing). `enough` says they alone reach the target: no gradient today. Weights
+    below `prune / n` (1e-3) are dropped, `count` resamples `chart_rows` (4) times the target rows systematically
+    for today's chart, and `mean_c`, `sd_c` are the weighted moments rule B tests against. Natively
+    `daily_weigh(E, X, lw0, lp0, lp1; ess_prev, u, daily)`, the settings in `DailySettings`.
+  - **Rule B** in the step entry's look: `online_step(E, seeds, state; carried = (; ess_carried, mean_c, sd_c))`
+    ends the run once the fresh draws' bulk and tail ESS reach `ess - ess_carried` and, in every coordinate,
+    `|mean_f - mean_c| / sqrt(var_f / bulk ESS_f + sd_c^2 / ess_carried)` stays below the two-sided normal
+    quantile at family-wise `agree` (0.01, Bonferroni over the coordinates). R-hat is not asked; the standard end
+    still ends the run if it comes first. Without `carried`, or on a gated day, nothing changes. The step entry
+    takes four more inputs (`ess_carried`, `mean_c`, `sd_c`, `agree`), and `look_row` gains an 8th number, rule
+    B's largest z (NaN unless carried draws count and the shortfall was met at that look).
+  - **The day's result** (`result(X, lw, lpc, ncarried, ess_c, KS, kstride, counted, cut, ess_f)`): the carried
+    draws that kept weight at `log(a) + lw`, then the fresh draws thinned to about `2 ess_f`, each
+    `log(1 - a) - log(fresh)`, with `a = ess_c / (ess_c + ess_f)`; `lp` holds today's log density at the carried
+    draws (NaN at the fresh ones, for the host). Natively `daily_result(E, X, lp1, weighed, state)`, which also
+    returns the day's `cost` by stage: `weighing_evaluations` (one log density per carried draw),
+    `chart_gradients` (one per chart row) and `sampling_gradients` (the run's, to its end).
+  Both entries take the learning window's `rows` columns (16,000 by default) and emit with `cpp_source`, `jax_source`
+  and RKM's `wasm_sources` (`E.weigh`, `E.result`); `OnlineEntries` gains `weigh`, `weigh_prepared`, `weigh_inputs`,
+  `result`, `result_prepared` and `result_inputs`. The chart and the starts come from the weighted carried draws through
+  the `draws` entry (`draws_start` on the rows `count` picks, `log.(count)` their log weights). The entries were checked
+  natively against Gaussians with a known shift, and emitted to JAX and to a wasm32 module (run in Node) against the
+  native calls.
+- **The barrier rule, off by default** (the first step towards stepping groups of chains apart):
+  `pooled_stream!(...; barrier = true)` and `online_warmup(...; barrier = true)` end a chain's warm-up only at the end
+  of a batch (every `rounds_per_batch` rounds), if it is then in the bulk and was pooled when the pool settled or runs a
+  step size at least a quarter of the shared one. Between barriers a chain reads nothing of the others. On toy targets
+  (8 chains, 8 seeds) it took 0.7% to 2.0% more gradients (median), ESS per gradient and divergences within seed noise.
+  With `barrier = false` nothing changes.
+
+## 0.1.5
+
+- **A chart fitted from carried draws before the first transition** (ext/online_entries.jl `online_draws_fit!`). A fifth
+  entry, `draws(inputs, D, GD, logw, ndraws) -> (control, X0, numbers, used)`, fits today's chart from carried draws,
+  the gradients the host gives at them (today's density's, or yesterday's posterior's: the entry evaluates no density)
+  and a log weight a draw, with the learning's own `refit` from the family's default chart. `D` and `GD` take the
+  learning window's shape (`rows` columns, 16,000 by default) and `ndraws`, runtime data, says how many leading columns
+  hold draws; the rest is padding, read as rows of weight 0 as the window's unfilled rows are, so every target runs one
+  shape and the native prepared form takes any count up to `rows`. A draw weighs `exp(logw - the largest)`, and one with
+  any non-finite number weighs 0. The entry also picks the draws the chains start from (systematic resampling on the
+  weights at `(k - 1/2) / chains`; evenly over the draws when no draw has weight). Below the family's `min_rows` usable
+  draws its `control` is all zeros; the chains then start with the carried start, which checks the chart on the starts
+  and otherwise starts cold, bit for bit, so the fallback is the carried start's. Natively `draws_chart(E, D, GD, logw)`
+  pads its 1 to `rows` draws and runs the entry (more draws than `rows`: `ArgumentError`, naming a subset to pass; draws
+  of another dimension: `DimensionMismatch`), and `draws_start(E, D, GD, logw; log_step)` runs it and the carried start.
+  It emits as `cpp_source(entries.draws; bindings = (; bindings.refit))`. `OnlineEntries` gains `draws`,
+  `draws_prepared` and `draws_inputs`. Yesterday's chart is not an input, so a model one or two coordinates longer than
+  yesterday's is no obstacle.
+- **The carried start checks the length of a raw chart vector** (ext/online_entries.jl, the carried kernel). A
+  `control` whose length is not the family's is no chart: the entry starts cold, in every target. Before, only the
+  native prepared form refused it, through ReactiveKernelMethods' generic check of array axes, and the C++ entry
+  read the chart without checking its length. Natively `carried_start(E, X0, control, log_step)` refuses such a
+  control with a `DimensionMismatch` that says to fit the chart from the carried draws or pass `nothing`.
+- Unchanged: the start and step entries and every number they take; the carried entry for a control of the right
+  length.
+
+## 0.1.4
+
+- **The resumable entries end only when every chain with kept draws agrees.** Until now the stream ended once the chains
+  that count (at least half the median number of kept draws, and 8) reached the ESS target with R-hat below
+  `settings.rhat`, and a chain left out for lagging was never looked at. On dyes after the first stage the five left-out
+  chains, slow because of small step sizes, held `theta` near −2e5 while the ten counted ones held it near 1,500, and
+  the run ended 290 standard errors from the reference. Now, once the counted chains meet the evidence, the look also
+  takes the R-hat over every chain with at least 8 kept draws, each cut to the fewest (`online_with_draws`), and ends
+  only if it too is below `settings.rhat`. A chain still warming up, including one stuck at a non-finite log density,
+  has fewer than 8 and does not hold the end. `reports.look_row` gains a 7th entry, that R-hat (NaN when the look did
+  not need it); entries 1–6 are unchanged. The entries' state is unchanged, but their emitted step is not: a host
+  re-emits. The plain `online_warmup` still ends on `settings.draws`.
+- **The first stage starts a lane again when its log density is not finite.** A lane stuck at −∞ was never judged to
+  have stopped rising (its own history's differences are NaN), so it was handed on to the warm-up at −∞ with the pool's
+  spare starts unused. It now starts again from the pool's next point, like a lane that stopped rising below the level.
+  `prewarmup` also returns `below`: every lane handed on below the level (the stage ended it there, as `left_below`; its
+  log density is not finite; or it is still running and has not reached the level since it (re)started), so a host can
+  replace those starts.
+- **A chain's warm-up ends only while it is in the bulk.** batched-nuts' rule ends a chain's warm-up once the pooled
+  step size has settled and the chain's own step agrees with it, wherever the chain is. In the rerun of dyes after the
+  first stage with the end rule above, every chain's warm-up ended in round 1,040, five of them while still on their way
+  back from `tau_between` near −24 (log density −250 to −288; the bulk's upper quartile is −201). Their first ~1,000
+  kept draws came from out there, rank R-hat did not see them, and the run ended on the evidence with `theta`'s mean at
+  −1,908 against the reference's 1,528. Now a chain also has to be within the bulk band (`settings.bulk * sqrt(d / 2)`,
+  as `in_bulk` and the chart learning have it) of the upper quartile of the chains' current log densities, in the round
+  its warm-up would end; until it is, it warms on at its own step size. The pool settles as before. The resumable
+  entries (`online_arrived`), `online_warmup` and `pooled_stream!` (new keyword `bulk_band`; `Inf`, the default, is
+  batched-nuts' rule) apply it alike; `pooled_round!` and `online_pooled` take the chains in the bulk as a new keyword
+  `arrived` (all, by default). A host re-emits the entries' step.
+- Also first released here: the fix under Unreleased above, for a chain stuck at a non-finite log density, which landed
+  without a version of its own.
+
+## 0.1.3
+
+- **A fourth online entry, `online_inputs(data)`** (ext/online_inputs.jl). It gives a dataset's eight per-series inputs
+  of `online_start`, `carried_start` and `online_step` from its runtime `data` alone: `effects`, `shared`, `form`, the
+  chart family's `default_control` and `min_rows`, and `band`, `bulk_band`, `log_first_step`. One compiled module then
+  serves a series whose dimension, cell positions or number of shared values differ from the exemplar it was emitted
+  with; emit it with the same `family` and `settings` as the others.
+- `online_rkppl_model` returns a new field `layout`, a pure kernel `data -> (effects, shared, form)` read from
+  ReactiveKernelsPPL's layout. It is `nothing` only where a cell owns part of a layout entry whose place moves with
+  the data. `online_entries` takes a keyword `layout` and returns `entry_inputs`, `entry_inputs_prepared` and
+  `entry_inputs_bindings`.
+- `online_entry_inputs(E; data)` is new. For a model record with a `layout`, `online_entry_inputs(model, settings;
+  data)` now gives the inputs of `data`'s own layout; before, it gave the exemplar's effects and shared values.
+- Unchanged: the start, carried and step entries and every number they take.
+
+## 0.1.2
+
+- **The first stage** (`prewarmup`, `prewarmup_warmup`; ext/first_stage.jl, ext/first_stage_entries.jl, needs
+  ReactiveKernelMethods). L-BFGS lanes from points such as prior draws run to the pooled MALA level. Then every step
+  is a draw, and a lane that stays low starts again from the pool's next point. `prewarmup_warmup` runs it and then
+  `online_warmup` from its end points. The stage is written once as kernels: the resumable entries `first_start` and
+  `first_step` run natively, emit to portable C++ and to JAX, and draw their numbers inside from per-lane seeds,
+  counter-based (`nuts_variates_kernel()`).
+- **Behaviour change:** the chart of `online_warmup` and of the online entries learns only from chains in the bulk by
+  default (`OnlineSettings(; learn = :bulk)`; `learn = :band`, from the arrival edge, is the former behaviour).
+- **Chart families.** `online_warmup`, `segment_online_nuts` and `online_entries` take `family`, a `ChartFamily`:
+  `EffectChartFamily()` (the default, the former chart) or `FewChartFamily(directions = 8)`, the few-directions
+  chart. The few chart is opt-in and not better where it has been tried (pilots: 148 gradients per effective draw
+  against 63). The entries hold the chart only as the family's control and read it through the family's bindings.
+- Requires ReactiveKernels 0.1.590 and ReactiveKernelMethods 0.1.51.
+
+## 0.1.1
+
+- The step size's target acceptance is a setting. `OnlineSettings(; target)` (default `ONLINE_TARGET`, 0.8) is the mean
+  acceptance every step-size rule of the warm-up aims at, in `online_warmup` and in the resumable entries
+  (`online_entries`, whose step entry already took `target` as an input) alike: the gain after a segment, the first-step
+  searches, the pooled step size of the stream and the dual averaging. `pooled_stream!` and `pooled_step_warmup!` take
+  `target` as a keyword, `gain_step` as a third argument and `first_step_size` as a keyword. A target outside (0, 1) is
+  refused (`online_target`). Behaviour at the default is unchanged.

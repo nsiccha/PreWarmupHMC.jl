@@ -1,0 +1,601 @@
+"""
+PreWarmupHMC finds a starting point for the initializer of a hierarchical model without any posterior draws.
+
+Many optimizer lanes (L-BFGS, memory 7) start from different points and advance together, one step per lane and
+round. They move in coordinates in which every effect is measured from where its prior and a Gaussian stand-in for
+the data put it together, in units of how tightly the two hold it. The stand-ins are solved again before every round
+from all lanes' stored points and gradients. Only first derivatives of the log density are used, and nothing is
+stored or solved in the square of the full dimension.
+
+A model enters as a ReactiveKernelsPPL model with its cells: see [`Target`](@ref). The lanes are [`lanes`](@ref).
+"""
+module PreWarmupHMC
+
+using LinearAlgebra
+using Statistics: mean, median, std
+using ADTypes: AutoEnzyme
+import DifferentiationInterface   # loads ReactiveKernelsPPL's gradient preparation together with Enzyme
+import Enzyme
+import LineSearches
+import ReactiveKernelsPPL
+
+export Target, StandIns, LaneEnds, lanes, ended
+
+include("target.jl")
+include("coordinates.jl")
+include("standins.jl")
+include("direction.jl")
+include("lanes.jl")
+
+# The warm-up that learns its chart while it runs: in files of their own, so that it can move.
+include("online/variates.jl")
+include("online/chart.jl")
+include("online/refit.jl")
+include("online/stepsize.jl")
+include("online/pooled.jl")
+include("online/warmup.jl")
+
+"""
+    reactive_lane_step(target; metric = :blocks)
+
+The lane step ([`step!`](@ref) with its defaults) as a ReactiveKernelMethods method, prepared for `target`: the step
+in the lane coordinates of the recipe's stand-ins. It exists once ReactiveKernelMethods and ReactiveKernels are
+loaded. Take a step with [`reactive_step`](@ref).
+"""
+function reactive_lane_step end
+
+"""
+    reactive_lbfgs_step(value_and_gradient, d)
+
+The same step as a ReactiveKernelMethods method in the coordinates of a function of `d` coordinates, without
+stand-ins: `value_and_gradient(q)` returns the log density at `q` and its gradient. Everything in this method but
+that function is written so that it can be emitted. It exists once ReactiveKernelMethods and ReactiveKernels are
+loaded. Take a step with [`reactive_step`](@ref).
+"""
+function reactive_lbfgs_step end
+
+"""
+    reactive_step(method, X, GX, LP, count, standins)
+    reactive_step(method, X, GX, LP, count)
+
+One step of a lane with the method of [`reactive_lane_step`](@ref) (with the stand-ins) or of
+[`reactive_lbfgs_step`](@ref) (without). The lane's stored points are the last `count` columns of `X` (newest
+last; model coordinates for a method with stand-ins), with their gradients in `GX` and their log densities in
+`LP`; the columns before them repeat the oldest stored point. Returns the three arrays and `count` after the step,
+the lane's `status` (`:moving` when it goes on), the `gradients` of the model it took, the step length `alpha`,
+which `direction` it went along (1: L-BFGS, 2: the gradient after a failed search), whether it `forgot` its stored
+points, and what the last `search` did (`halvings` is -1 when the step was not halved).
+"""
+function reactive_step end
+
+"""
+    reactive_online_nuts(t; max_depth = 10, rule = :dynamichmc)
+
+ReactiveKernelMethods' reactive NUTS on the frame density of the warm-up that learns its chart, prepared natively for
+`t`: the transition [`online_warmup`](@ref) takes. It exists once ReactiveKernelMethods and ReactiveKernels are loaded.
+"""
+function reactive_online_nuts end
+
+"""
+    segment_online_nuts(t; max_depth = 10, rule = :dynamichmc, family = default_family(t))
+
+ReactiveKernelMethods' NUTS segment (`nuts_segment_method`, one transition a call, the step size fixed) on the frame
+density of the warm-up that learns its chart (of the chart family `family`, a [`ChartFamily`](@ref);
+[`default_family`](@ref) by default), prepared natively for `t`, with counter-based variates
+([`OnlineSeeds`](@ref)). [`online_warmup`](@ref) learns only the per-effect chart, so it takes this transition for
+`family = EffectChartFamily()`; one of another family refuses the per-effect chart's control. A key `(seed, number)`
+is the chain's `number`-th draw of
+`nuts_variates`; a step-size search reads that number's standard normals ([`online_normals`](@ref)). These are the
+transitions and variates of the resumable entries ([`online_entries`](@ref)). It exists once ReactiveKernelMethods and
+ReactiveKernels are loaded.
+"""
+function segment_online_nuts end
+
+"""
+    online_entries(t; chains, settings = default_settings(t; chains), max_depth = settings.max_depth,
+                   rows = window_size(settings), family = default_family(t), nuts = nothing, bindings = nothing,
+                   data = NamedTuple(), layout = nothing, prepare = true, groups = false)
+    online_entries(model; chains, settings = default_settings(model; chains), max_depth = settings.max_depth,
+                   rows = window_size(settings), family = default_family(model), bindings = nothing,
+                   data = get(model, :data, NamedTuple()), prepare = true, groups = false)
+
+The warm-up that learns its chart (`ending = :evidence`) and its kept draws as resumable ReactiveKernelMethods
+entries over all chains: `start` (cold start from the chains' starting points to the first state), `carried` (carried
+start from warm positions, a previous chart vector `control` and per-chain `log_step`, validating and entering the
+stream directly or falling back to cold learning), and `step` (from a state to the next report point: a learning
+segment, then a batch of the stream). No number of transitions or draws is preset: learning ends on its evidence
+(`settings.cap` ends learning that the evidence has not ended; then `learned` stays false), and the stream ends once
+the smallest bulk ESS and the smallest tail ESS over every coordinate of the chains that count reach `settings.ess`
+and the largest rank-normalized R-hat is below `settings.rhat`, looked at every `settings.look` kept draws of the
+median chain. The looks read at most
+`settings.capacity` kept draws a chain, thinned evenly once a chain has more ([`OnlineSettings`](@ref)).
+`settings.draws` is not read.
+
+The chart learned is of the chart family `family` (a [`ChartFamily`](@ref)). By default it is
+[`default_family`](@ref)'s: the few-directions chart ([`FewChartFamily`](@ref)) when a cell is coupled (`coupled =
+true` in [`Target`](@ref)'s `cells`), the per-effect chart ([`EffectChartFamily`](@ref)) otherwise. The default
+`settings` are [`default_settings`](@ref)'s, whose target acceptance is 0.95 when a cell is coupled and 0.8
+otherwise: the few-directions chart needs the smaller steps in a Gaussian process's tail.
+The entries hold it only as its control, a vector of the family's fixed length, and read it only through the family's
+bindings, so they are the same for every family.
+
+`data::NamedTuple` is an opaque runtime model-data record threaded into `start`, `carried`, and `step`, carried in the
+record every chart binding takes (`online_frame_control(control, effects, shared, form, data)`), and forwarded to the
+model kernels (`density`, `prior`, `pullback`, `prior_rows`, `pullback_rows`); its type (never its values or lengths)
+fixes the emitted C++/WASM ABI, so one compiled module serves any dataset of the same model. The natively prepared
+entries take it the same way: they are prepared with `data` declared the same for every call of a run
+(ReactiveKernelMethods 0.1.55), so entries prepared on one dataset run another dataset's `data` of the same type, also
+one of other array lengths, without a new preparation; its `effects`, `shared` and `form` must be the exemplar's (for
+another dimension or other cells, use the emitted module and `entry_inputs`). Use `prepare = false` for emit-only
+C++/WASM builds to skip native `prepare_julia`.
+
+With `bindings = nothing` the model, its chart and the NUTS segment are bound natively (`nuts`, by default
+`segment_online_nuts(t; max_depth, family)`); with [`online_closed_bindings`](@ref) (for the same `family`; or by
+passing a closed `model` record such as from [`online_rkppl_model`](@ref)) every binding is a kernel and the entries
+emit to C++ (`cpp_source(entries.step; bindings)`, `cpp_source(entries.start; bindings = (; bindings.vg_model))`, and
+`cpp_source(entries.carried; bindings =
+(; bindings.vg_model, bindings.frame_rows, bindings.sits))`, `cpp_source(entries.draws; bindings = (; bindings.refit))`).
+The result holds the compiled `start`, `carried`, `draws` and `step`, their prepared native forms, the constant inputs
+(`inputs`, `start_inputs`, `carried_inputs`, `draws_inputs`), the report buffers (`reports0`) and the empty state
+(`state0`). Run it with [`online_start`](@ref), [`carried_start`](@ref) or [`draws_start`](@ref) and
+[`online_step`](@ref). See the package extension. It exists once ReactiveKernelMethods and ReactiveKernels are loaded.
+
+With `groups = true` the result also holds, in `groups`, three entries that run the chains in groups:
+[`online_group`](@ref) steps any subset of the chains from one barrier to the next, [`online_absorb`](@ref) copies a
+group's chains into the coordinator's record, and [`online_coordinate`](@ref) does the work at a barrier. Every grouping
+gives the draws `step` gives, bit for bit. The entries are `groups.group`, `groups.absorb` and `groups.coordinate`,
+emitted as `step` is (`cpp_source(entries.groups.group; bindings = (; bindings.variates, bindings.segment_model,
+bindings.segment_frame, bindings.model_rows))`, `cpp_source(entries.groups.absorb)`,
+`cpp_source(entries.groups.coordinate; bindings)`). A group's entry holds only its chains' state, the barrier's few
+values and its buffers for the barrier; the window and the store stay with the coordinator.
+
+With the model's `layout` (a pure kernel `data -> (effects, shared, form)`; a `model` record's own, as
+[`online_rkppl_model`](@ref) gives it) the result also holds `entry_inputs`, a fourth entry that gives a dataset's
+inputs of the other three from its runtime `data` alone: `effects`, `shared`, `form`, the family's `default_control`
+and `min_rows`, and `band`, `bulk_band` and `log_first_step` (what [`online_entry_inputs`](@ref) lists). It emits as
+`cpp_source(entries.entry_inputs; bindings = entries.entry_inputs_bindings)`, or `cpp_entry(resolved_kernel(
+entries.entry_inputs; bindings = entries.entry_inputs_bindings); want = :result, name = :online_inputs)` beside the
+others, so one compiled module serves a dataset whose dimension, cells or layout differ from the exemplar's. It takes
+`data` and the settings' `bulk` (`entries.entry_inputs.inputs` holds the exemplar's: the `bulk` the entries were built
+with), so the module gives `bulk_band` for any `bulk`; the chart family's numbers are written into it. Without a
+layout it is `nothing`.
+
+Every numeric setting is an input of the emitted entries, not compiled into them: `start`, `carried`, `draws` and
+`step` (and the group entries) take the chain count with their arrays, the step takes `target`, `max_depth`,
+`segment` (`n_seg`), `rounds_per_batch` and the others (`entries.inputs`), the step and `draws` take `levels` (the
+effects chart's refit; see `entries.inputs.levels`) and the inputs entry takes `bulk`. Natively the entries are
+prepared for the settings they are built with.
+
+The chain count of a call is the columns of `X0` for `start` and `carried`, of the state's `R` for the others. `seeds`,
+`mine`, `carried`'s `log_step` and every input that holds one entry or one column a chain (the state's `F`, `X`,
+`log_step`, `next_t`, `warming`, `kept` and the like, a group's part in `absorb`) must hold as many, or the call throws
+`DimensionMismatch`: an emitted entry, which takes arrays of any length, returns status 1 and writes no output.
+"""
+function online_entries end
+
+"""
+    online_start(entries, X0; data = entries.start_inputs.data) -> state
+
+The cold start entry of [`online_entries`](@ref): from the chains' starting points (columns of `X0`) under runtime
+`data` to the first state (`phase = 0`), with the reports empty: the whole record the step entry takes.
+"""
+function online_start end
+
+"""
+    carried_start(entries, X0, control, log_step = fill(NaN, entries.chains); data = entries.carried_inputs.data) -> state
+    carried_start(entries, X0, chart, log_step = fill(NaN, entries.chains); data = entries.carried_inputs.data) -> state
+
+The carried start entry of [`online_entries`](@ref): from starting points `X0` (columns in model coordinates), a
+carried chart (`control` vector, a [`Chart`](@ref) for [`EffectChartFamily`](@ref), or `nothing` to fall back to cold
+learning) and per-chain
+`log_step` (a vector, a shared scalar, or `NaN` for chains whose step size should be searched in the carried frame at
+the start of the stream) under runtime `data`.
+
+Validates finite model states at `X0`, the family's `sits` on `X0` (`control[1] != 0`, finite entries, the family's
+own conditions such as a positive diagonal of `L`, and the round trip), and finite mapped frame states `(R, F, G)` via
+`frame_rows` (using only the `C` model evaluations at `X0`). On success returns a
+`phase = 2` state (`learned = true`, `learning = 1.0`, `control` installed) so [`online_step`](@ref) enters the
+pooled step-size stream directly; on any failure falls back cleanly to the cold `phase = 0` state (`control = 0`,
+`learned = false`, `learning = 0.0`).
+"""
+function carried_start end
+
+"""
+    draws_chart(entries, D, GD, logw = zeros(size(D, 2)); data = entries.draws_inputs.data) -> (; control, X0, numbers, used)
+
+The `draws` entry of [`online_entries`](@ref): today's chart fitted from carried draws before the first transition.
+`D` holds the draws (one a column, in today's model coordinates), `GD` the gradients at them (today's density's, or
+yesterday's posterior's: the entry evaluates no density, so what they cost is the caller's to count) and `logw` a log
+weight a draw (equal by default). The fit is the learning's own refit, from the family's default chart, on the draws
+whose position, gradient and log weight are all finite, each weighted `exp(logw - maximum(logw))`; it uses every draw
+passed. It takes 1 to `entries.rows` draws, the learning window's rows (16,000 with the default settings, as many as
+16 chains store): a caller with more passes a subset of its choice, and what the gradients at them cost grows with
+how many it passes. The emitted entry takes the window's shape, `D` and `GD` with `entries.rows` columns and `logw`
+as long, of which the first `ndraws` (a runtime input) are draws and the rest padding it ignores; this function pads
+for you. `X0` are the `entries.chains` draws the chains start
+from: systematic resampling on the weights at the midpoints `(k - 1/2) / chains` (equal weights: draws evenly spaced
+over their order). With fewer usable draws than the family's `min_rows`, `control` is all zeros. `numbers` are the
+refit's seven trace numbers (`NaN` without a refit) and `used` the number of draws it weighed. Start the chains with
+[`carried_start`](@ref)`(entries, X0, control, log_step)`, which checks that the chart holds them and otherwise
+starts cold, bit for bit; [`draws_start`](@ref) does both.
+"""
+function draws_chart end
+
+"""
+    draws_start(entries, D, GD, logw = zeros(size(D, 2)); log_step = fill(NaN, entries.chains),
+                data = entries.draws_inputs.data) -> state
+
+[`draws_chart`](@ref) then [`carried_start`](@ref) from its `X0` and `control` with `log_step`: a `phase = 2` state
+when the fitted chart holds the starts, the cold start from them otherwise. The model evaluations it spends are the
+carried start's `C`, at the starts.
+"""
+function draws_start end
+
+"""
+    DailySettings(; k_gate = 0.7, gate_share = 0.1, prune = 1e-3, chart_rows = 4.0, agree = 0.01)
+
+The daily update's settings, each a runtime input of the weighing entry ([`daily_weigh`](@ref)):
+
+- `k_gate`: the carried draws count for nothing that day when their Pareto shape `k̂` is above it, or not a number
+  (0.7, Vehtari et al. 2024's limit for reliable PSIS with a few thousand draws);
+- `gate_share`: nor when the effective size they would count for, yesterday's times their share, is below this share
+  of the target ESS: `k̂` alone does not catch a collapsed day (0.53 at a share of 3% on a daily EpiNow2 model), and so
+  few effective draws neither save much nor give rule B's carried estimate any precision;
+- `prune`: a carried draw below `prune / n` of the weight is dropped (1e-3);
+- `chart_rows`: today's chart is fitted from `chart_rows` times the target ESS rows resampled from the carried draws,
+  or from as many as are kept (4);
+- `agree`: rule B's family-wise level. With carried draws that count, the fresh draws end the run once their bulk
+  and tail ESS reach the shortfall `ess - ess_carried` and, in every model coordinate, their mean minus the carried
+  weighted mean over `sqrt(var_f / bulk ESS_f + sd_c^2 / ess_carried)` stays below `Phi^-1(1 - agree / (2 d))`
+  (0.01; [`online_step`](@ref)'s `carried`).
+"""
+Base.@kwdef struct DailySettings
+    k_gate::Float64 = 0.7
+    gate_share::Float64 = 0.1
+    prune::Float64 = 1e-3
+    chart_rows::Float64 = 4.0
+    agree::Float64 = 0.01
+end
+
+"""
+    daily_weigh(entries, X, lw0, lp0, lp1; ess_prev, u = 0.5, daily = DailySettings(),
+                ess_target = settings.ess) -> (; lw, khat, share, ess_carried, gated, enough, kept, dropped_weight,
+                                                count, mean_c, sd_c)
+
+The daily update's weighing: yesterday's result carried into today's coordinates, `X` (one draw a
+column, at most the learning window's `entries.rows`), with its log weights `lw0`, the log density `lp0` each was drawn
+from (yesterday's posterior times the prior of the day's new coordinates) and today's log density `lp1` at it, and
+yesterday's effective size `ess_prev`. It evaluates no density: `lp1` is the host's (values only, no gradient).
+
+- **PSIS:** the log ratios `lw0 + lp1 - lp0` are Pareto-smoothed (r_eff 1, as arviz-stats 1.3's `psislw`; a ratio
+  that is not a number weighs 0) and normalized. `khat` is the Pareto shape; `share` the drop in Kish's effective size
+  `1 / sum w^2` the day's weights cause.
+- **The gate:** unless `khat > daily.k_gate` (or not a number) or `ess_prev * share < daily.gate_share * ess_target`
+  (`gated`), the carried draws count for `ess_carried = ess_prev * share`; gated, for 0. Either way they still give
+  today's chart and the chains' starts.
+- **Pruning:** a draw below `daily.prune / n` of the weight is dropped; `lw` are the kept draws' normalized log
+  weights (`-Inf` for the dropped), `kept` their number and `dropped_weight` the weight dropped.
+- **`enough`:** the carried draws alone reach `ess_target`: the day's result is the weighted carried set, at no
+  gradient.
+- **Today's chart:** otherwise `count[i]` is how often draw `i` was taken by systematic resampling of
+  `min(kept, ceil(daily.chart_rows * ess_target))` points at offset `u` (`0 <= u < 1`). Fit the chart with
+  [`draws_chart`](@ref)`(entries, X[:, rows], GD, log.(count[rows]))` on the rows with `count > 0` and today's
+  gradients `GD` at them; it also picks the chains' starts from them by weight.
+- **`mean_c`, `sd_c`:** every coordinate's weighted mean and standard deviation over the kept draws, the carried
+  estimate the fresh draws are tested against (rule B).
+"""
+function daily_weigh end
+
+"""
+    daily_result(entries, X, lp1, weighed, state = nothing) -> (; X, lw, lp, ess, fresh, fresh_wanted, cost)
+
+The daily update's result: the carried draws `X` that kept
+weight in [`daily_weigh`](@ref)'s `weighed`, with log weights `log(a) + weighed.lw`, then the fresh draws of the day's
+run, every `stride`-th kept draw of each counted chain up to its cut, each `log(1 - a) - log(fresh)`, where
+`a = ess_carried / (ess_carried + ess_fresh)` and `ess_fresh` is the smaller of the run's last bulk and tail ESS. The
+stride keeps about `2 ess_fresh` fresh draws (`fresh_wanted`), or as many as the window's `rows` columns leave after
+the carried draws (`fresh`): build the entries with `rows` at least the carried set plus `2 settings.ess` (the default
+window's 16,000 is). `state` is the step entry's final state; without it, allowed only when the carried draws were
+`enough` (`ArgumentError` otherwise), the result is the weighted carried set. On a gated day (`ess_carried = 0`) it is
+the fresh draws alone.
+
+`lp` is `lp1` at the carried draws and NaN at the fresh ones: tomorrow's weighing needs today's log density at every
+draw, which for a fresh draw the host computes (one value, no gradient) or takes from the run. `ess` is
+`ess_carried + ess_fresh`, tomorrow's `ess_prev`.
+
+`cost` is the day's model work by stage: `weighing_evaluations`, one log density (no gradient) at each carried draw,
+the `lp1` the weighing read; `chart_gradients`, one gradient at each of the chart's rows (the carried draws with a
+positive `weighed.count`, which `draws_start` takes), 0 without a run (a day the carried draws are enough fits no
+chart); `sampling_gradients`, the run's gradients to its end in lockstep (`chains` a round of the stream, as the look
+that ended it counts them), 0 without a run.
+"""
+function daily_result end
+
+"""
+    online_step(entries, seeds, state; stop = false, data = entries.inputs.data, carried = nothing) -> (state, reports)
+
+The step entry of [`online_entries`](@ref): from `state` to the next report point, with one seed per chain and runtime
+`data`. `reports` holds `finished`, `progress`, `learning`, the learning segment's `trace` row, the kept draws
+completed in the call and the call's look (`look_row`). `state` may carry reports (from [`online_start`](@ref),
+[`carried_start`](@ref), or a call's merged in); without them the step takes empty ones.
+
+The stream ends on its evidence: the chains that count (at least half the median number of kept draws, and 8) reach
+`settings.ess` in bulk and tail ESS with R-hat below `settings.rhat`, and every chain with at least 8 kept draws, counted
+or not, agrees with them (their R-hat, each cut to the fewest, is below `settings.rhat` too). A chain left out for
+lagging therefore holds the end until its draws agree; one still warming up, with fewer than 8, does not.
+
+With `carried = (; ess_carried, mean_c, sd_c)` from the daily update's weighing ([`daily_weigh`](@ref)) and
+`ess_carried > 0`, the end is rule B instead: the counted chains' bulk and tail ESS reach the shortfall
+`settings.ess - ess_carried`, and in every model coordinate their mean minus the carried weighted mean `mean_c`, over
+`sqrt(var / bulk ESS + sd_c^2 / ess_carried)`, stays below the two-sided normal quantile at family-wise level `agree`
+([`DailySettings`](@ref), 0.01; an `agree` field of `carried` overrides it) over the coordinates. R-hat is not
+asked: the chains start from carried posterior draws, and what it would catch is what the agreement tests. The
+standard end still ends the run if it comes first (fresh draws that never agree with the carried ones: the end of a
+day without carried draws). Pass the same `carried` on every call of the run; `ess_carried = 0` (a gated day) is the
+standard end.
+`stop = true` ends the run in this call instead (a host out of time): in the stream
+with a last look at the draws kept so far and the same end as the evidence's, before it with no kept draws
+(`state.status = 1`) and `state.X` and `state.next_control` as learning left them. Either way the call is
+`finished`, and `state.stopped` says the run ended before its evidence.
+
+A chain that cannot move, such as one whose log density is not finite where it starts, does not hold the others up:
+learning takes its step size to its floor, the pooled step size leaves it out, and it never ends its warm-up
+(`state.warming`), keeps no draws (`state.kept`) and is not counted (`state.counted`; `state.F` holds its log density).
+The other chains end their warm-up and the run ends on their evidence.
+
+At `phase = 4` (`reports.finished == true`), `state.control` remains the frozen sampling chart, `state.X` holds every
+chain's final position in model coordinates, and `state.next_control` holds a chart refitted once from the stream's
+kept draws (falling back to `state.control` when fewer than the family's least number of rows, `max(32, 2 (p + 1))`
+for [`EffectChartFamily`](@ref), are finite or the candidate fails `sits`), ready together with `log.(state.step)` (or `state.pool_log_step`) for a subsequent [`carried_start`](@ref).
+
+Neither fraction is a share of a preset warm-up length; there is none, and no report divides by `settings.cap`.
+
+- `progress`: the smaller of the latest look's bulk and tail ESS over `settings.ess`, in [0, 1]. It is 0 while
+  learning and before the first look, and can fall when a later look, on more draws, estimates less. `state.ess_bulk`,
+  `state.ess_tail` and `state.rhat` are that look's numbers (NaN before it); `reports.look_row` is a call's look, as
+  a row: the kept draws a chain it covers, the chains counted, the gradients so far
+  (the chart's, then `C` for the stream's first evaluation and `C` a round), the bulk ESS, tail ESS and R-hat (NaN
+  when the call did not look), then the largest R-hat over every chain with at least 8 kept draws, counted or not
+  (NaN unless the counted chains had met the evidence at that look), then rule B's largest z (NaN unless carried
+  draws count and the fresh ESS had met their shortfall at that look).
+- `learning`: how close learning is to ending if the chart improves no further ([`online_end`](@ref)'s rule as a
+  fraction), in [0, 1]. It is 0 until more than half of the chains are in the bulk, then the smaller of the losses
+  watched over the `2 flat_segments` the rule needs and the transitions since then over twice those to the last mark.
+  It falls back to 1/2 when the mark moves (the chart improved) and to 0 when the chains leave the bulk. It is 1 once
+  learning has ended; `state.learned` says whether by the evidence (true) or at `settings.cap` (false).
+"""
+function online_step end
+
+"""
+    online_group(E, seeds, record, mine; data = E.inputs.data) -> part
+
+One group's step, for entries built with `online_entries(...; groups = true)`: the chains `mine` (a `Bool` mask over
+the chains) from the last barrier to the next, from their state in `record` and the last barrier's values there. In
+learning it runs one segment of each chain; in the stream, the rounds to the end of the batch. It returns the group's
+chains' state and what the barrier needs; pass it to [`online_absorb`](@ref) with the same `mine`. Groups read nothing
+of each other, so they can run at once (threads, workers, devices), each from the same `record`.
+"""
+function online_group end
+
+"""
+    online_absorb(E, record, part, mine) -> record
+
+Copies the chains `mine` of a group's `part` ([`online_group`](@ref)) into the coordinator's `record`.
+"""
+function online_absorb end
+
+"""
+    online_coordinate(E, seeds, record; stop = false, data = E.inputs.data, carried = nothing) -> (record, reports)
+
+The work at a barrier, for entries built with `online_entries(...; groups = true)`. Once every chain has run since the
+last barrier ([`online_group`](@ref), then [`online_absorb`](@ref)), it does what that phase needs:
+
+- in learning: the window, the refit, the step sizes and the evidence that ends learning;
+- in the stream: it replays the warming chains' reports in (round, chain) order through the pooled step size, merges
+  the kept draws in that order, then does the warm-up endings, the window, the store and the look.
+
+Then it prepares what the next stretch needs before any group runs: the first step-size searches (after
+[`online_start`](@ref)), or the stream's start (when learning ends, or after [`carried_start`](@ref)). A run is
+
+    record, reports = online_coordinate(E, seeds, online_start(E, X0))
+    while !reports.finished
+        parts = [online_group(E, seeds, record, m) for m in masks]     # at once, if wanted
+        for (m, p) in zip(masks, parts)
+            record = online_absorb(E, record, p, m)
+        end
+        record, reports = online_coordinate(E, seeds, record)
+    end
+
+`masks` is any partition of the chains, and it may change from one barrier to the next. Every grouping gives the
+draws [`online_step`](@ref) gives, bit for bit.
+
+`stop`, `data` and `carried` are as for `online_step`. A `stop` after the groups have run keeps their stretch. The
+`reports` are `online_step`'s; `reports.kept_*` holds the draws kept since the last barrier.
+
+Two kinds of single-chain work run in the coordinator, one chain after another:
+
+- the step-size searches, which cover every chain at the start and, after each learning segment, the chains not yet
+  in the bulk. A search costs a few gradients, against a segment's hundreds.
+- the first trajectory of each chain's stream and the one after its warm-up ends: two trajectories a chain per run.
+"""
+function online_coordinate end
+
+"""
+    online_entry_inputs(t, settings; data = NamedTuple(), family = default_family(t)) -> (; start, carried, step)
+    online_entry_inputs(model, settings; data = get(model, :data, NamedTuple()), family = default_family(model))
+        -> (; start, carried, step)
+
+The dataset- and dimension-dependent fixed inputs of `online_start`, `carried_start`, and `online_step` (`effects`,
+`shared`, `form`, `default_control`, `data`, plus `band`, `bulk_band`, `min_rows`, `log_first_step` for `step`; the
+control and `min_rows` the chart family's). Use
+these to supply a new dataset (including one with different runtime dimensions or cell counts) to a single compiled
+C++ or WebAssembly module emitted from an exemplar dataset of the same model.
+
+For a model record with a `layout` (from [`online_rkppl_model`](@ref)) they are its inputs entry's under `data` and
+`settings.bulk` (see [`online_entries`](@ref)), the numbers the emitted `online_inputs` gives for the same `data` and
+`bulk`; for a record without, its own `effects` and `form`.
+
+    online_entry_inputs(entries; data = entries.inputs.data, bulk = entries.entry_inputs.inputs.bulk)
+        -> (; start, carried, step)
+
+The same from entries built with a layout: their inputs entry run natively under `data` and `bulk` (by default the
+settings' `bulk` the entries were built with), as the emitted `online_inputs` runs.
+"""
+function online_entry_inputs end
+
+"""
+    online_rkppl_model(built, plan; cells, noise_log_scale = nothing, backend = AutoEnzyme()) -> NamedTuple
+
+Build a closed runtime-data model record `(; density, prior, pullback, prior_rows, pullback_rows, data, data_names,
+derived_names, names, effects, shared, form, coupled, layout)` directly from a `ReactiveKernelsPPL` `(built, plan)` pair
+and cell specification `cells` (as [`Target`](@ref)'s, a cell's `coupled = true` included), suitable for
+[`online_closed_bindings`](@ref) and [`online_entries`](@ref). `coupled` says, per effect, whether its cell is coupled;
+it picks the entries' default chart family ([`default_family`](@ref)).
+
+The runtime `data` record matches `ReactiveKernelsPPL`'s C++ boundary (raw caller-named data followed by `:data`
+derived values); neither dataset values nor runtime cell lengths are baked into the emitted C++/WASM source.
+
+`layout` is the model's layout under any runtime data, a pure kernel `data -> (effects, shared, form)` that reads the
+cells' places and the dimension from ReactiveKernelsPPL's layout (its position reads), checked against `effects`,
+`shared` and `form` on the exemplar; [`online_entries`](@ref) makes the inputs entry from it. It is `nothing` where a
+cell owns only part of a layout entry whose place depends on the data.
+"""
+function online_rkppl_model end
+
+"""
+    online_rkppl_data(plan) -> NamedTuple
+    online_rkppl_data(model, plan) -> NamedTuple
+
+Extract the runtime `data` record for a bound `ReactiveKernelsPPL` `plan` in the exact field order expected by
+[`online_rkppl_model`](@ref) (and verify field-name agreement when `model` is passed).
+"""
+function online_rkppl_data end
+
+"""
+    online_closed_bindings(t, model; chains, settings = default_settings(t; chains), max_depth = settings.max_depth,
+                           rows = window_size(settings), family = default_family(t),
+                           data = get(model, :data, NamedTuple()))
+    online_closed_bindings(model; chains, settings = default_settings(model; chains), max_depth = settings.max_depth,
+                           rows = window_size(settings), family = default_family(model),
+                           data = get(model, :data, NamedTuple()))
+
+The bindings of [`online_entries`](@ref) as ReactiveKernels kernels throughout, for a model written as graphs: with
+them the entries emit to portable C++. `model` gives `prior`, `density`, `pullback`, `prior_rows` and `pullback_rows`
+as pure kernels taking a trailing `data` input (legacy data-free kernels are adapted automatically when
+`data === NamedTuple()`), the bindings of the chart family's frame density and maps on many points
+([`online_methods`](@ref)' for [`EffectChartFamily`](@ref)), plus optionally `target` (`have = (:position, :control)`,
+`want = (:logdensity, :gradient)`; when omitted, derived automatically from `density(position, control.data)`). The
+NUTS segment is ReactiveKernelMethods' `nuts_segment_method` on the model's density and on its frame density, and the
+variates are `nuts_variates`' kernel. See the package extension.
+"""
+function online_closed_bindings end
+
+"""
+    online_methods(t; rows = 64, levels = 4, data = NamedTuple(), prepare = true)
+
+The pieces of the warm-up that learns its chart as ReactiveKernelMethods methods, prepared for `t` and a window of
+`rows` rows: the sampler's density in a chart's frame ([`online_frame`](@ref)) and the refit
+([`online_refit`](@ref)), written so that they can be emitted. `data` fixes the runtime model-data record type. It
+exists once ReactiveKernelMethods and ReactiveKernels are loaded.
+"""
+function online_methods end
+
+"""
+    online_frame(methods, chart, r; data = methods.data) -> (; f, g, x, lp, gx)
+
+The frame method: at frame position `r` under `chart` and runtime `data`, the frame log density `f` and its gradient
+`g`, the model point `x` and the model's log density `lp` and gradient `gx` there ([`frame_density!`](@ref)'s numbers).
+"""
+function online_frame end
+
+"""
+    online_refit(methods, X, GX, w, old; data = methods.data) -> Chart, RefitInfo
+
+The refit method: [`refit_chart`](@ref) on the window's rows under runtime `data`, with rows of weight 0 in place of
+draws not held.
+"""
+function online_refit end
+
+"""
+    online_step_methods(d, chains, rows; settings) -> methods
+
+The warm-up's bookkeeping as ReactiveKernelMethods methods: [`online_segment`](@ref), [`online_ending`](@ref),
+[`online_pooled`](@ref) and [`online_dual`](@ref). The segment's gain and the dual averaging aim at `settings.target`;
+the pooled round at its `PooledStep`'s `target`. It
+exists once ReactiveKernelMethods and ReactiveKernels are loaded.
+"""
+function online_step_methods end
+
+"""
+    online_segment(methods, lp_now, acceptance, log_step, S, LP, now; in_since = nothing, evidence = false)
+        -> (; edge, arrived, inside, most, learn_from, w, log_step)
+
+After a segment: the arrival edge of the chains' log densities `lp_now` ([`arrival_edge`](@ref)), which chains have
+arrived, which are in the bulk and whether more than half are ([`in_bulk`](@ref)), the weights of the window's rows
+with transition numbers `S` and log densities `LP` after `now` transitions ([`online_weights`](@ref)), and each
+chain's next log step size ([`gain_step`](@ref)). With `evidence` (learning ends on its evidence), once more than half
+of the chains are in the bulk the rows from before that get no weight ([`learn_from`](@ref); `in_since` as
+[`OnlineEnd`](@ref) holds it before the segment).
+"""
+function online_segment end
+
+"""
+    online_ending(methods, E, transitions, most, loss) -> (; in_since, ring, losses, mark, since, learned)
+
+[`online_end`](@ref) as a method: the evidence `E` after a segment, without changing `E`. `ring` holds the last
+`flat_segments` losses watched, `losses` how many were watched since more than half of the chains were in the bulk.
+"""
+function online_ending end
+
+"""
+    online_pooled(methods, P, ended, acceptance, step; arrived = trues(length(ended))) -> (; settled, P)
+
+[`pooled_round!`](@ref) as a method: whether every chain has finished warming after the round, and the pooled state after it
+(a new [`PooledStep`](@ref); `P` is not changed). A chain's warm-up ends only where `arrived` is true (in the bulk).
+"""
+function online_pooled end
+
+"""
+    online_dual(methods, center, iteration, error_sum, log_average, acceptance) -> (; iteration, error_sum, log_average, step)
+
+One transition of each chain's dual averaging ([`dual_step!`](@ref)).
+"""
+function online_dual end
+
+"""
+    prewarmup(t::Target, pool; chains = 16, seeds = 1:chains, seconds = 600, max_steps = 1000, states = 4096,
+              rounds = 64, data = NamedTuple(), entries = nothing) -> NamedTuple
+
+The first stage (ext/first_stage.jl, ext/first_stage_entries.jl; needs
+ReactiveKernelMethods) from the points `pool` (coordinates × points, e.g. draws from the model's prior). `chains`
+L-BFGS lanes, from the pool's first `chains` points, run to the pooled MALA level. Then every step is a draw, and a
+lane that stays low, or whose log density is not finite, starts again from the pool's next point (no new start once
+the pool is used up). Each lane draws
+its numbers from its seed in `seeds`, counter-based (lane c's k-th number is number k of `seeds[c]`, as `OnlineSeeds`).
+`seconds` bounds the draws part, counted from its start: lanes still running then are returned where they are
+(`timed`). `max_steps` bounds an optimizer lane's iterates, `states` the draws' states; `rounds` is how many states one
+call of the entries makes. `data` is the entries' runtime data input, which the model's binding takes as
+`density(x, data)`, as in the online entries (`NamedTuple()` for a data-free target; a `Target` is bound as the online
+entries bind it, with its own data). `entries` reuses compiled entries of the same dimension, chains and pool size.
+
+Returns `x` (coordinates × chains: the warm-up's starting points) with their log densities `lp`, `gradients` (all
+the model evaluations, each with its gradient) and `gradients_by_lane`, `new_starts`, `left_below` (the lanes ended
+below the level), `below` (every lane handed on below the level: the stage ended it there, its log density is not finite, or it is
+still running and has not reached the level since it (re)started; a host may replace such starts), `level` and
+`optimizer_level`, `timed`, `status` (0, or 1 if a buffer outgrew its capacity), `calls`,
+`seconds`, the entries' last `state` and the `entries`.
+"""
+function prewarmup end
+
+"""
+    prewarmup_warmup(t::Target, pool, nuts, rng; settings = OnlineSettings(), seconds = 600,
+                     seeds = 1:settings.chains, on_round = nothing, on_batch = nothing, kwargs...)
+        -> (; stage, warmup, warmup_seconds)
+
+[`prewarmup`](@ref) with `settings.chains` chains, then [`online_warmup`](@ref) (with `nuts`, `rng` and `settings`) from
+its end points. `stage` is the first stage's result, `warmup` the warm-up's. `kwargs` go to `prewarmup` (`data`
+among them).
+"""
+function prewarmup_warmup end
+
+end

@@ -1,0 +1,1027 @@
+# The few-directions chart as ReactiveKernelMethods methods: the
+# effects' likelihood curvature is a diagonal plus K directions,
+#
+#     R = diag(dl) + UF UF',      dl (J), UF (J, K),
+#
+# so that nothing stored or computed grows with the square of the number of effects J; every solve is K by K.
+#
+# Written once, here, for every target: natively through ReactiveKernelMethods, and emitted to JAX and portable C++.
+# The arithmetic is on a generic `Target`: effect j has the prior location mu[j] and log scale ls[j]
+# at the shared values theta (`t.prior`), s = exp(ls); the chart works in the standardized effect z = (b - mu) / s,
+# which the model holds as x = form mu + f z with f = exp(form ls) (form 1: the effect itself; 0: z). The prior's
+# third value (a noise log scale) is not used by this chart.
+#
+# The map, with dg = 1 + s^2 dl, h = dg^-1/2, A = diag(s h) UF (J, K), Lg Lg' = I + A'A:
+#
+#     theta = m + Lp r[shared]                       (the shared values' Gaussian)
+#     a = h (w - A (I + A'A)^-1 A'w),  w = s h (e + B theta)
+#     z = a + h (q - A Lg^-T (I + Lg)^-1 A'q),  q = r[effects]
+#     log volume = sum log diag Lp + sum form ls - 1/2 sum log dg - sum log diag Lg
+#
+# and its gradient is written out by hand (reverse order, the Cholesky factor's adjoint included), so that the frame
+# density's gradient needs one call of the model's gradient and one of the prior's pullback, as in piece B's chart.
+# The model enters through ext/online_methods.jl's bindings (`online_bindings`), each taking the runtime `data`
+# (`NamedTuple()` for a data-free target) as its last argument, so one compiled method serves several data sets.
+#
+# Like ext/online_methods.jl, the helpers read and write single elements, for the portable C++ emission.
+
+# ---------------------------------------------------------------- small pieces
+
+# I + A'A.
+@traceable function few_gram(A)
+    J = size(A, 1)
+    K = size(A, 2)
+    G = zeros(K, K)
+    for k in 1:K
+        for l in 1:K
+            s = k == l ? 1.0 : 0.0
+            for j in 1:J
+                s = s + A[j, k] * A[j, l]
+            end
+            G[k, l] = s
+        end
+    end
+    G
+end
+
+# A'v.
+@traceable function few_tmul(A, v)
+    J = size(A, 1)
+    K = size(A, 2)
+    out = zeros(K)
+    for k in 1:K
+        s = 0.0
+        for j in 1:J
+            s = s + A[j, k] * v[j]
+        end
+        out[k] = s
+    end
+    out
+end
+
+# A u.
+@traceable function few_mul(A, u)
+    J = size(A, 1)
+    K = size(A, 2)
+    out = zeros(J)
+    for j in 1:J
+        s = 0.0
+        for k in 1:K
+            s = s + A[j, k] * u[k]
+        end
+        out[j] = s
+    end
+    out
+end
+
+# I + L.
+@traceable function few_plus_identity(L)
+    K = size(L, 1)
+    N = zeros(K, K)
+    for k in 1:K
+        for l in 1:K
+            N[k, l] = L[k, l] + (k == l ? 1.0 : 0.0)
+        end
+    end
+    N
+end
+
+# The effects' prior scales at the shared values, and f = exp(form ls).
+@traceable function few_scales(ls, form)
+    J = length(ls)
+    s, f = zeros(J), zeros(J)
+    for j in 1:J
+        s[j] = exp(ls[j])
+        f[j] = exp(form[j] * ls[j])
+    end
+    (s, f)
+end
+
+# ---------------------------------------------------------------- the map
+
+# The chart's pieces, keeping what the gradient needs: the effects' location in the chart `c = e + B theta`, `dg`,
+# `h`, `A`, the Cholesky factor `Lg` of I + A'A, `w`, `beta = (I + A'A)^-1 A'w` and the mean `a`.
+@traceable function few_parts(s, theta, dl, UF, e, B)
+    J = length(s)
+    K = size(UF, 2)
+    p = length(theta)
+    c, dg, h, w = zeros(J), zeros(J), zeros(J), zeros(J)
+    A = zeros(J, K)
+    for j in 1:J
+        dg[j] = 1.0 + s[j] * s[j] * dl[j]
+        h[j] = 1.0 / sqrt(dg[j])
+        sigma = s[j] * h[j]
+        for k in 1:K
+            A[j, k] = sigma * UF[j, k]
+        end
+        t = e[j]
+        for k in 1:p
+            t = t + B[j, k] * theta[k]
+        end
+        c[j] = t
+        w[j] = sigma * t
+    end
+    Lg = online_cholesky(few_gram(A))
+    beta = online_backward(Lg, online_forward(Lg, few_tmul(A, w)))
+    Ab = few_mul(A, beta)
+    a = zeros(J)
+    for j in 1:J
+        a[j] = h[j] * (w[j] - Ab[j])
+    end
+    (c, dg, h, A, Lg, w, beta, a)
+end
+
+# The model point of chart position `q`, with the pieces of the way there that the gradient needs: `u = A'q[effects]`,
+# `v1 = (I + Lg)^-1 u`, `zc = Lg^-T v1`, `y0 = q[effects] - A zc` and the standardized effects `z = a + h y0`.
+@traceable function few_to_model(q, mu, f, form, a, h, A, Lg, effects)
+    J = length(effects)
+    qe = zeros(J)
+    for j in 1:J
+        qe[j] = q[effects[j]]
+    end
+    u = few_tmul(A, qe)
+    v1 = online_forward(few_plus_identity(Lg), u)
+    zc = online_backward(Lg, v1)
+    Az = few_mul(A, zc)
+    y0, z = zeros(J), zeros(J)
+    x = copy(q)
+    for j in 1:J
+        y0[j] = qe[j] - Az[j]
+        z[j] = a[j] + h[j] * y0[j]
+        x[effects[j]] = form[j] * mu[j] + f[j] * z[j]
+    end
+    (x, qe, u, v1, zc, y0, z)
+end
+
+# log |det| of the map from the frame to the model.
+@traceable function few_log_volume(ls, form, dg, Lg, cL)
+    total = 0.0
+    for j in 1:length(ls)
+        total = total + form[j] * ls[j] - 0.5 * log(dg[j])
+    end
+    for k in 1:size(Lg, 1)
+        total = total - log(Lg[k, k])
+    end
+    for k in 1:size(cL, 1)
+        total = total + log(abs(cL[k, k]))
+    end
+    total
+end
+
+# The chart position of model point `x` (before whitening the shared values).
+@traceable function few_from_model(x, mu, f, form, a, dg, A, Lg, effects)
+    J = length(effects)
+    v = zeros(J)
+    for j in 1:J
+        i = effects[j]
+        v[j] = sqrt(dg[j]) * ((x[i] - form[j] * mu[j]) / f[j] - a[j])
+    end
+    back = few_mul(A, online_backward(few_plus_identity(Lg), few_tmul(A, v)))
+    q = copy(x)
+    for j in 1:J
+        q[effects[j]] = v[j] + back[j]
+    end
+    q
+end
+
+# The frame position of chart position `q`: the shared values whitened by N(cm, cL cL').
+@traceable function few_whiten(q, cm, cL, shared)
+    p = length(shared)
+    t = zeros(p)
+    for k in 1:p
+        t[k] = q[shared[k]] - cm[k]
+    end
+    u = online_forward(cL, t)
+    r = copy(q)
+    for k in 1:p
+        r[shared[k]] = u[k]
+    end
+    r
+end
+
+# ---------------------------------------------------------------- the gradient, by hand
+
+# The adjoint of the lower Cholesky factor: from `Lbar` (the lower triangle of the gradient in Lg) to the symmetric
+# gradient in the factored matrix, L^-T Phi(L' Lbar) L^-1 symmetrized (Phi: the lower triangle, its diagonal halved).
+@traceable function few_cholesky_adjoint(L, Lbar)
+    K = size(L, 1)
+    P = zeros(K, K)
+    for i in 1:K
+        for j in 1:i
+            s = 0.0
+            for k in i:K
+                s = s + L[k, i] * Lbar[k, j]
+            end
+            P[i, j] = i == j ? 0.5 * s : s
+        end
+    end
+    # L^-T P L^-1: columns of P through L^-T, then rows through L^-1
+    Y = zeros(K, K)
+    for j in 1:K
+        col = zeros(K)
+        for i in 1:K
+            col[i] = P[i, j]
+        end
+        y = online_backward(L, col)
+        for i in 1:K
+            Y[i, j] = y[i]
+        end
+    end
+    S = zeros(K, K)
+    for i in 1:K
+        row = zeros(K)
+        for j in 1:K
+            row[j] = Y[i, j]
+        end
+        y = online_backward(L, row)
+        for j in 1:K
+            S[i, j] = y[j]
+        end
+    end
+    G = zeros(K, K)
+    for i in 1:K
+        for j in 1:K
+            G[i, j] = 0.5 * (S[i, j] + S[j, i])
+        end
+    end
+    G
+end
+
+# The cotangents of the chart's pieces from the model's gradient `gx` at the model point: the gradient in the chart's
+# effect coordinates `gqe`, in the prior's location `cmu` and log scale `cls` (for its pullback), and in the shared
+# values through the effects' location in the chart (`ctheta = B'cbar`). The log volume's terms are included.
+@traceable function few_cotangents(gx, mu, s, f, form, dl, UF, B, c, dg, h, A, Lg, w, beta, a, qe, u, v1, zc, y0, z, effects)
+    J = length(effects)
+    K = size(A, 2)
+    p = size(B, 2)
+    zbar, cmu, cls, hbar, ybar = zeros(J), zeros(J), zeros(J), zeros(J), zeros(J)
+    for j in 1:J
+        g = gx[effects[j]]
+        zbar[j] = f[j] * g
+        cmu[j] = form[j] * g
+        cls[j] = form[j] * (g * f[j] * z[j] + 1.0)
+        hbar[j] = zbar[j] * y0[j]
+        ybar[j] = h[j] * zbar[j]
+    end
+    Abar = zeros(J, K)
+    for j in 1:J
+        for k in 1:K
+            Abar[j, k] = -ybar[j] * zc[k]
+        end
+    end
+    zcbar = few_tmul(A, ybar)
+    for k in 1:K
+        zcbar[k] = -zcbar[k]
+    end
+    gqe = copy(ybar)
+    # zc = Lg^-T v1, v1 = (I + Lg)^-1 u, u = A'q
+    v1bar = online_forward(Lg, zcbar)
+    ubar = online_backward(few_plus_identity(Lg), v1bar)
+    Lbar = zeros(K, K)
+    for i in 1:K
+        for k in 1:i
+            Lbar[i, k] = -zc[i] * v1bar[k] - ubar[i] * v1[k]
+        end
+        Lbar[i, i] = Lbar[i, i] - 1.0 / Lg[i, i]
+    end
+    Au = few_mul(A, ubar)
+    for j in 1:J
+        gqe[j] = gqe[j] + Au[j]
+        for k in 1:K
+            Abar[j, k] = Abar[j, k] + qe[j] * ubar[k]
+        end
+    end
+    # a = h (w - A beta), beta = M^-1 A'w
+    Ab = few_mul(A, beta)
+    tt, wbar = zeros(J), zeros(J)
+    for j in 1:J
+        hbar[j] = hbar[j] + zbar[j] * (w[j] - Ab[j])
+        tt[j] = h[j] * zbar[j]
+        wbar[j] = tt[j]
+        for k in 1:K
+            Abar[j, k] = Abar[j, k] - tt[j] * beta[k]
+        end
+    end
+    betabar = few_tmul(A, tt)
+    for k in 1:K
+        betabar[k] = -betabar[k]
+    end
+    bbar = online_backward(Lg, online_forward(Lg, betabar))
+    Ab2 = few_mul(A, bbar)
+    for j in 1:J
+        wbar[j] = wbar[j] + Ab2[j]
+        for k in 1:K
+            Abar[j, k] = Abar[j, k] + w[j] * bbar[k]
+        end
+    end
+    # M = I + A'A: its gradient from the solve (-bbar beta', symmetrized) and from the Cholesky factor
+    Mbar = few_cholesky_adjoint(Lg, Lbar)
+    for k in 1:K
+        for l in 1:K
+            Mbar[k, l] = Mbar[k, l] - 0.5 * (bbar[k] * beta[l] + bbar[l] * beta[k])
+        end
+    end
+    for j in 1:J
+        for k in 1:K
+            t = 0.0
+            for l in 1:K
+                t = t + A[j, l] * Mbar[l, k]
+            end
+            Abar[j, k] = Abar[j, k] + 2.0 * t
+        end
+    end
+    # A = diag(s h) UF, w = s h c; then h = dg^-1/2, dg = 1 + s^2 dl, s = exp(ls)
+    cbar = zeros(J)
+    for j in 1:J
+        sigma = s[j] * h[j]
+        sigmabar = wbar[j] * c[j]
+        for k in 1:K
+            sigmabar = sigmabar + Abar[j, k] * UF[j, k]
+        end
+        cbar[j] = sigma * wbar[j]
+        sbar = sigmabar * h[j]
+        hb = hbar[j] + sigmabar * s[j]
+        dgbar = -0.5 * hb * h[j] * h[j] * h[j] - 0.5 / dg[j]
+        sbar = sbar + 2.0 * s[j] * dl[j] * dgbar
+        cls[j] = cls[j] + s[j] * sbar
+    end
+    ctheta = zeros(p)
+    for k in 1:p
+        t = 0.0
+        for j in 1:J
+            t = t + B[j, k] * cbar[j]
+        end
+        ctheta[k] = t
+    end
+    (gqe, cmu, cls, ctheta)
+end
+
+# ---------------------------------------------------------------- the fit
+
+# The thin QR factorization of A (m x n, m >= n) by Householder reflections, with LAPACK's signs (R[k, k] has the sign
+# opposite to the column's leading entry): Q (m x n) and R (n x n).
+@traceable function few_qr(A)
+    m = size(A, 1)
+    n = size(A, 2)
+    R = copy(A)
+    V = zeros(m, n)
+    for k in 1:n
+        norm2 = 0.0
+        for i in k:m
+            norm2 = norm2 + R[i, k] * R[i, k]
+        end
+        alpha = sqrt(norm2)
+        lead = R[k, k]
+        beta = lead >= 0 ? -alpha : alpha
+        vnorm2 = norm2 - lead * lead + (lead - beta) * (lead - beta)
+        if vnorm2 > 0
+            scale = 1.0 / sqrt(vnorm2)
+            V[k, k] = (lead - beta) * scale
+            for i in k+1:m
+                V[i, k] = R[i, k] * scale
+            end
+            for l in k:n
+                t = 0.0
+                for i in k:m
+                    t = t + V[i, k] * R[i, l]
+                end
+                for i in k:m
+                    R[i, l] = R[i, l] - 2.0 * V[i, k] * t
+                end
+            end
+        end
+    end
+    Q = zeros(m, n)
+    for i in 1:n
+        Q[i, i] = 1.0
+    end
+    for kk in 1:n
+        k = n + 1 - kk
+        for l in 1:n
+            t = 0.0
+            for i in k:m
+                t = t + V[i, k] * Q[i, l]
+            end
+            for i in k:m
+                Q[i, l] = Q[i, l] - 2.0 * V[i, k] * t
+            end
+        end
+    end
+    Rn = zeros(n, n)
+    for i in 1:n
+        for l in i:n
+            Rn[i, l] = R[i, l]
+        end
+    end
+    (Q, Rn)
+end
+
+# The least-squares solution of A X = Y (A: m x n of full column rank, Y: m x c) through A's thin QR factorization.
+@traceable function few_lstsq(A, Y)
+    QR = few_qr(A)
+    Q = QR[1]
+    R = QR[2]
+    m = size(A, 1)
+    n = size(A, 2)
+    c = size(Y, 2)
+    X = zeros(n, c)
+    for l in 1:c
+        b = zeros(n)
+        for k in 1:n
+            t = 0.0
+            for i in 1:m
+                t = t + Q[i, k] * Y[i, l]
+            end
+            b[k] = t
+        end
+        for kk in 1:n
+            k = n + 1 - kk
+            t = b[k]
+            for j in k+1:n
+                t = t - R[k, j] * X[j, l]
+            end
+            X[k, l] = t / R[k, k]
+        end
+    end
+    X
+end
+
+# A * B for small matrices.
+@traceable function few_matmul(A, B)
+    m = size(A, 1)
+    n = size(A, 2)
+    c = size(B, 2)
+    C = zeros(m, c)
+    for i in 1:m
+        for l in 1:c
+            t = 0.0
+            for k in 1:n
+                t = t + A[i, k] * B[k, l]
+            end
+            C[i, l] = t
+        end
+    end
+    C
+end
+
+# A' * B.
+@traceable function few_tmatmul(A, B)
+    m = size(A, 1)
+    n = size(A, 2)
+    c = size(B, 2)
+    C = zeros(n, c)
+    for i in 1:n
+        for l in 1:c
+            t = 0.0
+            for k in 1:m
+                t = t + A[k, i] * B[k, l]
+            end
+            C[i, l] = t
+        end
+    end
+    C
+end
+
+# The columns of V belonging to the k largest of the values ev, largest first (no sort: k passes of a maximum).
+@traceable function few_leading(ev, V, k)
+    n = length(ev)
+    taken = zeros(n)
+    U = zeros(size(V, 1), k)
+    for l in 1:k
+        best = 0
+        for i in 1:n
+            if taken[i] == 0.0
+                if best == 0
+                    best = i
+                elseif ev[i] > ev[best]
+                    best = i
+                end
+            end
+        end
+        taken[best] = 1.0
+        for r in 1:size(V, 1)
+            U[r, l] = V[r, best]
+        end
+    end
+    U
+end
+
+# The directions in a fixed order and sign, so that the chart does not depend on how an eigendecomposition orders and
+# signs its vectors (the map's Cholesky factor of I + A'A does, though diag(dl) + UF UF' does not): ascending in `ec`,
+# as numpy's eigh orders them, each column's entry of largest magnitude (the first such) positive.
+@traceable function few_canonical(ec, UF)
+    J = size(UF, 1)
+    K = size(UF, 2)
+    taken = zeros(K)
+    eo = zeros(K)
+    out = zeros(J, K)
+    for l in 1:K
+        best = 0
+        for i in 1:K
+            if taken[i] == 0.0
+                if best == 0
+                    best = i
+                elseif ec[i] < ec[best]
+                    best = i
+                end
+            end
+        end
+        taken[best] = 1.0
+        eo[l] = ec[best]
+        top = 1
+        for j in 2:J
+            if abs(UF[j, best]) > abs(UF[top, best])
+                top = j
+            end
+        end
+        sign = UF[top, best] < 0 ? -1.0 : 1.0
+        for j in 1:J
+            out[j, l] = sign * UF[j, best]
+        end
+    end
+    (eo, out)
+end
+
+# The rows of Y weighted by sqrt(w).
+@traceable function few_weighted(Y, sw)
+    N = size(Y, 1)
+    c = size(Y, 2)
+    out = zeros(N, c)
+    for b in 1:N
+        for l in 1:c
+            out[b, l] = Y[b, l] * sw[b]
+        end
+    end
+    out
+end
+
+# Y less its weighted regression on X1, the columns then multiplied by `factor` (per column).
+@traceable function few_residual(X1, X1w, Y, sw, factor)
+    C = few_lstsq(X1w, few_weighted(Y, sw))
+    F = few_matmul(X1, C)
+    N = size(Y, 1)
+    J = size(Y, 2)
+    out = zeros(N, J)
+    for b in 1:N
+        for j in 1:J
+            out[b, j] = (Y[b, j] - F[b, j]) * factor[j]
+        end
+    end
+    out
+end
+
+# The effects' fit: (dl, UF, e, B) from the packed rows z (the standardized effects), g (the model's gradient
+# in them), s (the effects' prior scales), theta (the shared values) with weights w; `omega` is the range finder's
+# random matrix (J x min(K + 8, J)), K the number of directions. Also the K values the directions' matrix had before
+# it was made non-negative (`ec`).
+@traceable function few_effects_fit(Z, G, S, T, w, omega, K)
+    N = size(Z, 1)
+    J = size(Z, 2)
+    p = size(T, 2)
+    L = size(omega, 2)
+    sw, W1 = zeros(N), 0.0
+    for b in 1:N
+        sw[b] = sqrt(w[b])
+        W1 = W1 + w[b]
+    end
+    Bt, Y = zeros(N, J), zeros(N, J)
+    D, invD = zeros(J), zeros(J)
+    for j in 1:J
+        t = 0.0
+        for b in 1:N
+            Bt[b, j] = Z[b, j] * S[b, j]
+            Y[b, j] = (G[b, j] + Z[b, j]) / S[b, j]
+            t = t + w[b] * S[b, j]
+        end
+        D[j] = t / W1
+        invD[j] = 1.0 / D[j]
+    end
+    X1 = zeros(N, p + 1)
+    for b in 1:N
+        X1[b, 1] = 1.0
+        for k in 1:p
+            X1[b, k+1] = T[b, k]
+        end
+    end
+    X1w = few_weighted(X1, sw)
+    bt = few_residual(X1, X1w, Bt, sw, invD)
+    yt = few_residual(X1, X1w, Y, sw, D)
+    Yw = few_weighted(yt, sw)
+    QR = few_qr(few_tmatmul(Yw, few_matmul(Yw, omega)))
+    Q = QR[1]
+    for it in 1:2
+        QR = few_qr(few_tmatmul(Yw, few_matmul(Yw, Q)))
+        Q = QR[1]
+    end
+    YQ = few_matmul(Yw, Q)
+    eig = online_eigen(few_tmatmul(YQ, YQ))
+    U = few_matmul(Q, few_leading(eig[1], eig[2], K))
+    bu = few_matmul(bt, U)
+    yu = few_matmul(yt, U)
+    nyu = zeros(N, K)
+    for b in 1:N
+        for k in 1:K
+            nyu[b, k] = -yu[b, k] * sw[b]
+        end
+    end
+    lam0 = few_lstsq(few_weighted(bu, sw), nyu)
+    lam = zeros(K, K)
+    for k in 1:K
+        for l in 1:K
+            lam[k, l] = 0.5 * (lam0[k, l] + lam0[l, k])
+        end
+    end
+    bl = few_matmul(bu, lam)
+    dl = zeros(J)
+    for j in 1:J
+        num = 0.0
+        den = 0.0
+        for b in 1:N
+            left = yt[b, j]
+            proj = 0.0
+            for k in 1:K
+                left = left + bl[b, k] * U[j, k]
+                proj = proj + bu[b, k] * U[j, k]
+            end
+            bperp = bt[b, j] - proj
+            num = num + w[b] * left * bperp
+            den = den + w[b] * bperp * bperp
+        end
+        dl[j] = max(-num / max(den, 1e-300), 0.0)
+    end
+    Mk = zeros(K, K)
+    for k in 1:K
+        for l in 1:K
+            t = lam[k, l]
+            for j in 1:J
+                t = t - U[j, k] * dl[j] * U[j, l]
+            end
+            Mk[k, l] = t
+        end
+    end
+    eig2 = online_eigen(Mk)
+    ec0 = eig2[1]
+    Vc = eig2[2]
+    UF0 = zeros(J, K)
+    for j in 1:J
+        for l in 1:K
+            t = 0.0
+            for k in 1:K
+                t = t + U[j, k] * Vc[k, l]
+            end
+            UF0[j, l] = t * sqrt(max(ec0[l], 0.0)) / D[j]
+        end
+    end
+    for j in 1:J
+        dl[j] = dl[j] / (D[j] * D[j])
+    end
+    canon = few_canonical(ec0, UF0)
+    ec = canon[1]
+    UF = canon[2]
+    BU = few_matmul(Bt, UF)
+    Yc = zeros(N, J)
+    for b in 1:N
+        for j in 1:J
+            t = Y[b, j] + Bt[b, j] * dl[j]
+            for k in 1:K
+                t = t + BU[b, k] * UF[j, k]
+            end
+            Yc[b, j] = t * sw[b]
+        end
+    end
+    cb = few_lstsq(X1w, Yc)
+    e = zeros(J)
+    B = zeros(J, p)
+    for j in 1:J
+        e[j] = cb[1, j]
+        for k in 1:p
+            B[j, k] = cb[k+1, j]
+        end
+    end
+    (dl, UF, e, B, ec)
+end
+
+# The shared values' Gaussian N(m, Lp Lp') from the weighted rows' positions `Th` and gradients `Gt` in the chart (the
+# Batch-and-Match update of Cai et al. 2024 with its learning rate taken to infinity):
+# S = C^1/2 (C^1/2 Gamma C^1/2)^-1/2 C^1/2, m = S gbar + zbar.
+@traceable function few_gaussian(Th, Gt, w)
+    N = size(Th, 1)
+    p = size(Th, 2)
+    n = 0.0
+    for b in 1:N
+        n = n + w[b]
+    end
+    zb, gb = zeros(p), zeros(p)
+    for k in 1:p
+        tz = 0.0
+        tg = 0.0
+        for b in 1:N
+            tz = tz + w[b] * Th[b, k]
+            tg = tg + w[b] * Gt[b, k]
+        end
+        zb[k] = tz / n
+        gb[k] = tg / n
+    end
+    Cz, Gam = zeros(p, p), zeros(p, p)
+    for k in 1:p
+        for l in 1:p
+            tz = 0.0
+            tg = 0.0
+            for b in 1:N
+                tz = tz + w[b] * Th[b, k] * Th[b, l]
+                tg = tg + w[b] * Gt[b, k] * Gt[b, l]
+            end
+            Cz[k, l] = tz / n - zb[k] * zb[l]
+            Gam[k, l] = tg / n - gb[k] * gb[l]
+        end
+    end
+    e1 = online_eigen(Cz)
+    Vh = zeros(p, p)
+    for k in 1:p
+        for l in 1:p
+            t = 0.0
+            for i in 1:p
+                t = t + e1[2][k, i] * sqrt(max(e1[1][i], 0.0)) * e1[2][l, i]
+            end
+            Vh[k, l] = t
+        end
+    end
+    e2 = online_eigen(few_matmul(few_matmul(Vh, Gam), Vh))
+    Mid = zeros(p, p)
+    for k in 1:p
+        for l in 1:p
+            t = 0.0
+            for i in 1:p
+                t = t + e2[2][k, i] / sqrt(max(e2[1][i], 1e-300)) * e2[2][l, i]
+            end
+            Mid[k, l] = t
+        end
+    end
+    Sg0 = few_matmul(few_matmul(Vh, Mid), Vh)
+    Sg = zeros(p, p)
+    for k in 1:p
+        for l in 1:p
+            Sg[k, l] = 0.5 * (Sg0[k, l] + Sg0[l, k])
+        end
+    end
+    m = zeros(p)
+    for k in 1:p
+        t = zb[k]
+        for l in 1:p
+            t = t + Sg[k, l] * gb[l]
+        end
+        m[k] = t
+    end
+    (m, online_cholesky(Sg))
+end
+
+# Per row the packed effects (chart.pack): z = (x - form mu) / f, the model's gradient in them g = gx f, the prior
+# scales s, and the shared values theta.
+@traceable function few_pack(X, GX, MU, LS, effects, shared, form)
+    N = size(X, 1)
+    J = length(effects)
+    p = length(shared)
+    Z, G, S, T = zeros(N, J), zeros(N, J), zeros(N, J), zeros(N, p)
+    for b in 1:N
+        for j in 1:J
+            i = effects[j]
+            s = exp(LS[b, j])
+            f = exp(form[j] * LS[b, j])
+            Z[b, j] = (X[b, i] - form[j] * MU[b, j]) / f
+            G[b, j] = GX[b, i] * f
+            S[b, j] = s
+        end
+        for k in 1:p
+            T[b, k] = X[b, shared[k]]
+        end
+    end
+    (Z, G, S, T)
+end
+
+# Per row the cotangents of the chart's frame position at the row's model point under the effects' part of a chart
+# (the shared values left as they are): the effects' gradient is not needed, only what goes to the shared values (the
+# prior's cotangents for its pullback, and the part through the effects' location).
+@traceable function few_rows_cotangents(X, GX, MU, LS, T, dl, UF, e, B, effects, shared, form)
+    N = size(X, 1)
+    J = length(effects)
+    p = length(shared)
+    d = size(X, 2)
+    CMU, CLS, CT, CL = zeros(N, J), zeros(N, J), zeros(N, p), zeros(N)
+    for b in 1:N
+        x, gx, mu, ls, theta = zeros(d), zeros(d), zeros(J), zeros(J), zeros(p)
+        for i in 1:d
+            x[i] = X[b, i]
+            gx[i] = GX[b, i]
+        end
+        for j in 1:J
+            mu[j] = MU[b, j]
+            ls[j] = LS[b, j]
+        end
+        for k in 1:p
+            theta[k] = T[b, k]
+        end
+        sf = few_scales(ls, form)
+        parts = few_parts(sf[1], theta, dl, UF, e, B)
+        q = few_from_model(x, mu, sf[2], form, parts[8], parts[2], parts[4], parts[5], effects)
+        way = few_to_model(q, mu, sf[2], form, parts[8], parts[3], parts[4], parts[5], effects)
+        cot = few_cotangents(gx, mu, sf[1], sf[2], form, dl, UF, B, parts[1], parts[2], parts[3], parts[4], parts[5],
+                             parts[6], parts[7], parts[8], way[2], way[3], way[4], way[5], way[6], way[7], effects)
+        for j in 1:J
+            CMU[b, j] = cot[2][j]
+            CLS[b, j] = cot[3][j]
+        end
+        for k in 1:p
+            CT[b, k] = cot[4][k]
+        end
+    end
+    (CMU, CLS, CT, CL)
+end
+
+# The shared values' gradient per row: the model's, the prior's pullback and the part through the effects' location.
+@traceable function few_shared_gradient(GX, PULLED, CT, shared)
+    N = size(GX, 1)
+    p = length(shared)
+    Gt = zeros(N, p)
+    for b in 1:N
+        for k in 1:p
+            i = shared[k]
+            Gt[b, k] = GX[b, i] + PULLED[b, i] + CT[b, k]
+        end
+    end
+    Gt
+end
+
+# ---------------------------------------------------------------- the method
+
+# The sampler's density at frame position `r` under the few-directions chart (`dl`, `UF`, `e`, `B`, `cm`, `cL`),
+# with its gradient `g`; also the model point `x`, the model's log density `lp` and gradient `gx` there.
+@kernel few_frame_point(r, dl, UF, e, B, cm, cL, effects, shared, form, data, prior, density, pullback) = begin
+    q = online_unwhiten(r, cm, cL, shared)
+    theta = online_theta(q, shared)
+    pr = prior(q, data)
+    mu = pr[1]
+    ls = pr[2]
+    sf = few_scales(ls, form)
+    s = sf[1]
+    fe = sf[2]
+    parts = few_parts(s, theta, dl, UF, e, B)
+    c = parts[1]
+    dg = parts[2]
+    h = parts[3]
+    A = parts[4]
+    Lg = parts[5]
+    w = parts[6]
+    beta = parts[7]
+    a = parts[8]
+    way = few_to_model(q, mu, fe, form, a, h, A, Lg, effects)
+    x = way[1]
+    model = density(x, data)
+    lp = model[1]
+    gx = model[2]
+    volume = few_log_volume(ls, form, dg, Lg, cL)
+    f = lp + volume
+    cot = few_cotangents(gx, mu, s, fe, form, dl, UF, B, c, dg, h, A, Lg, w, beta, a, way[2], way[3], way[4], way[5],
+                         way[6], way[7], effects)
+    pulled = pullback(q, cot[2], cot[3], 0.0, data)
+    gq = online_chart_gradient(gx, cot[1], pulled, cot[4], effects, shared)
+    g = online_frame_gradient(gq, cL, shared)
+end
+
+# The frame position `r` of model point `x` under the chart, and its chart position `q` (the shared values not whitened).
+@kernel few_inverse_point(x, dl, UF, e, B, cm, cL, effects, shared, form, data, prior) = begin
+    theta = online_theta(x, shared)
+    pr = prior(x, data)
+    mu = pr[1]
+    ls = pr[2]
+    sf = few_scales(ls, form)
+    parts = few_parts(sf[1], theta, dl, UF, e, B)
+    q = few_from_model(x, mu, sf[2], form, parts[8], parts[2], parts[4], parts[5], effects)
+    r = few_whiten(q, cm, cL, shared)
+end
+
+# The chart fitted on the rows `X` (model points), `GX` (the model's gradients) with weights `w`:
+# the effects' part by `few_effects_fit` with the range finder's random matrix `omega`, as many directions as the old
+# chart `oUF` has, then the shared values' Gaussian from their gradients in that chart.
+@kernel few_refit_point(X, GX, w, omega, oUF, effects, shared, form, data, prior_rows, pullback_rows) = begin
+    pr = prior_rows(X, data)
+    MU = pr[1]
+    LS = pr[2]
+    packed = few_pack(X, GX, MU, LS, effects, shared, form)
+    T = packed[4]
+    fit = few_effects_fit(packed[1], packed[2], packed[3], T, w, omega, size(oUF, 2))
+    dl = fit[1]
+    UF = fit[2]
+    e = fit[3]
+    B = fit[4]
+    ec = fit[5]
+    rows = few_rows_cotangents(X, GX, MU, LS, T, dl, UF, e, B, effects, shared, form)
+    pulled = pullback_rows(X, rows[1], rows[2], rows[4], data)
+    Gt = few_shared_gradient(GX, pulled, rows[3], shared)
+    gauss = few_gaussian(T, Gt, w)
+    m = gauss[1]
+    Lp = gauss[2]
+end
+
+const FEW_REFIT_OUTPUTS = (:dl, :UF, :e, :B, :m, :Lp, :ec)
+
+function few_refit_hints(N, J, K, p, d)
+    NJ, Np, e = zeros(N, J), zeros(N, p), zeros(J)
+    (; pr = (NJ, NJ, zeros(N)), packed = (NJ, NJ, NJ, Np), T = Np, fit = (e, zeros(J, K), e, zeros(J, p), zeros(K)),
+       rows = (NJ, NJ, Np, zeros(N)), pulled = zeros(N, d), Gt = Np, gauss = (zeros(p), zeros(p, p)))
+end
+
+const FEW_FRAME_OUTPUTS = (:f, :g, :x, :lp, :gx)
+
+function few_frame_hints(J, K, p, d)
+    v, e = zeros(d), zeros(J)
+    (; q = v, theta = zeros(p), pr = (e, e, 0.0), sf = (e, e),
+       parts = (e, e, e, zeros(J, K), zeros(K, K), e, zeros(K), e), way = (v, e, zeros(K), zeros(K), zeros(K), e, e),
+       x = v, model = (0.0, v), volume = 0.0, cot = (e, e, e, zeros(p)), pulled = v, gq = v, g = v)
+end
+
+function few_inverse_hints(J, K, p, d)
+    v, e = zeros(d), zeros(J)
+    (; theta = zeros(p), pr = (e, e, 0.0), sf = (e, e),
+       parts = (e, e, e, zeros(J, K), zeros(K, K), e, zeros(K), e), q = v, r = v)
+end
+
+"""
+    FewMethods
+
+The few-directions chart's methods, prepared for one target and K directions: `frame` (the sampler's density and
+gradient in the chart's frame) and `inverse` (the frame position of a model point).
+"""
+struct FewMethods{F,V,R,PF,PV,PR,D}
+    frame::F
+    inverse::V
+    refit::R
+    frame_prepared::PF
+    inverse_prepared::PV
+    refit_prepared::PR
+    J::Int
+    K::Int
+    p::Int
+    d::Int
+    rows::Int
+    data::D
+end
+
+"""
+    FewChart(dl, UF, e, B, m, Lp)
+
+A few-directions chart: the effects' curvature `diag(dl) + UF UF'`, their location `e + B theta` in it, and the shared
+values' Gaussian `N(m, Lp Lp')`.
+"""
+struct FewChart
+    dl::Vector{Float64}
+    UF::Matrix{Float64}
+    e::Vector{Float64}
+    B::Matrix{Float64}
+    m::Vector{Float64}
+    Lp::Matrix{Float64}
+end
+
+function few_methods(t::Target; directions::Integer = 8, rows::Integer = 64, data::NamedTuple = NamedTuple(),
+                     prepare::Bool = true)
+    J, p, d, K = length(t.effects), length(t.shared), dimension(t), Int(directions)
+    b = online_bindings(t)
+    effects, shared, form = collect(Int, t.effects), collect(Int, t.shared), collect(Float64, t.form)
+    chart = (; dl = zeros(J), UF = zeros(J, K), e = zeros(J), B = zeros(J, p), cm = zeros(p),
+               cL = Matrix{Float64}(I, p, p))
+    frame = compile_state_transition(few_frame_point, online_evaluate!,
+        (; r = zeros(d), chart..., effects, shared, form, data);
+        bindings = (; prior = b.prior, density = b.density, pullback = b.pullback),
+        hints = few_frame_hints(J, K, p, d), outputs = FEW_FRAME_OUTPUTS)
+    inverse = compile_state_transition(few_inverse_point, online_evaluate!,
+        (; x = zeros(d), chart..., effects, shared, form, data);
+        bindings = (; prior = b.prior), hints = few_inverse_hints(J, K, p, d), outputs = (:r, :q))
+    N = Int(rows)
+    refit = compile_state_transition(few_refit_point, online_evaluate!,
+        (; X = zeros(N, d), GX = zeros(N, d), w = ones(N), omega = zeros(J, min(K + 8, J)), oUF = zeros(J, K), effects,
+           shared, form, data);
+        bindings = (; prior_rows = b.prior_rows, pullback_rows = b.pullback_rows),
+        hints = few_refit_hints(N, J, K, p, d), outputs = FEW_REFIT_OUTPUTS)
+    prepared(m) = prepare ? prepare_with_data(m) : nothing
+    FewMethods(frame, inverse, refit, prepared(frame), prepared(inverse), prepared(refit), J, K, p, d, N, data)
+end
+
+# The range finder's random matrix is an input: `omega`.
+function few_refit(m::FewMethods, X::AbstractMatrix, GX::AbstractMatrix, w::AbstractVector, omega::AbstractMatrix;
+                   data::NamedTuple = m.data)
+    size(X, 1) == m.rows || throw(ArgumentError("the method is prepared for $(m.rows) rows, got $(size(X, 1))"))
+    out = transition!(m.refit_prepared; X = collect(Float64, X), GX = collect(Float64, GX), w = collect(Float64, w),
+                      omega = collect(Float64, omega), data)
+    FewChart(copy(out.dl), copy(out.UF), copy(out.e), copy(out.B), copy(out.m), copy(out.Lp)), copy(out.ec)
+end
+
+function few_frame(m::FewMethods, c::FewChart, r::AbstractVector; data::NamedTuple = m.data)
+    out = transition!(m.frame_prepared; r = collect(Float64, r), dl = c.dl, UF = c.UF, e = c.e, B = c.B, cm = c.m,
+                      cL = c.Lp, data)
+    (; f = out.f, g = copy(out.g), x = copy(out.x), lp = out.lp, gx = copy(out.gx))
+end
+
+function few_inverse(m::FewMethods, c::FewChart, x::AbstractVector; data::NamedTuple = m.data)
+    out = transition!(m.inverse_prepared; x = collect(Float64, x), dl = c.dl, UF = c.UF, e = c.e, B = c.B, cm = c.m,
+                      cL = c.Lp, data)
+    copy(out.r)
+end

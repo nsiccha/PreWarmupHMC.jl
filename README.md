@@ -1,0 +1,180 @@
+# PreWarmupHMC
+
+Starting points and a warm-up for Hamiltonian Monte Carlo on hierarchical models. The package needs only the
+model's log density and its gradient: no posterior draws to begin with, no second derivatives, and no matrix of the
+model's dimension squared, stored or solved. The warm-up and the start are written once, as ReactiveKernelMethods
+methods. They run natively in Julia, and the same source is emitted to JAX and to portable C++, which also compiles
+to WebAssembly.
+
+This is research code at version 0.1. Its methods are new and not yet written up, and its interface may still
+change from one patch version to the next ([CHANGELOG.md](CHANGELOG.md)).
+
+## What it does
+
+- **The start.** Many L-BFGS lanes start from different points, for example draws from the prior, and advance
+  together. With `lanes` they move in coordinates in which each effect is measured from where its prior and a
+  Gaussian stand-in for the data put it together, in units of how tightly the two hold it. In those coordinates the
+  funnel between an effect and its scale is gone wherever the data say something about the effect. With `prewarmup`
+  the lanes climb to a level that is pooled over all lanes, and from there every step is a draw. A lane that stays
+  low starts again from the next point of the pool.
+- **The warm-up that learns its chart.** NUTS chains run in a chart, a map from standard coordinates to the model's,
+  which is refitted on the chains' draws as they come in. The chart is per effect, or, when the data hold the effects
+  only in combination (a Gaussian process, a random walk), a diagonal plus a few shared directions. Learning ends on
+  its own evidence. The step size is then pooled over the chains while they keep their draws, and the run ends once
+  the smallest bulk and tail effective sample sizes over all coordinates reach their target and the rank-normalized
+  R-hat is below its bound. No number of warm-up transitions or draws is set in advance.
+- **The daily update.** When the data grow by a day, yesterday's draws are carried into today's coordinates and
+  weighed for today's posterior with Pareto-smoothed importance sampling. When the weights hold, the draws count
+  towards today's effective sample size, today's chart is fitted from them, and the chains start from them. When
+  they are enough, no sampling is needed at all.
+
+The run is cut into resumable entries: a cold start, a carried start (from yesterday's draws and chart), and a step
+from one report point to the next. A host calls the step until it reports `finished`, and it can stop at any call.
+Every numeric setting is an input of the emitted entries, and the model data are a runtime input, so one compiled
+module serves every dataset of the same model.
+
+## Installation
+
+PreWarmupHMC and some of its dependencies are not registered in Julia's General registry. Add the unregistered
+dependencies of ReactiveKernelsPPL as [its README](https://github.com/nsiccha/ReactiveKernelsPPL.jl#installation)
+describes, then
+
+```julia-repl
+pkg> add https://github.com/nsiccha/ReactiveKernelMethods.jl https://github.com/nsiccha/PreWarmupHMC.jl
+```
+
+The lanes of `lanes` are plain Julia and need only ReactiveKernelsPPL. Everything else, the warm-up, the first stage
+and the daily update, is in the package extension, which loads once ReactiveKernels and ReactiveKernelMethods are
+loaded beside PreWarmupHMC.
+
+Gradients are taken with Enzyme. The tests run with the `dogfood` branch of
+[nsiccha/Enzyme.jl](https://github.com/nsiccha/Enzyme.jl), which carries repairs that no registered Enzyme release
+has yet, on Julia 1.10. `bench/env` is that environment: its `Manifest.toml` pins every unregistered package at the
+commit the tests ran against.
+
+## A model
+
+A model is a ReactiveKernelsPPL program together with its cells: which arrays are effects, and which model values
+give their prior location and the logarithm of their prior scale.
+
+```julia
+using ReactiveKernels, ReactiveKernelsPPL, PreWarmupHMC
+
+eight_schools = @rkppl begin
+    mu ~ Normal(0, 5)
+    tau ~ HalfCauchy(5)
+    theta[axes(y, 1)] .~ Normal.(mu, tau)
+    y .~ Normal.(theta, sigma)
+    theta_ls = log(tau)
+end
+y = [28.0, 8.0, -3.0, 7.0, -1.0, 1.0, 18.0, 12.0]
+sigma = [15.0, 10.0, 16.0, 11.0, 9.0, 11.0, 10.0, 18.0]
+binding = eight_schools(; sigma) | (; y)
+plan = binding isa ReactiveKernelsPPL.StructuralPlan ? binding : bind_data(binding)
+built = build_kernel(plan)
+cells = (theta = (location = :mu, log_scale = :theta_ls, target = 1.0),)
+target = Target(built, plan; cells)
+```
+
+`target = 1.0` says that the program writes the effect itself (centred), `0.0` that it writes
+`(effect - location) / scale` (non-centred). A cell with `coupled = true` says that the data hold its effects only in
+combination; the warm-up's chart then has shared directions for it. A model whose observation noise is a parameter
+names the model value that is the logarithm of the noise scale: `Target(built, plan; cells, noise_log_scale =
+:sigma_ls)`.
+
+## The lanes
+
+```julia
+x0 = randn(length(target.names), 32)   # one lane per column, in the model's unconstrained coordinates
+ends = lanes(target, x0)
+ended(ends)                            # which lanes ended by themselves
+```
+
+A lane's `status` says how it came out:
+
+| status | meaning |
+| --- | --- |
+| `:gain_below_tolerance` | ended by itself: a step gained less than 2.2e-9 of the log density |
+| `:gradient_below_tolerance` | ended by itself: no entry of the gradient in the lane's coordinates exceeds 1e-5 |
+| `:no_step_gains` | stopped: no step length along either direction gains |
+| `:nonfinite_start` | never moved: the log density or its gradient is not finite at the starting point |
+| `:nonfinite_coordinates` | stopped: the lane's coordinates are not finite under the round's stand-ins |
+| `:still_moving` | had not ended when a round limit set by the caller was reached |
+
+The named choices of `lanes` (`coordinates`, `metric`, `search`, `rescue`, `max_rounds`, `tasks`, `record`) are in
+its docstring. The lanes of a round are shared out over `Threads.nthreads()` tasks, and the result is the same for
+every number of tasks. Nothing in the package draws random numbers of its own: starting points and seeds come from
+the caller.
+
+## The warm-up
+
+```julia
+using ReactiveKernelMethods
+
+model = PreWarmupHMC.online_rkppl_model(built, plan; cells)
+entries = PreWarmupHMC.online_entries(model; chains = 16)
+seeds = Int64.(1:16)                   # one per chain; a chain's numbers are counter-based in its seed
+
+function warmup(entries, seeds, state)
+    draws = Matrix{Float64}[]
+    while true
+        state, reports = PreWarmupHMC.online_step(entries, seeds, state)
+        push!(draws, reports.kept_X[:, 1:reports.kept_count])   # the draws kept in this call, one a column
+        reports.finished && return state, reduce(hcat, draws)
+    end
+end
+state, draws = warmup(entries, seeds, PreWarmupHMC.online_start(entries, x0[:, 1:16]))
+```
+
+Each call's `reports` also hold `progress` and `learning`, how far the run is from its end on either evidence, and
+the look's numbers; `state.ess_bulk`, `state.ess_tail` and `state.rhat` are the last look's. At the end `state.X` holds
+the chains' last positions and `state.next_control` a chart refitted on the kept draws, which
+`PreWarmupHMC.carried_start` takes to start the next run from where this one ended. The settings, their defaults and
+what each does are in the docstrings of `PreWarmupHMC.OnlineSettings`, `PreWarmupHMC.default_settings` and
+`PreWarmupHMC.online_entries`. The daily update is `PreWarmupHMC.daily_weigh`, `PreWarmupHMC.draws_start` and
+`PreWarmupHMC.daily_result`; the first stage is `PreWarmupHMC.prewarmup`.
+
+## With WarmupHMC
+
+With [WarmupHMC](https://github.com/nsiccha/WarmupHMC.jl) 0.3.36 or later loaded as well, its quorum sampler runs this
+package's route, the first stage and then the warm-up above, and returns what it returns for its own adaptation:
+
+```julia
+using WarmupHMC, Random
+
+rngs = [Xoshiro(i) for i in 1:16]      # one per chain; the same RNGs give the same draws
+(; results, completion) = WarmupHMC.completion_warmup_mcmc(rngs, target; adaptation = :chart, init = x0)
+completion.n_completed, completion.ess_bulk, completion.lockstep_gradient_calls
+```
+
+`init` holds the first stage's starting points, one a column and at least one a chain. Each counted chain's result
+holds its draws (`posterior_position`), their gradients and log densities, and its bulk ESS per coordinate;
+`completion` adds the run's ESS and R-hat, the chart and each chain's status. Its costs count the warm-up in lockstep
+(`lockstep_gradient_calls`: `chains` gradients a round), so WarmupHMC's `gradient_calls`, which counts actual
+gradient requests, is `nothing`. `min_completed` sets how many chains
+must count, and `settings`, `family` and `first_stage` pass through to the route. WarmupHMC's own keywords that the
+route cannot honour, such as `n_draws` or `checkpoint_dir`, are refused by name.
+
+## Emitted code
+
+The entries are ReactiveKernelMethods methods, so their sources come from ReactiveKernelMethods: with the model's
+closed bindings (`PreWarmupHMC.online_closed_bindings`) every entry emits to portable C++, which ReactiveKernels also
+compiles to WebAssembly. The cold and the carried start also emit to JAX; the step does not yet. The docstring of
+`PreWarmupHMC.online_entries` lists each entry's call.
+
+## Tests
+
+```sh
+julia --project=bench/env test/runtests.jl
+julia -t 8 --project=bench/env test/runtests.jl     # also checks 1 against 8 threads
+```
+
+The tests take one lane's step both with the ReactiveKernelMethods method and in plain Julia and compare them bit for
+bit, compile the emitted C++ entries and compare them with the native ones, and check the warm-up, the first stage
+and the daily update on hand-written models with exact gradients.
+
+## Licence
+
+MIT ([LICENSE](LICENSE)). Some routines follow other projects' code step by step: LineSearches.jl, SciPy, BlackJAX,
+arviz-stats, NumPyro, NumPy and batched-nuts. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists what, where, and under
+which licence.

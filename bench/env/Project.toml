@@ -1,0 +1,27 @@
+[deps]
+ADTypes = "47edcb42-4c32-4615-8424-f2b9edc5f35b"
+DifferentiationInterface = "a0c0ee7d-e4b9-4e03-894e-1c5f64a51d63"
+Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
+JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
+LineSearches = "d3d80556-e9d4-5f37-9878-2ab0fcc64255"
+LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
+LogExpFunctions = "2ab3a3ac-af41-5b50-aa03-7779005ae688"
+NPZ = "15e1cf62-19b3-5cfa-8e77-841668bca605"
+Pathfinder = "b1d3bc72-d0e7-4279-b92f-7fa5d6d2d454"
+PreWarmupHMC = "43c545f7-d0b4-41fe-bd80-6887ff200c43"
+ReactiveKernelMethods = "5337a054-8c84-4baa-b1c0-323172177eff"
+ReactiveKernels = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
+ReactiveKernelsDistributionKernels = "4b169cd9-fc12-43fd-ba39-43e54ed8db7a"
+ReactiveKernelsPPL = "e266ea2a-6817-46cd-8bec-6238f0035f44"
+Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+WarmupHMC = "60658175-6863-4866-a322-ab51a11c0cfe"
+
+[compat]
+ADTypes = "1"
+DifferentiationInterface = "0.7"
+Enzyme = "0.13"
+LineSearches = "7.8.2"
+
+[extras]
+Enzyme_jll = "7cc45869-7501-5eee-bdea-0790c847d4ef"

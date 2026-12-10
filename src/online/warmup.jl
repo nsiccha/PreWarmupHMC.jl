@@ -1,0 +1,689 @@
+# The warm-up loop: NUTS in segments of a few transitions at a fixed chart, the chart refitted after each segment on
+# the latest draws of the chains that have arrived, a step size per chain; then dual averaging of the step size with
+# the chart frozen, then the kept draws.
+#
+# Learning has no fixed length: the chart is learned until it has stopped improving ([`online_end`](@ref)). Its clock
+# starts once more than half of the chains are in the posterior's bulk, and the loss it watches is on the new draws of
+# those chains ([`in_bulk`](@ref)); earlier versions waited for every chain to arrive. Then one stream of batched-nuts'
+# warm-up without a budget ends warm-up chain by chain and yields the kept draws ([`pooled_stream!`](@ref)).
+# `ending = :count` keeps the earlier rule, to reproduce stored runs.
+#
+# A chain carries its log density and gradient from transition to transition and into a new chart, and a learned
+# draw's model gradient is the one its transition ended with (`model_gradient_from_frame`): the model is not evaluated
+# again at the draws the chart learns from.
+
+"""
+    OnlineSettings(; chains = 16, segment = 5, ending = :evidence, flat_segments = 8, flat_tol = 0.1, cap = 4000,
+                   bulk = 10.0, learn = :bulk, tolerance = 1.1, warm = 500, final = 100, draws = 500, keep = 0.5,
+                   forget = 1.0, levels = 4, window = 0, max_depth = 10, rounds_per_batch = 64, ess = 400.0,
+                   rhat = 1.01, look = 50, capacity = 1000)
+
+The settings of the warm-up, with their defaults. The chart is learned in segments of
+`segment` transitions per chain. With `ending = :evidence` no warm-up count is set:
+
+- learning ends by [`online_end`](@ref) (`flat_segments`, `flat_tol`), whose clock starts once more than half of the
+  chains are within `bulk * sqrt(d / 2)` of the upper quartile of the chains' log densities ([`in_bulk`](@ref));
+- then one stream of batched-nuts' warm-up without a budget, which settles one step size within a factor `tolerance`,
+  ends warm-up chain by chain and yields the kept draws until the median chain has `draws` of them; the chains that
+  count have at least half the median number, cut to the shortest of them ([`pooled_stream!`](@ref),
+  [`pooled_chains`](@ref)). The stream is looked at every `rounds_per_batch` rounds;
+- a chart still improving after `cap` transitions is frozen as it is, the run is reported as not settled, and the
+  stream follows as always.
+
+`ending = :count` is the earlier rule, kept to reproduce stored runs. The first `warm - final` transitions learn the
+chart, and the last `final` dual-average each chain's step size; then `draws` kept draws of every chain.
+
+The chart learns from the draws at or above the learning edge ([`learning_edge`](@ref)): with `learn = :bulk` (the
+default) the edge of the bulk, with `learn = :band` the arrival edge.
+
+A draw is learned from while it is among the latest share `keep` of the transitions so far, with weight
+`(s / now)^forget` for a draw made at transition `s`. With `ending = :evidence`, once more than half of the chains are
+in the bulk, draws made before that are no longer learned from. `window` draws are held for the fit. With 0, `:count`
+holds as many as the latest `keep` of the learning part can be (whole segments), and `:evidence` holds 16,000.
+`levels` zooms of the search for each effect's `rho`.
+
+The resumable entries ([`online_entries`](@ref)) end the stream on evidence instead of on `draws`: once the smallest
+bulk ESS and the smallest tail ESS over every coordinate of the chains that count are at least `ess` and the largest
+rank-normalized R-hat is below `rhat`, looked at every `look` kept draws of the median chain. They hold at most
+`capacity` kept draws a chain for these looks (an even number, at least 16): when a chain's store is full, every chain
+keeps every other stored draw, and from then on every second kept draw is stored (later every fourth, and so on). Up to
+then the looks read every kept draw. `draws` is not read by the entries; this warm-up (`online_warmup`) still ends on
+it.
+
+`target` (default [`ONLINE_TARGET`](@ref), 0.8; 0.95 from [`default_settings`](@ref) for a target with a coupled
+cell; strictly between 0 and 1) is the mean acceptance every step-size rule
+aims at, here and in the resumable entries alike: each chain's gain after a segment ([`gain_step`](@ref)), the
+first-step searches' one-step acceptance ([`first_step_size`](@ref)), the pooled step size of the stream
+([`pooled_stream!`](@ref)) and, with `ending = :count`, the dual averaging ([`dual_step!`](@ref)).
+"""
+Base.@kwdef struct OnlineSettings
+    chains::Int = 16
+    segment::Int = 5
+    ending::Symbol = :evidence
+    flat_segments::Int = 8
+    flat_tol::Float64 = 0.1
+    cap::Int = 4000
+    bulk::Float64 = 10.0
+    learn::Symbol = :bulk
+    tolerance::Float64 = 1.1
+    warm::Int = 500
+    final::Int = 100
+    draws::Int = 500
+    keep::Float64 = 0.5
+    forget::Float64 = 1.0
+    levels::Int = 4
+    window::Int = 0
+    max_depth::Int = 10
+    rounds_per_batch::Int = 64
+    ess::Float64 = 400.0
+    rhat::Float64 = 1.01
+    look::Int = 50
+    capacity::Int = 1000
+    target::Float64 = ONLINE_TARGET
+end
+
+window_size(s::OnlineSettings) =
+    s.window > 0 ? s.window :
+    s.ending === :evidence ? 16_000 : cld(floor(Int, s.keep * (s.warm - s.final)), s.segment) * s.segment * s.chains
+
+"""
+    OnlineEnd(; flat_segments = 8, flat_tol = 0.1)
+
+The evidence that ends learning, updated once per segment by [`online_end`](@ref): the transition from which more than
+half of the chains have been in the bulk (`in_since`, `nothing` while no more than half are), the watched losses since
+(`recent`), and the last mark (`mark`, `since`).
+"""
+mutable struct OnlineEnd
+    flat_segments::Int
+    flat_tol::Float64
+    in_since::Union{Nothing,Int}
+    recent::Vector{Float64}
+    mark::Union{Nothing,Float64}
+    since::Union{Nothing,Int}
+    learned::Bool
+end
+OnlineEnd(; flat_segments = 8, flat_tol = 0.1) = OnlineEnd(flat_segments, flat_tol, nothing, Float64[], nothing, nothing, false)
+
+"""
+    online_end(E, transitions, most, loss) -> E
+
+One segment's update of the evidence `E` ([`OnlineEnd`](@ref)): `most` whether more than half of the chains are in
+the bulk after the segment ([`in_bulk`](@ref)), `loss` the chart's worst loss over the coordinates on the new draws
+of the segment's chains in the bulk when a chart was taken in it (else `nothing`). The rule:
+
+1. From the segment in which more than half of the chains are in the bulk (`in_since`), the loss is watched; if no
+   more than half are again, everything is forgotten.
+2. The loss watched is the median of the last `flat_segments` losses. Whenever it falls more than `flat_tol` below its
+   value at the last mark, the mark moves to now.
+3. Learning ends when at least `2 flat_segments` losses were seen and the time since `in_since` has doubled since
+   the last mark: no improvement beyond `flat_tol` during the later half of the time since `in_since`. A chain outside
+   the bulk does not hold this up.
+"""
+function online_end(E::OnlineEnd, transitions::Integer, most::Bool, loss)
+    E.in_since = most ? something(E.in_since, Int(transitions)) : nothing
+    clean = loss !== nothing && E.in_since !== nothing
+    if E.in_since === nothing
+        empty!(E.recent)
+        E.mark = E.since = nothing
+    elseif clean
+        push!(E.recent, Float64(loss))
+        if length(E.recent) >= E.flat_segments
+            smooth = median(E.recent[end-E.flat_segments+1:end])
+            if E.mark === nothing || smooth < (1.0 - E.flat_tol) * E.mark
+                E.mark, E.since = smooth, Int(transitions)
+            end
+        end
+    end
+    E.learned = E.since !== nothing && length(E.recent) >= 2 * E.flat_segments &&
+                transitions - E.in_since >= 2 * (E.since - E.in_since)
+    E
+end
+
+"""
+    learn_from(E, transitions, most) -> s
+
+The first transition whose draws may still be learned from after this segment: once more than half of the chains are
+in the bulk, nothing from before that (the segment from which they have been, `E.in_since` before this segment's
+update, or this one); 0 while no more than half are.
+"""
+learn_from(E::OnlineEnd, transitions::Integer, most::Bool) =
+    most ? something(E.in_since, Int(transitions)) : 0
+
+"""
+    in_bulk(lp, d, bulk = 10.0) -> (bulk mask, most)
+
+Which chains are in the posterior's bulk: those whose current log density is within `bulk * sqrt(d / 2)` of the upper
+quartile of the chains' current log densities `lp` (as `np.quantile`, [`numpy_quantile`](@ref)); and whether more than
+half of the chains are. With d = 83 that is 64 nats, where a chain has arrived within 880 ([`arrival_band`](@ref)).
+"""
+function in_bulk(lp::AbstractVector, d::Integer, bulk::Real = 10.0)
+    inside = lp .>= numpy_quantile(lp, 0.75) - bulk * sqrt(d / 2)
+    inside, 2 * count(inside) > length(lp)
+end
+
+"""
+    bulk_rows(use, inside, n) -> mask
+
+The rows the stop rule watches: of a segment's new draws, in chain
+order with `n` per chain, those learned from (`use`) whose chain is in the bulk (`inside`).
+"""
+bulk_rows(use::AbstractVector{Bool}, inside::AbstractVector{Bool}, n::Integer) = use .& repeat(inside; inner = n)
+
+"""
+    new_draw_losses(t, c, rows) -> per
+    new_draw_loss(t, c, rows) -> (effects, shared)
+
+The chart's loss on new draws: per frame coordinate, the mean over `rows` (model point and
+the model's gradient) of `(g + r)^2`, with `r` the draw's frame position in chart `c` and `g` the frame density's
+gradient there, from the model's gradient without evaluating the model. `new_draw_loss` gives its largest value over
+the effects and over the shared values, `(NaN, NaN)` without rows.
+"""
+function new_draw_losses(t::Target, c::Chart, rows)
+    per = zeros(length(t.names))
+    n = 0
+    for (x, gx) in rows
+        q, P = chart_from_model(t, c, x)
+        r = whiten(t, c, q)
+        g = frame_gradient(t, c, chart_gradient(t, c, q, gx, P))
+        per .+= (g .+ r) .^ 2
+        n += 1
+    end
+    per ./ n
+end
+function new_draw_loss(t::Target, c::Chart, rows)
+    isempty(rows) && return (NaN, NaN)
+    per = new_draw_losses(t, c, rows)
+    (maximum(per[t.effects]), maximum(per[t.shared]))
+end
+
+"""
+    OnlineWindow(d, n)
+
+The latest `n` learned draws, oldest overwritten first: model points `X` (rows), the model's gradients `GX`, the
+transition each was made at `S` and its log density `LP`.
+"""
+mutable struct OnlineWindow
+    X::Matrix{Float64}
+    GX::Matrix{Float64}
+    S::Vector{Float64}
+    LP::Vector{Float64}
+    next::Int
+    filled::Int
+end
+
+OnlineWindow(d::Integer, n::Integer) = OnlineWindow(zeros(n, d), zeros(n, d), zeros(n), zeros(n), 0, 0)
+
+function Base.push!(W::OnlineWindow, x::AbstractVector, gx::AbstractVector, s::Real, lp::Real)
+    n = length(W.S)
+    i = W.next + 1
+    W.X[i, :] .= x
+    W.GX[i, :] .= gx
+    W.S[i], W.LP[i] = s, lp
+    W.next = (W.next + 1) % n
+    W.filled = min(n, W.filled + 1)
+    W
+end
+
+"""
+    learning_edge(lp, d, settings) -> edge
+
+The log density below which a draw is not learned from, of the chains' current log densities `lp`: with
+`settings.learn = :bulk` the edge of the bulk, `bulk * sqrt(d / 2)` below their upper quartile ([`in_bulk`](@ref));
+with `:band` the arrival edge ([`arrival_edge`](@ref)).
+"""
+function learning_edge(lp::AbstractVector, d::Integer, s::OnlineSettings)
+    s.learn === :band && return arrival_edge(lp, d)
+    s.learn === :bulk || throw(ArgumentError("settings.learn is $(repr(s.learn)); :bulk or :band"))
+    numpy_quantile(lp, 0.75) - s.bulk * sqrt(d / 2)
+end
+
+"""
+    online_weights(W, now, edge, settings) -> w
+
+A held draw's weight: `(s / now)^forget` while it is among the latest share `keep` of the `now` transitions so far
+and its log density is at or above `edge` (the learning edge, [`learning_edge`](@ref)), else 0.
+"""
+online_weights(W::OnlineWindow, now::Real, edge::Real, s::OnlineSettings) =
+    [(W.S[i] > (1.0 - s.keep) * now && W.LP[i] >= edge) ? (W.S[i] / now)^s.forget : 0.0 for i in eachindex(W.S)]
+
+"""
+    chart_sits(t, c, X) -> Bool
+
+Whether every chain's model point (columns of `X`) maps into chart `c` and back: finite, and back within
+`1e-6 (1 + max |x|)` (the test before a new chart is taken).
+"""
+function chart_sits(t::Target, c::Chart, X::AbstractMatrix)
+    worst, top = 0.0, 0.0
+    for k in axes(X, 2)
+        x = view(X, :, k)
+        r = model_to_frame(t, c, x)
+        back = frame_to_model(t, c, r)
+        (all(isfinite, r) && all(isfinite, back)) || return false
+        worst = max(worst, maximum(abs.(back .- x)))
+        top = max(top, maximum(abs.(x)))
+    end
+    worst <= 1e-6 * (1.0 + top)
+end
+
+"""
+    online_control(t, chart) -> Vector
+
+The sampler's density's runtime data: `[0; zeros]` for the model's own coordinates (`chart === nothing`), `[1; chart]`
+with the chart as a vector ([`chart_vector`](@ref)) otherwise. Its length, [`online_control_length`](@ref), is fixed
+for a model, so that neither a new chart nor leaving the model's own coordinates compiles anything.
+"""
+online_control_length(t::Target) = 1 + chart_length(length(t.effects), length(t.shared))
+online_control(t::Target, ::Nothing) = zeros(online_control_length(t))
+online_control(t::Target, c::Chart) = vcat(1.0, chart_vector(c))
+
+"""
+    frame_value_and_gradient(t, control, r) -> f, g, x, lp, gx
+
+The sampler's log density at frame position `r` and its gradient, with the model point, the model's log density and
+gradient there. `control` is [`online_control`](@ref) of a chart or of the model's own coordinates.
+"""
+function frame_value_and_gradient(t::Target, control::AbstractVector, r::AbstractVector)
+    if control[1] == 0
+        g = similar(r, Float64)
+        lp = Float64(t.density(g, r))
+        return lp, g, collect(Float64, r), lp, copy(g)
+    end
+    c = chart_from_vector(view(control, 2:length(control)), length(t.effects), length(t.shared))
+    g = similar(r, Float64)
+    f, x, lp, gx = frame_density!(g, t, c, r)
+    f, g, x, lp, gx
+end
+
+# A chain's state: where it is in the coordinates in use, its log density and gradient there, and its model point
+# with the model's log density and gradient.
+mutable struct OnlineChain
+    r::Vector{Float64}
+    f::Float64
+    g::Vector{Float64}
+    x::Vector{Float64}
+    lp::Float64
+    gx::Vector{Float64}
+end
+
+# Move a chain into a chart (or the model's own coordinates, `nothing`) from its model point and model gradient: no
+# evaluation of the model.
+function into!(ch::OnlineChain, t::Target, c::Union{Nothing,Chart})
+    if c === nothing
+        ch.r, ch.f, ch.g = copy(ch.x), ch.lp, copy(ch.gx)
+        return ch
+    end
+    q, P = chart_from_model(t, c, ch.x)
+    ch.r = whiten(t, c, q)
+    ch.f = ch.lp + chart_log_volume(t, P)
+    ch.g = frame_gradient(t, c, chart_gradient(t, c, q, ch.gx, P))
+    ch
+end
+
+"""
+    OnlineTransition
+
+What the loop needs of one NUTS transition (from ReactiveKernelMethods' reactive NUTS, see the package extension):
+`nuts(r, f, g, step, control, key)` returns the next position, its log density and gradient, the transition's mean
+acceptance, its number of leapfrog steps (gradients) and whether it diverged. `control` is the chart as a vector, or
+empty; `key` is the transition's randomness.
+"""
+abstract type OnlineTransition end
+
+# Whether a candidate chart has the right dimensions, finite numbers and a positive diagonal of `L`.
+function chart_valid(t::Target, c::Chart)
+    J, p = length(t.effects), length(t.shared)
+    length(c.d) == J && size(c.beta) == (J, p) && length(c.rho) == J &&
+        length(c.m) == p && size(c.L) == (p, p) &&
+        all(isfinite, c) && all(>(0.0), diag(c.L))
+end
+
+"""
+    OnlineRun
+
+The result of [`online_warmup`](@ref): the frozen sampling `chart`; `next_chart`, a chart refitted once from the
+stream's kept draws at the end of an `ending = :evidence` run (falling back to `chart` if fewer than
+`max(32, 2 (p + 1))` finite draws or the candidate fails [`chart_sits`](@ref); equal to `chart` for `ending = :count`);
+`final_x`, every chain's final position in model coordinates (`d × C`); the chains that count (`counted`) with their
+`step_size`; their kept `draws` (coordinates × draws × counted chains, model coordinates), cut to the same number; per
+kept draw `steps` (leapfrog steps), `divergent`, `acceptance` and the stream's `round` in which it was completed
+(draws × counted chains; 0 with `ending = :count`); every chain's number of kept draws (`kept`); the warm-up's `trace`
+(one row per segment, then one for the sampler); and `counts` (gradients by kind).
+"""
+struct OnlineRun
+    chart::Union{Nothing,Chart}
+    next_chart::Union{Nothing,Chart}
+    final_x::Matrix{Float64}
+    counted::Vector{Int}
+    step_size::Vector{Float64}
+    draws::Array{Float64,3}
+    steps::Matrix{Int}
+    divergent::Matrix{Bool}
+    acceptance::Matrix{Float64}
+    round::Matrix{Int}
+    kept::Vector{Int}
+    trace::Vector{Dict{String,Any}}
+    counts::Dict{String,Int}
+end
+
+"""
+    online_warmup(t, x0, nuts, rng; settings = OnlineSettings(), chart = nothing, log_step = nothing,
+                  on_segment = nothing, on_round = nothing, on_batch = nothing, on_report = nothing,
+                  max_rounds = nothing, stop_rule = nothing) -> OnlineRun
+
+The warm-up that learns its chart while it runs, from starting points `x0` (model coordinates, one column per chain),
+then the kept draws. `nuts` is an [`OnlineTransition`](@ref); `rng` supplies every variate: an `AbstractRNG` (a
+`UInt64` key per transition, standard normals for the step-size searches, in the loop's order) or
+[`OnlineSeeds`](@ref) (counter-based, one seed per chain, as the resumable entries draw them).
+
+When a carried `chart` is supplied (for example a previous run's `next_chart`), it is checked for finite entries, a
+positive diagonal of `L`, round-trip [`chart_sits`](@ref) on `x0`, and finite mapped frame states `(r, f, g)` for every
+chain. If all checks pass, the learning loop is skipped and the run enters the frozen-chart stream directly (`ended =
+"carried"`, `learned_at = 0`), starting from `log_step` (a per-chain vector, a shared scalar, or `nothing` / `NaN` for
+any chain whose step size should be searched in the carried frame). If any check fails, the run falls back cleanly to a
+cold start from the model's own coordinates.
+
+`on_segment(state)` is called after every learning segment
+with the loop's state, `on_round` after every warm-up round of the stream and `on_batch` after every batch it yields
+([`pooled_stream!`](@ref)), and `on_report` after every learning segment with all of the loop's state (the report points
+of the resumable entries, [`online_entries`](@ref)), all for checks; `max_rounds` bounds the stream for checks.
+`stop_rule(kept, round, model_point)`, for checks, ends the stream in place of `draws` ([`pooled_stream!`](@ref)), with
+`model_point` mapping a kept draw's frame position to model coordinates: how a check ends it where the resumable
+entries end it, on the evidence. `barrier = true` ends warm-up in the stream only at the ends of its batches
+([`pooled_stream!`](@ref)), the rule for chains stepped in groups between barriers.
+
+After each segment of `segment` transitions of every chain:
+
+1. each new draw's model point, log density and gradient come from the state its transition ended in;
+2. a chain has arrived when its log density is no more than `50 + 10 d` below the upper quartile of the chains'
+   current log densities ([`arrival_edge`](@ref)). A chain is in the bulk within `bulk * sqrt(d / 2)` of that
+   quartile ([`in_bulk`](@ref)): learning's clock and the loss it watches go by the chains in the bulk. Only draws at
+   or above the learning edge are learned from and watched ([`learning_edge`](@ref): the bulk's edge with
+   `learn = :bulk`, the arrival edge with `:band`). Every finite draw is held in the window and the edge of the
+   segment in which it is weighed decides;
+3. a draw is learned from while it is among the latest share `keep` of the transitions so far, with weight
+   `(s / now)^forget` ([`online_weights`](@ref));
+4. once at least `max(32, 2 (p + 1))` draws have weight, the chart is refitted ([`refit_chart`](@ref)) and taken if
+   every chain maps into it and back ([`chart_sits`](@ref));
+5. each chain's log step size moves by `1.5 (its mean acceptance - settings.target)` ([`gain_step`](@ref), target
+   0.8 by default) and is searched again
+   ([`first_step_size`](@ref)) for every chain when the first chart is taken, otherwise for the chains that have not
+   arrived.
+
+The first segments run in the model's own coordinates. Learning ends by [`online_end`](@ref) (`ending = :evidence`,
+or at the cap, reported as `ended = "cap"`) or after `warm - final` transitions (`ending = :count`). Then, with the
+chart frozen:
+
+- `ending = :evidence`: one stream of batched-nuts' warm-up without a budget from every chain's state and step size
+  ([`pooled_stream!`](@ref)) ends warm-up chain by chain and yields the kept draws, until the median chain has `draws`
+  of them; the chains that count are those with at least half the median number, cut to the shortest of them
+  ([`pooled_chains`](@ref)). The warm-up's gradients are the chart's, then `C` for the
+  stream's first evaluation and `C` for each of its rounds until the first chains' warm-up ended (`pool_round`); the
+  rounds after are the kept draws' (`counts["kept_nuts"]`), those of chains still warming up included.
+- `ending = :count`: dual averaging of each chain's step size over the last `final` transitions
+  ([`DualAveraging`](@ref)), then `draws` kept draws of every chain.
+"""
+function online_warmup(t::Target, x0::AbstractMatrix, nuts::OnlineTransition, rng;
+                       settings::OnlineSettings = OnlineSettings(),
+                       chart::Union{Nothing,Chart} = nothing,
+                       log_step::Union{Nothing,Real,AbstractVector{<:Real}} = nothing,
+                       on_segment = nothing, on_round = nothing,
+                       on_batch = nothing, on_report = nothing, max_rounds = nothing, stop_rule = nothing,
+                       barrier::Bool = false)
+    s = settings
+    d, C = size(x0)
+    C == s.chains || throw(ArgumentError("x0 has $C columns; settings.chains is $(s.chains)"))
+    target = online_target(s.target)
+    if log_step isa AbstractVector && length(log_step) != C
+        throw(ArgumentError("log_step has length $(length(log_step)); settings.chains is $(s.chains)"))
+    end
+    p = length(t.shared)
+    inverse_mass = ones(d)
+    carried_chart = chart
+    carried_log_step = log_step
+    chart = nothing
+    old = Chart(t)
+    control() = online_control(t, chart)
+    counts = Dict("nuts" => 0, "first_step" => 0, "model_evaluations" => 0, "divergent" => 0)
+    trace = Dict{String,Any}[]
+
+    chains = OnlineChain[]
+    for c in 1:C
+        f, g, x, lp, gx = frame_value_and_gradient(t, online_control(t, nothing), x0[:, c])
+        counts["model_evaluations"] += 1
+        push!(chains, OnlineChain(collect(Float64, x0[:, c]), f, g, x, lp, gx))
+    end
+    vg(r) = online_value_and_gradient(nuts, t, control(), r)
+    function search!(log_step, todo)
+        R = reduce(hcat, [ch.r for ch in chains])
+        steps, used = first_step_size(vg, R, inverse_mass, draw_normals!(rng, nuts, d, todo), exp.(log_step); todo,
+                                      target)
+        counts["first_step"] += used
+        log.(steps)
+    end
+
+    evidence = s.ending === :evidence
+    evidence || s.ending === :count || throw(ArgumentError("settings.ending is $(repr(s.ending)); :evidence or :count"))
+    s.learn in (:bulk, :band) || throw(ArgumentError("settings.learn is $(repr(s.learn)); :bulk or :band"))
+    carried = false
+    if carried_chart !== nothing && chart_valid(t, carried_chart) &&
+            all(ch -> all(isfinite, ch.x) && isfinite(ch.lp) && all(isfinite, ch.gx), chains) &&
+            chart_sits(t, carried_chart, reduce(hcat, [ch.x for ch in chains]))
+        mapped = [into!(OnlineChain(copy(ch.r), ch.f, copy(ch.g), copy(ch.x), ch.lp, copy(ch.gx)), t, carried_chart)
+                  for ch in chains]
+        if all(ch -> all(isfinite, ch.r) && isfinite(ch.f) && all(isfinite, ch.g), mapped)
+            chart = copy(carried_chart)
+            chains = mapped
+            carried = true
+        end
+    end
+
+    W = OnlineWindow(d, window_size(s))
+    lp_now = fill(-Inf, C)
+    learn_until = s.warm - s.final
+    E = OnlineEnd(; s.flat_segments, s.flat_tol)
+    capped = false
+    transitions = segments = 0
+    if carried
+        E.learned = true
+        log_step = carried_log_step === nothing ? fill(NaN, C) :
+                   carried_log_step isa Real ? fill(Float64(carried_log_step), C) :
+                   collect(Float64, carried_log_step)
+        bad = [!(isfinite(l) && isfinite(exp(l)) && exp(l) > 0.0) for l in log_step]
+        if any(bad)
+            log_step[bad] .= log(8.0 * d^-0.25)
+            log_step = search!(log_step, bad)
+        end
+    else
+        log_step = search!(fill(log(8.0 * d^-0.25), C), trues(C))
+    end
+    while !carried && (evidence ? !(E.learned || capped) : transitions < learn_until)
+        n = evidence ? s.segment : min(s.segment, learn_until - transitions)
+        acceptance = zeros(C)
+        steps_taken = zeros(Int, C)
+        divergent = 0
+        new_rows = Tuple{Vector{Float64},Vector{Float64},Float64}[]          # chain by chain
+        for (c, ch) in enumerate(chains)
+            for k in 1:n
+                r, f, g, acc, nsteps, div = nuts(ch.r, ch.f, ch.g, exp(log_step[c]), control(), draw_key!(rng, c))
+                counts["nuts"] += nsteps
+                steps_taken[c] += nsteps
+                divergent += div
+                acceptance[c] += isfinite(acc) ? acc : 0.0
+                ch.r, ch.f, ch.g = r, f, g
+                if chart === nothing
+                    ch.x, ch.lp, ch.gx = copy(r), f, copy(g)
+                else
+                    ch.x, ch.gx = model_gradient_from_frame(t, chart, r, g)
+                    ch.lp = f - chart_log_volume(t, chart_parts(t, chart, ch.x))
+                end
+                push!(new_rows, (copy(ch.x), copy(ch.gx), ch.lp))
+            end
+        end
+        counts["divergent"] += divergent
+        acceptance ./= n
+        transitions += n
+        segments += 1
+        for (c, ch) in enumerate(chains)
+            isfinite(ch.lp) && all(isfinite, ch.x) && (lp_now[c] = ch.lp)
+        end
+        edge = arrival_edge(lp_now, d)
+        learn_edge = learning_edge(lp_now, d, s)
+        arrived = lp_now .>= edge
+        inside, most = in_bulk(lp_now, d, s.bulk)
+        use = falses(length(new_rows))                                      # the rows learned from
+        for (i, (x, gx, lp)) in enumerate(new_rows)
+            if all(isfinite, x) && isfinite(lp) && all(isfinite, gx)
+                push!(W, x, gx, transitions, lp)
+                use[i] = lp >= learn_edge
+            end
+        end
+        watched = new_rows[bulk_rows(use, inside, n)]                       # the rows the stop rule watches
+        w = online_weights(W, transitions, learn_edge, s)
+        if evidence                                                         # nothing from before most chains were in the bulk
+            first_in = learn_from(E, transitions, most)
+            w[W.S .< first_in] .= 0.0
+        end
+        row = Dict{String,Any}("transition" => transitions, "step_size_median" => exp(median(log_step)),
+                               "step_size_min" => exp(minimum(log_step)), "step_size_max" => exp(maximum(log_step)),
+                               "acceptance" => mean(acceptance), "steps_per_transition" => sum(steps_taken) / (n * C),
+                               "divergent" => divergent, "nuts" => counts["nuts"], "chains_arrived" => count(arrived),
+                               "chains_in_bulk" => count(inside), "rows_watched" => length(watched),
+                               "window" => W.filled, "window_used" => count(>(0), w),
+                               "log_density_best" => maximum(lp_now), "log_density_worst" => minimum(lp_now),
+                               "edge" => edge)
+        found_anew = false
+        if count(>(0), w) >= max(32, 2 * (p + 1))
+            X = reduce(hcat, [ch.x for ch in chains])
+            previous = chart === nothing ? old : chart
+            new_chart, info = refit_chart(t, W.X, W.GX, w, previous; levels = s.levels)
+            sits = chart_sits(t, new_chart, X)
+            row["effect_loss_max"] = maximum(info.effect_loss)
+            row["effect_loss_median"] = median(info.effect_loss)
+            row["population_loss_max"] = maximum(info.pop_loss)
+            row["effects_kept"] = info.effects_kept
+            row["gaussian_kept"] = info.gaussian_kept
+            row["rho_min"], row["rho_max"] = extrema(new_chart.rho)
+            row["chart_taken"] = sits
+            if sits
+                found_anew = chart === nothing
+                chart = new_chart
+                foreach(ch -> into!(ch, t, chart), chains)
+                row["new_effect_loss_max"], row["new_population_loss_max"] = new_draw_loss(t, chart, watched)
+            end
+            on_segment === nothing || on_segment((; segment = segments, transitions, window = W, weights = w, edge,
+                                                  learn_edge, arrived, inside, most, previous, refit = new_chart, info,
+                                                  taken = sits, chart, chains))
+        end
+        log_step = gain_step.(log_step, acceptance, target)
+        again = found_anew ? trues(C) : .!arrived
+        any(again) && (log_step = search!(log_step, again))
+        row["step_sizes_searched"] = count(again)
+        if evidence
+            loss = get(row, "chart_taken", false) ? max(row["new_effect_loss_max"], row["new_population_loss_max"]) : nothing
+            online_end(E, transitions, most, loss)
+            capped = transitions >= s.cap
+            row["learn_from"], row["most_in_since"], row["losses_since_clean"] = first_in, E.in_since, length(E.recent)
+            row["loss_mark"], row["loss_mark_at"], row["learned"] = E.mark, E.since, E.learned
+        end
+        push!(trace, row)
+        on_report === nothing || on_report((; segment = segments, transitions, chains, log_step, chart, window = W, lp_now,
+                                             evidence = E, capped, counts, row))
+    end
+    learned_at = transitions
+    ended = carried ? "carried" : !evidence ? "count" : E.learned ? "evidence" : "cap"
+    model_point(r) = chart === nothing ? copy(r) : frame_to_model(t, chart, r)
+
+    # the rest of warm-up, the chart frozen. Without a count: one stream of batched-nuts' warm-up without a budget,
+    # which ends warm-up chain by chain and yields the kept draws (pooled.jl), at the cap too. With `ending = :count`:
+    # dual averaging of each chain's step size over the remaining transitions, then the kept draws of every chain.
+    step = exp.(log_step)
+    if evidence
+        rule = stop_rule === nothing ? nothing : (kept, round) -> stop_rule(kept, round, model_point)
+        S = pooled_stream!(chains, step, control, nuts, rng, counts; draws = rule === nothing ? s.draws : nothing,
+                           stop_rule = rule, s.tolerance, target, s.rounds_per_batch, max_rounds,
+                           bulk_band = s.bulk * sqrt(d / 2), on_round, on_batch, barrier)
+        S.stopped === :rounds && error(stop_rule === nothing ?
+            "the stream was stopped after $(S.rounds) rounds (max_rounds), before the median chain had $(s.draws) kept draws" :
+            "the stream was stopped after $(S.rounds) rounds (max_rounds), before stop_rule ended it")
+        pool_round = minimum(r for r in S.ended_round if r > 0)        # the round in which the first chains' warm-up ended
+        firsts = findall(==(pool_round), S.ended_round)
+        transitions += maximum(S.P.completed[firsts])
+        counts["nuts"] += C + C * pool_round
+        counts["kept_nuts"] = C * (S.rounds - pool_round)
+        kept = length.(S.kept)
+        keep, n = pooled_chains(kept)
+        (any(keep) && n >= 8) || error("the stream ended with $kept kept draws a chain: nothing to report")
+        counted = findall(keep)
+        draws = zeros(d, n, length(counted))
+        steps, divergent, acceptance, completed = zeros(Int, n, length(counted)), falses(n, length(counted)),
+                                                  zeros(n, length(counted)), zeros(Int, n, length(counted))
+        for (j, c) in enumerate(counted), k in 1:n
+            q = S.kept[c][k]
+            draws[:, k, j] .= model_point(q.r)
+            steps[k, j], divergent[k, j], acceptance[k, j], completed[k, j] = q.steps, q.divergent, q.acceptance, q.round
+        end
+        final_x = reduce(hcat, [model_point(ch.r) for ch in chains])
+        Wk = OnlineWindow(d, window_size(s))
+        all_kept = [(q.round, c, q) for c in 1:C for q in S.kept[c]]
+        sort!(all_kept; by = item -> (item[1], item[2]))
+        for (_, _, q) in all_kept
+            if chart === nothing
+                x, gx, lp = q.r, q.g, q.f
+            else
+                x, gx = model_gradient_from_frame(t, chart, q.r, q.g)
+                lp = q.f - chart_log_volume(t, chart_parts(t, chart, x))
+            end
+            if all(isfinite, x) && isfinite(lp) && all(isfinite, gx)
+                push!(Wk, x, gx, 1.0, lp)
+            end
+        end
+        kw = Float64.(Wk.S .> 0)
+        if count(>(0), kw) >= max(32, 2 * (p + 1))
+            previous = chart === nothing ? old : chart
+            cand, _ = refit_chart(t, Wk.X, Wk.GX, kw, previous; levels = s.levels)
+            next_chart = chart_sits(t, cand, final_x) ? cand : chart
+        else
+            next_chart = chart
+        end
+        step_size = S.step[counted]
+        push!(trace, Dict{String,Any}("transition" => transitions, "phase" => "sampler", "ended" => ended,
+                                      "learned_at" => learned_at, "most_in_since" => E.in_since,
+                                      "sampler_transitions_min" => minimum(S.P.completed[firsts]),
+                                      "sampler_transitions_max" => maximum(S.P.completed[firsts]),
+                                      "rounds" => S.rounds, "pool_round" => pool_round,
+                                      "chains_sampling" => count(>(0), S.ended_round), "chains_counted" => length(counted),
+                                      "draws_used" => n, "kept_draws" => kept, "ended_round" => S.ended_round,
+                                      "transitions_per_chain" => S.P.completed, "step_size" => exp(S.P.log_step),
+                                      "sampler_error" => S.P.error, "sampler_change" => S.P.change, "nuts" => counts["nuts"]))
+    else
+        duals = [DualAveraging(exp(log_step[c])) for c in 1:C]
+        tuning = carried ? s.final : s.warm - transitions
+        for (c, ch) in enumerate(chains), k in 1:tuning
+            r, f, g, acc, nsteps, div = nuts(ch.r, ch.f, ch.g, step[c], control(), draw_key!(rng, c))
+            counts["nuts"] += nsteps
+            counts["divergent"] += div
+            ch.r, ch.f, ch.g = r, f, g
+            step[c] = dual_step!(duals[c], isfinite(acc) ? acc : 0.0; target)
+        end
+        step = final_step.(duals)
+        transitions += tuning
+        push!(trace, Dict{String,Any}("transition" => transitions, "phase" => "step size", "ended" => ended,
+                                      "learned_at" => learned_at, "step_size_median" => median(step),
+                                      "step_size_min" => minimum(step), "step_size_max" => maximum(step),
+                                      "nuts" => counts["nuts"]))
+        counted, n = collect(1:C), s.draws
+        draws = zeros(d, n, C)
+        steps, divergent, acceptance, completed = zeros(Int, n, C), falses(n, C), zeros(n, C), zeros(Int, n, C)
+        for (c, ch) in enumerate(chains), k in 1:n
+            r, f, g, acc, nsteps, div = nuts(ch.r, ch.f, ch.g, step[c], control(), draw_key!(rng, c))
+            ch.r, ch.f, ch.g = r, f, g
+            draws[:, k, c] .= model_point(r)
+            steps[k, c], divergent[k, c], acceptance[k, c] = nsteps, div, acc
+        end
+        final_x = reduce(hcat, [model_point(ch.r) for ch in chains])
+        next_chart = chart
+        counts["kept_nuts"] = sum(steps)
+        kept, step_size = fill(n, C), step
+    end
+    OnlineRun(chart, next_chart, final_x, counted, step_size, draws, steps, Matrix{Bool}(divergent), acceptance, completed, kept, trace, counts)
+end

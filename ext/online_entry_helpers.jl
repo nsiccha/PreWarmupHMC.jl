@@ -1,0 +1,1047 @@
+# Small helpers of the resumable entries (online_entries.jl), written on single elements so that they emit to portable
+# C++: no slices, sorting, comprehensions or `vcat`.
+
+# Row `c` of a matrix, and column `j`.
+@traceable function online_row(A, c)
+    n = size(A, 2)
+    v = zeros(n)
+    for i in 1:n
+        v[i] = A[c, i]
+    end
+    v
+end
+@traceable function online_column(A, j)
+    n = size(A, 1)
+    v = zeros(n)
+    for i in 1:n
+        v[i] = A[i, j]
+    end
+    v
+end
+
+# A copy of `A` with row `c` replaced by `v`.
+@traceable function online_with_row(A, c, v)
+    B = copy(A)
+    for i in 1:length(v)
+        B[c, i] = v[i]
+    end
+    B
+end
+
+# A copy of `A` with row `c` replaced by row `k` of `M`.
+@traceable function online_with_row_of(A, c, M, k)
+    B = copy(A)
+    for i in 1:size(A, 2)
+        B[c, i] = M[k, i]
+    end
+    B
+end
+
+# A copy of `v` with entry `c` replaced by `x`.
+@traceable function online_with_entry(v, c, x)
+    w = copy(v)
+    w[c] = x
+    w
+end
+
+# The columns of `A` as rows.
+@traceable function online_transpose(A)
+    m = size(A, 1)
+    n = size(A, 2)
+    B = zeros(n, m)
+    for i in 1:m
+        for j in 1:n
+            B[j, i] = A[i, j]
+        end
+    end
+    B
+end
+
+# Rows `first .. first + size(M, 1) - 1` of `A` replaced by the rows of `M`, and of `v` by `w`.
+@traceable function online_with_rows(A, first, M)
+    B = copy(A)
+    for k in 1:size(M, 1)
+        for i in 1:size(M, 2)
+            B[first + k - 1, i] = M[k, i]
+        end
+    end
+    B
+end
+@traceable function online_with_entries(v, first, w)
+    u = copy(v)
+    for k in 1:length(w)
+        u[first + k - 1] = w[k]
+    end
+    u
+end
+
+# ---------------------------------------------------------------- the step-size search (`first_step_size`)
+
+# The settings of the dual averaging that ReactiveKernelMethods' step-size search starts from its step size
+# (`dual_averaging_settings` with `target_acceptance = target`); the entries keep only the step size.
+@traceable function online_search_settings(target)
+    (; target_acceptance = target, gamma = 0.05, t0 = 10, kappa = 0.75)
+end
+
+# ---------------------------------------------------------------- the window (`OnlineWindow`)
+
+# Whether row `b` of `A`, of `B` and entry `b` of `v` are all finite.
+@traceable function online_row_finite(A, B, v, b)
+    ok = isfinite(v[b])
+    for i in 1:size(A, 2)
+        ok = ok & isfinite(A[b, i]) & isfinite(B[b, i])
+    end
+    ok
+end
+
+# The window after the rows of `NX`, `NGX`, `NLP` that are finite have been pushed, oldest overwritten first, each
+# made at transition `now`; and which rows were pushed.
+@traceable function online_window_push(WX, WGX, WS, WLP, next, filled, NX, NGX, NLP, now)
+    N = length(WS)
+    X = copy(WX)
+    GX = copy(WGX)
+    S = copy(WS)
+    LP = copy(WLP)
+    pushed = fill(false, length(NLP))
+    nxt = next
+    fil = filled
+    for b in 1:length(NLP)
+        if online_row_finite(NX, NGX, NLP, b)
+            i = nxt + 1
+            for k in 1:size(NX, 2)
+                X[i, k] = NX[b, k]
+                GX[i, k] = NGX[b, k]
+            end
+            S[i] = now
+            LP[i] = NLP[b]
+            nxt = ifelse(nxt + 1 == N, 0, nxt + 1)
+            fil = min(N, fil + 1)
+            pushed[b] = true
+        end
+    end
+    (X, GX, S, LP, nxt, fil, pushed)
+end
+
+# The window after the first `count` rows of `NX`, `NGX`, `NLP` that are finite have been pushed, oldest overwritten
+# first, each stamped `now`.
+@traceable function online_window_push_n(WX, WGX, WS, WLP, next, filled, NX, NGX, NLP, count, now)
+    N = length(WS)
+    X = copy(WX)
+    GX = copy(WGX)
+    S = copy(WS)
+    LP = copy(WLP)
+    nxt = next
+    fil = filled
+    for b in 1:count
+        if online_row_finite(NX, NGX, NLP, b)
+            i = nxt + 1
+            for k in 1:size(NX, 2)
+                X[i, k] = NX[b, k]
+                GX[i, k] = NGX[b, k]
+            end
+            S[i] = now
+            LP[i] = NLP[b]
+            nxt = ifelse(nxt + 1 == N, 0, nxt + 1)
+            fil = min(N, fil + 1)
+        end
+    end
+    (X, GX, S, LP, nxt, fil)
+end
+
+# Equal unit weight on every filled slot of the kept-draw window (`WS[i] > 0`), 0 on empty slots.
+@traceable function online_kept_weights(WS)
+    N = length(WS)
+    w = zeros(N)
+    for i in 1:N
+        w[i] = ifelse(WS[i] > 0.0, 1.0, 0.0)
+    end
+    w
+end
+
+# ---------------------------------------------------------------- a chart from carried draws (`draws`)
+
+# Each carried draw's weight (a column of `D`, its gradient the column of `GD`, its log weight `logw[i]`):
+# `exp(logw[i] - the largest)` where all three are finite, so the heaviest draw weighs 1 as the learning's newest window
+# rows do and equal log weights give the kept draws' 1s (`online_kept_weights`); 0 for a draw with any non-finite
+# number. Only the first `ndraws` columns are draws: the rest pad `D` to the window's rows and weigh 0, as the
+# window's unfilled rows do.
+@traceable function online_draws_weights(D, GD, logw, ndraws)
+    dim = size(D, 1)
+    N = size(D, 2)
+    good = zeros(N)
+    top = -Inf
+    for i in 1:N
+        ok = (i <= ndraws) & isfinite(logw[i])
+        for k in 1:dim
+            ok = ok & isfinite(D[k, i]) & isfinite(GD[k, i])
+        end
+        good[i] = ifelse(ok, 1.0, 0.0)
+        if ok
+            top = max(top, logw[i])
+        end
+    end
+    w = zeros(N)
+    for i in 1:N
+        if good[i] > 0.0
+            w[i] = exp(logw[i] - top)
+        end
+    end
+    w
+end
+
+# The draws (columns of `D`) as the refit's rows, with a draw of weight 0 a row of zeros, as the window's unfilled rows
+# are: the refit weighs every row, and a non-finite number times a zero weight would not vanish.
+@traceable function online_draws_rows(D, w)
+    dim = size(D, 1)
+    N = size(D, 2)
+    B = zeros(N, dim)
+    for i in 1:N
+        if w[i] > 0.0
+            for k in 1:dim
+                B[i, k] = D[k, i]
+            end
+        end
+    end
+    B
+end
+
+# The draws the chains start from: systematic resampling on the weights `w` at the midpoints `(k - 1/2) / chains` of
+# their total, chain `k` taking the first draw whose running weight reaches its point. Equal weights give draws evenly
+# spaced over their order (yesterday's chains one after another: each chain's start from a different stretch). Without
+# a positive weight each of the `ndraws` draws counts 1 (the padding none), so the starts are still evenly spaced.
+@traceable function online_draws_pick(D, w, chains, ndraws)
+    dim = size(D, 1)
+    N = size(D, 2)
+    n = max(min(ndraws, N), 1)
+    total = 0.0
+    for i in 1:N
+        total = total + w[i]
+    end
+    weighted = total > 0.0
+    whole = ifelse(weighted, total, 1.0 * n)
+    X0 = zeros(dim, chains)
+    for k in 1:chains
+        point = (k - 0.5) / chains * whole
+        run = 0.0
+        j = n
+        found = false
+        for i in 1:N
+            run = run + ifelse(weighted, w[i], ifelse(i <= n, 1.0, 0.0))
+            if !found
+                if run >= point
+                    j = i
+                    found = true
+                end
+            end
+        end
+        for r in 1:dim
+            X0[r, k] = D[r, j]
+        end
+    end
+    X0
+end
+
+# ---------------------------------------------------------------- reductions
+
+@traceable function online_count(mask)
+    n = 0
+    for i in 1:length(mask)
+        n = n + ifelse(mask[i], 1, 0)
+    end
+    n
+end
+@traceable function online_count_positive(w)
+    n = 0
+    for i in 1:length(w)
+        n = n + ifelse(w[i] > 0.0, 1, 0)
+    end
+    n
+end
+@traceable function online_any(mask)
+    out = false
+    for i in 1:length(mask)
+        out = out | mask[i]
+    end
+    out
+end
+@traceable function online_minimum(v)
+    out = v[1]
+    for i in 2:length(v)
+        out = min(out, v[i])
+    end
+    out
+end
+@traceable function online_maximum(v)
+    out = v[1]
+    for i in 2:length(v)
+        out = max(out, v[i])
+    end
+    out
+end
+@traceable function online_mean(v)
+    online_sum(v) / length(v)
+end
+
+# Statistics.median by a heap sort: `n log n`, for numbers per effect (NaN if any is NaN).
+@traceable function online_heap_median(v)
+    n = length(v)
+    s = copy(v)
+    bad = false
+    for i in 1:n
+        bad = bad | isnan(s[i])
+    end
+    # build a max-heap, then move the largest to the end, repeatedly
+    for kk in 1:n
+        k = n + 1 - kk
+        root = k
+        searching = true
+        while searching
+            child = 2 * root
+            if child > n
+                searching = false
+            else
+                if (child + 1 <= n) && (s[child + 1] > s[child])
+                    child = child + 1
+                end
+                if s[child] > s[root]
+                    tmp = s[root]
+                    s[root] = s[child]
+                    s[child] = tmp
+                    root = child
+                else
+                    searching = false
+                end
+            end
+        end
+    end
+    for ee in 1:n-1
+        e = n + 1 - ee
+        tmp = s[1]
+        s[1] = s[e]
+        s[e] = tmp
+        root = 1
+        searching = true
+        while searching
+            child = 2 * root
+            if child > e - 1
+                searching = false
+            else
+                if (child + 1 <= e - 1) && (s[child + 1] > s[child])
+                    child = child + 1
+                end
+                if s[child] > s[root]
+                    tmp = s[root]
+                    s[root] = s[child]
+                    s[child] = tmp
+                    root = child
+                else
+                    searching = false
+                end
+            end
+        end
+    end
+    lo = 0
+    for i in 1:n
+        if 2 * i <= n
+            lo = i
+        end
+    end
+    a = s[max(lo, 1)]
+    b = s[lo+1]
+    m = 2 * lo == n ? a / 2 + b / 2 : b
+    bad ? NaN : m
+end
+
+# The chart's loss on a segment's new draws (`new_draw_loss`): per frame coordinate the mean of `(g + r)^2` over the
+# rows `mask` selects, then the largest over the effects and over the shared values; NaN without rows.
+@traceable function online_new_draw_loss(R, G, mask, effects, shared)
+    dim = size(R, 2)
+    per = zeros(dim)
+    n = 0
+    for b in 1:size(R, 1)
+        if mask[b]
+            for i in 1:dim
+                per[i] = per[i] + (G[b, i] + R[b, i])^2
+            end
+            n = n + 1
+        end
+    end
+    eff = -Inf
+    for j in 1:length(effects)
+        eff = max(eff, per[effects[j]] / n)
+    end
+    sh = -Inf
+    for k in 1:length(shared)
+        sh = max(sh, per[shared[k]] / n)
+    end
+    (ifelse(n > 0, eff, NaN), ifelse(n > 0, sh, NaN))
+end
+
+# Which chains count (`pooled_chains`): at least half the median number of kept draws, and 8; and the number each is
+# cut to, and the median number of kept draws.
+@traceable function online_counted(kept)
+    C = length(kept)
+    v = zeros(C)
+    for c in 1:C
+        v[c] = 1.0 * kept[c]
+    end
+    m = online_median(v)
+    bar = max(8.0, 0.5 * m)
+    keep = fill(false, C)
+    cut = 0
+    first = true
+    for c in 1:C
+        if v[c] >= bar
+            keep[c] = true
+            cut = ifelse(first, kept[c], min(cut, kept[c]))
+            first = false
+        end
+    end
+    (keep, cut, m)
+end
+
+# Every chain the end's agreement check reads: those with at least 8 kept draws,
+# counted or not, and the number each is cut to, the fewest among them. A chain with fewer, such as one still warming up
+# or stuck at a non-finite log density with none, is not read.
+@traceable function online_with_draws(kept)
+    C = length(kept)
+    keep = fill(false, C)
+    cut = 0
+    first = true
+    for c in 1:C
+        if kept[c] >= 8
+            keep[c] = true
+            cut = ifelse(first, kept[c], min(cut, kept[c]))
+            first = false
+        end
+    end
+    (keep, cut)
+end
+
+# ---------------------------------------------------------------- arrays of a given shape, and functional updates
+
+@traceable function online_zeros(n)
+    v = zeros(n)
+    v
+end
+@traceable function online_zeros_matrix(m, n)
+    A = zeros(m, n)
+    A
+end
+@traceable function online_int_zeros(n)
+    v = fill(0, n)
+    v
+end
+@traceable function online_bools(n, x)
+    v = fill(x, n)
+    v
+end
+@traceable function online_fill(n, x)
+    v = zeros(n)
+    for i in 1:n
+        v[i] = x
+    end
+    v
+end
+
+# A copy of `A` with column `c` replaced by `v`.
+@traceable function online_with_column(A, c, v)
+    B = copy(A)
+    for i in 1:length(v)
+        B[i, c] = v[i]
+    end
+    B
+end
+
+# Column `k` of `M` written into rows `first ..` of `A` as one row each: the transitions of one chain (columns of a
+# segment's trace) as rows of the segment's new draws.
+@traceable function online_columns_as_rows(A, first, M)
+    B = copy(A)
+    for k in 1:size(M, 2)
+        for i in 1:size(M, 1)
+            B[first + k - 1, i] = M[i, k]
+        end
+    end
+    B
+end
+
+# The last column of `M`, and the last entry of `v`.
+@traceable function online_last_column(M)
+    online_column(M, size(M, 2))
+end
+@traceable function online_last(v)
+    v[length(v)]
+end
+
+# ---------------------------------------------------------------- the chart as one vector (`chart_vector`)
+
+# The chart's numbers from `control = [flag; d; vec(beta); rho; m; vec(L)]` (`online_control`).
+@traceable function online_chart_unpack(control, J, p)
+    cd = zeros(J)
+    cbeta = zeros(J, p)
+    crho = zeros(J)
+    cm = zeros(p)
+    cL = zeros(p, p)
+    o = 1
+    for j in 1:J
+        cd[j] = control[o + j]
+    end
+    o = o + J
+    for k in 1:p
+        for j in 1:J
+            cbeta[j, k] = control[o + (k - 1) * J + j]
+        end
+    end
+    o = o + J * p
+    for j in 1:J
+        crho[j] = control[o + j]
+    end
+    o = o + J
+    for k in 1:p
+        cm[k] = control[o + k]
+    end
+    o = o + p
+    for l in 1:p
+        for k in 1:p
+            cL[k, l] = control[o + (l - 1) * p + k]
+        end
+    end
+    (cd, cbeta, crho, cm, cL)
+end
+
+# `online_control` of a chart: `[1; d; vec(beta); rho; m; vec(L)]`, into a vector shaped as `control`.
+@traceable function online_chart_pack(control, cd, cbeta, crho, cm, cL)
+    out = copy(control)
+    J = length(cd)
+    p = length(cm)
+    out[1] = 1.0
+    o = 1
+    for j in 1:J
+        out[o + j] = cd[j]
+    end
+    o = o + J
+    for k in 1:p
+        for j in 1:J
+            out[o + (k - 1) * J + j] = cbeta[j, k]
+        end
+    end
+    o = o + J * p
+    for j in 1:J
+        out[o + j] = crho[j]
+    end
+    o = o + J
+    for k in 1:p
+        out[o + k] = cm[k]
+    end
+    o = o + p
+    for l in 1:p
+        for k in 1:p
+            out[o + (l - 1) * p + k] = cL[k, l]
+        end
+    end
+    out
+end
+
+# ---------------------------------------------------------------- a segment's bookkeeping
+
+# Which chains are in the bulk as a round of the stream ends, as a Float64 mask: the log density each
+# chain has after the round (its trajectory's end `PF` if the trajectory ended in it, `done`, else `F`) within
+# `bulk_band` of the chains' upper quartile, as `in_bulk` has it. A chain's warm-up ends only while it is.
+@traceable function online_arrived(F, PF, done, bulk_band)
+    C = length(F)
+    lp = copy(F)
+    for c in 1:C
+        if done[c]
+            lp[c] = PF[c]
+        end
+    end
+    edge = online_upper_quartile(lp) - bulk_band
+    out = fill(0.0, C)
+    for c in 1:C
+        out[c] = ifelse(lp[c] >= edge, 1.0, 0.0)
+    end
+    out
+end
+
+# Of the segment's new draws (chain by chain, `n` per chain), whether each was pushed and is at or above the edge
+# (`use`), and of those the ones whose chain is in the bulk (`bulk_rows`).
+# The learning edge (`learning_edge`): the bulk's edge with `learn_bulk`, the arrival edge (`band`) without.
+@traceable online_learn_edge(lp_now, band, bulk_band, learn_bulk) =
+    online_upper_quartile(lp_now) - ifelse(learn_bulk, bulk_band, band)
+@traceable function online_use(pushed, NLP, edge)
+    m = length(pushed)
+    out = fill(false, m)
+    for b in 1:m
+        out[b] = pushed[b] & (NLP[b] >= edge)
+    end
+    out
+end
+@traceable function online_watched(use, inside, n)
+    m = length(use)
+    out = fill(false, m)
+    for b in 1:m
+        out[b] = use[b] & inside[div(b - 1, n) + 1]
+    end
+    out
+end
+
+# Whether the chain's model point and log density are finite.
+@traceable function online_point_finite(X, LP, c)
+    ok = isfinite(LP[c])
+    for i in 1:size(X, 1)
+        ok = ok & isfinite(X[i, c])
+    end
+    ok
+end
+
+# The fields of a learning segment's row of the trace (`online_warmup`'s `trace`), in this order; NaN where the row
+# has no such field.
+const ONLINE_TRACE_FIELDS = ("transition", "step_size_median", "step_size_min", "step_size_max", "acceptance",
+    "steps_per_transition", "divergent", "nuts", "chains_arrived", "chains_in_bulk", "rows_watched", "window",
+    "window_used", "log_density_best", "log_density_worst", "edge", "effect_loss_max", "effect_loss_median",
+    "population_loss_max", "effects_kept", "gaussian_kept", "rho_min", "rho_max", "chart_taken",
+    "new_effect_loss_max", "new_population_loss_max", "step_sizes_searched", "learn_from", "most_in_since",
+    "losses_since_clean", "loss_mark", "loss_mark_at", "learned")
+
+# The row's first part, from the segment (before the refit).
+@traceable function online_trace_segment(trace, transitions, log_step, acceptance, steps_taken, n, divergent, nuts,
+                                         arrived, inside, watched, filled, w, lp_now, edge)
+    out = copy(trace)
+    for i in 1:length(out)
+        out[i] = NaN
+    end
+    C = length(log_step)
+    total = 0
+    for c in 1:C
+        total = total + steps_taken[c]
+    end
+    out[1] = 1.0 * transitions
+    out[2] = exp(online_median(log_step))
+    out[3] = exp(online_minimum(log_step))
+    out[4] = exp(online_maximum(log_step))
+    out[5] = online_mean(acceptance)
+    out[6] = total / (n * C)
+    out[7] = 1.0 * divergent
+    out[8] = 1.0 * nuts
+    out[9] = 1.0 * online_count(arrived)
+    out[10] = 1.0 * online_count(inside)
+    out[11] = 1.0 * online_count(watched)
+    out[12] = 1.0 * filled
+    out[13] = 1.0 * online_count_positive(w)
+    out[14] = online_maximum(lp_now)
+    out[15] = online_minimum(lp_now)
+    out[16] = edge
+    out
+end
+
+# The refit's fields: the seven numbers the family's refit reports (`effect_loss_max` .. `rho_max`), and whether its
+# chart was taken.
+@traceable function online_trace_refit(trace, numbers, taken)
+    out = copy(trace)
+    for i in 1:7
+        out[16 + i] = numbers[i]
+    end
+    out[24] = ifelse(taken, 1.0, 0.0)
+    out
+end
+
+# The new chart's losses on the watched draws, and the end of learning's fields.
+@traceable function online_trace_end(trace, taken, new_effect, new_population, searched, learn_from, in_since, losses,
+                                     mark, since, learned)
+    out = copy(trace)
+    if taken
+        out[25] = new_effect
+        out[26] = new_population
+    end
+    out[27] = 1.0 * searched
+    out[28] = learn_from
+    out[29] = ifelse(in_since >= 0.0, in_since, NaN)
+    out[30] = losses
+    out[31] = ifelse(since >= 0.0, mark, NaN)
+    out[32] = ifelse(since >= 0.0, since, NaN)
+    out[33] = ifelse(learned, 1.0, 0.0)
+    out
+end
+
+# How close learning is to ending if the chart improves no further: `online_end`'s rule read as a fraction. 0 while no
+# more than half of the chains are in the bulk (`in_since` -1). Then the smaller of the losses watched over the
+# `2 flat_segments` the rule needs and, once there is a mark (`since` >= 0), the transitions since `in_since` over twice
+# those from `in_since` to the mark; before the mark the first ratio is below 1/2 and at it both are 1/2. 1 once
+# learning is `over` (by the evidence, or at the cap). It falls back to 1/2 when the mark moves, because the chart
+# improved, and to 0 when the chains leave the bulk.
+@traceable function online_learning(transitions, in_since, losses, since, flat_segments, over)
+    counted = min(1.0, losses / (2.0 * flat_segments))
+    span = since - in_since
+    timed = ifelse(span > 0.0, min(1.0, (transitions - in_since) / (2.0 * span)), 1.0)
+    evidence = ifelse(since >= 0.0, min(counted, timed), counted)
+    ifelse(over, 1.0, ifelse(in_since >= 0.0, evidence, 0.0))
+end
+
+# ---------------------------------------------------------------- the stream
+
+# The endings of warm-up at a barrier (`pooled_barrier!` in src/online/pooled.jl), as Float64 masks: with
+# the pool settled, a warming chain in the bulk (`arrived`) that was pooled in the round the pool settled
+# (`settled_pooled`), or whose own step size is at least a quarter of the shared one, ends its warm-up, as the pooled
+# step size's method ends them in a round (`online_pooled_point`). The chains still warming.
+@traceable function online_barrier_end(warming, settled_pooled, own_step, log_step, arrived, pool_settled, growth)
+    C = length(warming)
+    reach = 2.0 * log(growth)
+    shared = 2.0 * log(exp(log_step))
+    out = fill(0.0, C)
+    for c in 1:C
+        joins = log(own_step[c]) + shared <= reach
+        ends = pool_settled & (warming[c] > 0.5) & (arrived[c] > 0.5) & ((settled_pooled[c] > 0.5) | joins)
+        out[c] = ifelse(ends, 0.0, warming[c])
+    end
+    out
+end
+
+# The round in which each chain's trajectory ends, and the earliest of them.
+# ---------------------------------------------------------------- chains in groups
+
+# `C`, an entry's chain count, once `n`, the chains one of its inputs holds (its entries or columns), is `C`;
+# `DimensionMismatch` otherwise, which an emitted entry returns as status 1 with no output written.
+# `online_chains_checked` (online_entries.jl) chains one call an input.
+@traceable function online_same_chains(C, n)
+    n == C || throw(DimensionMismatch("an input holds another number of chains than the record"))
+    C
+end
+
+@traceable function online_int_sum(v)
+    s = 0
+    for i in 1:length(v)
+        s = s + v[i]
+    end
+    s
+end
+@traceable function online_or(a, b)
+    out = fill(false, length(a))
+    for i in 1:length(a)
+        out[i] = a[i] | b[i]
+    end
+    out
+end
+@traceable function online_add_counts(a, b)
+    out = fill(0, length(a))
+    for i in 1:length(a)
+        out[i] = a[i] + b[i]
+    end
+    out
+end
+
+# The round in which the earliest trajectory of a chain in `mine` ends (a group's next round), or `none` if none does.
+@traceable function online_lowest_end_in(start, Pn, mine, none)
+    out = none
+    for c in 1:length(start)
+        if mine[c]
+            out = min(out, start[c] + Pn[c] - 1)
+        end
+    end
+    out
+end
+
+# A group's records hold `width` entries a chain, chain `c`'s first `n[c]` in `(c - 1) width + 1 ..`, in the order of
+# their rounds. The coordinator reads them in (round, chain) order.
+#
+# The warming chains' reports in round `round`: as the stream's round would hand them to the pooled step size, the
+# reporting chains (1/0), their acceptance (0 elsewhere) and the step size each trajectory ran at (`step` elsewhere,
+# which the pooled step size does not read there), and whether any chain reported.
+@traceable function online_reports_at(r_round, r_acc, r_step, r_n, width, round, step)
+    C = length(r_n)
+    mask = zeros(C)
+    acc = zeros(C)
+    at = copy(step)
+    any = false
+    for c in 1:C
+        for j in 1:width
+            k = (c - 1) * width + j
+            if (j <= r_n[c]) & (r_round[k] == round)
+                mask[c] = 1.0
+                acc[c] = r_acc[k]
+                at[c] = r_step[k]
+                any = true
+            end
+        end
+    end
+    (mask, acc, at, any)
+end
+
+# The kept draws in (round, chain) order, rounds `first .. last`: their places in the groups' records and how many.
+@traceable function online_kept_order(g_round, g_n, width, first, last, B)
+    C = length(g_n)
+    order = fill(0, B)
+    count = 0
+    for r in first:last
+        for c in 1:C
+            for j in 1:width
+                k = (c - 1) * width + j
+                if (j <= g_n[c]) & (g_round[k] == r)
+                    count = count + 1
+                    order[count] = k
+                end
+            end
+        end
+    end
+    (order, count)
+end
+
+# The first `count` entries (`online_gather_columns`: columns) of `A` in `order`, the rest zero, `B` in all; into a
+# copy of `old` (`online_gather_into`), the rest as in `old`; and the chain of each (`online_gather_chains`).
+@traceable function online_gather_columns(A, order, count, B)
+    out = zeros(size(A, 1), B)
+    for j in 1:count
+        for i in 1:size(A, 1)
+            out[i, j] = A[i, order[j]]
+        end
+    end
+    out
+end
+@traceable function online_gather_entries(v, order, count, B)
+    out = zeros(B)
+    for j in 1:count
+        out[j] = v[order[j]]
+    end
+    out
+end
+@traceable function online_gather_into(old, v, order, count)
+    out = copy(old)
+    for j in 1:count
+        out[j] = v[order[j]]
+    end
+    out
+end
+@traceable function online_gather_chains(old, order, count, width)
+    out = copy(old)
+    for j in 1:count
+        out[j] = div(order[j] - 1, width) + 1
+    end
+    out
+end
+
+# The absorb entry's copies, from a group's record `B` into the coordinator's `A`: chain `c`'s `width` entries
+# (vectors), columns (matrices with a chain's columns side by side) or rows (with a chain's rows one under another),
+# for every chain in `mine`.
+@traceable function online_take_entries(A, B, mine, width)
+    out = copy(A)
+    for c in 1:length(mine)
+        if mine[c]
+            for j in 1:width
+                out[(c - 1) * width + j] = B[(c - 1) * width + j]
+            end
+        end
+    end
+    out
+end
+@traceable function online_take_columns(A, B, mine, width)
+    out = copy(A)
+    for c in 1:length(mine)
+        if mine[c]
+            for j in 1:width
+                k = (c - 1) * width + j
+                for i in 1:size(A, 1)
+                    out[i, k] = B[i, k]
+                end
+            end
+        end
+    end
+    out
+end
+@traceable function online_take_rows(A, B, mine, height)
+    out = copy(A)
+    for c in 1:length(mine)
+        if mine[c]
+            for j in 1:height
+                k = (c - 1) * height + j
+                for i in 1:size(A, 2)
+                    out[k, i] = B[k, i]
+                end
+            end
+        end
+    end
+    out
+end
+
+@traceable function online_lowest_end(start, Pn)
+    out = start[1] + Pn[1] - 1
+    for c in 2:length(start)
+        out = min(out, start[c] + Pn[c] - 1)
+    end
+    out
+end
+@traceable function online_ends_at(start, Pn, round)
+    C = length(start)
+    out = fill(false, C)
+    for c in 1:C
+        out[c] = start[c] + Pn[c] - 1 == round
+    end
+    out
+end
+
+# The ended chains as 0/1 and their acceptance (0 where not finite or not ended).
+@traceable function online_mask_float(mask)
+    C = length(mask)
+    out = zeros(C)
+    for c in 1:C
+        out[c] = ifelse(mask[c], 1.0, 0.0)
+    end
+    out
+end
+@traceable function online_ended_acceptance(ended, Pacc)
+    C = length(ended)
+    out = zeros(C)
+    for c in 1:C
+        out[c] = ifelse(ended[c] & isfinite(Pacc[c]), Pacc[c], 0.0)
+    end
+    out
+end
+
+# The pooled state's start (`PooledStep(log.(step))`): each chain's step size from its log step size, their logarithms,
+# the mean of those, each chain's own `1 / step^2` and the median of its logarithm.
+@traceable function online_pool_start(log_step)
+    C = length(log_step)
+    step = zeros(C)
+    logs = zeros(C)
+    own = zeros(C)
+    own_logs = zeros(C)
+    total = 0.0
+    for c in 1:C
+        step[c] = exp(log_step[c])
+        logs[c] = log(step[c])
+        total = total + logs[c]
+        own[c] = exp(-2 * logs[c])
+        own_logs[c] = log(own[c])
+    end
+    (step, total / C, own, online_median(own_logs))
+end
+
+# The round in which the first chains' warm-up ended (0 if none has), and the most transitions any of them completed.
+@traceable function online_pool_round(ended_round, completed)
+    first = 0
+    for c in 1:length(ended_round)
+        r = ended_round[c]
+        if r > 0
+            first = ifelse(first == 0, r, min(first, r))
+        end
+    end
+    most = 0.0
+    for c in 1:length(ended_round)
+        if (first > 0) & (ended_round[c] == first)
+            most = max(most, completed[c])
+        end
+    end
+    (first, most)
+end
+
+# The chains whose trajectory ended in the round while they were warming up.
+@traceable function online_ended(done, was_warming)
+    C = length(done)
+    out = fill(false, C)
+    for c in 1:C
+        out[c] = done[c] & (was_warming[c] > 0.5)
+    end
+    out
+end
+
+# What every binding that needs the chart takes: the chart's control, where the effects and the shared values are,
+# and the runtime model `data` record (opaque; `NamedTuple()` for a data-free target). The entries never read it; a
+# chart family's bindings read the chart's numbers from `control` (online_family.jl) and give `data` to the model's
+# kernels.
+@traceable online_frame_control(control, effects, shared, form, data) = (; control, effects, shared, form, data)
+# Its fields besides `control`, in order: what the model's kernels read, and what a family's `unpack` takes after it.
+const FRAME_FIELDS = (:effects, :shared, :form, :data)
+
+# The state of the segment's step-size rule for a step size that stays as it is handed (`dual_averaging_state` with
+# `adapting = false`).
+@traceable function online_fixed_adaptation(step_size)
+    (; mu = log(10.0) + log(step_size), m = 1, hbar = 0.0, log_step = log(step_size), log_step_bar = 0.0,
+       averaged_step_size = step_size, adapting = false, target_acceptance = 0.8, gamma = 0.05, t0 = 10, kappa = 0.75)
+end
+
+# Whether `control` holds a carried chart: non-zero flag, every entry finite, and a positive diagonal of `L`.
+@traceable function online_control_valid(control, J, p)
+    ok = isfinite(control[1]) & (control[1] != 0.0)
+    for i in 2:length(control)
+        ok = ok & isfinite(control[i])
+    end
+    o = 1 + 2 * J + J * p + p
+    for k in 1:p
+        ok = ok & (control[o + (k - 1) * p + k] > 0.0)
+    end
+    ok
+end
+
+# Whether every chain's position, log density and gradient are finite.
+@traceable function online_frame_finite(R, F, G)
+    ok = true
+    for c in 1:length(F)
+        ok = ok & isfinite(F[c])
+        for i in 1:size(R, 1)
+            ok = ok & isfinite(R[i, c]) & isfinite(G[i, c])
+        end
+    end
+    ok
+end
+
+# Which chains' log step sizes need a first-step search: non-finite, or whose `exp` overflows or underflows to 0.
+@traceable function online_bad_log_step(log_step)
+    C = length(log_step)
+    out = fill(false, C)
+    for c in 1:C
+        l = log_step[c]
+        s = exp(l)
+        out[c] = !(isfinite(l) & isfinite(s) & (s > 0.0))
+    end
+    out
+end
+
+# A copy of `log_step` with every bad entry replaced by `fallback`.
+@traceable function online_replace_bad_log_step(log_step, fallback)
+    C = length(log_step)
+    out = copy(log_step)
+    for c in 1:C
+        l = log_step[c]
+        s = exp(l)
+        if !(isfinite(l) & isfinite(s) & (s > 0.0))
+            out[c] = fallback
+        end
+    end
+    out
+end
+
+# Columns `count + 1 .. end` of `A` filled with column 1 (so unused buffer slots carry a real draw into `model_rows`),
+# and the same for entries of a vector `v`. Requires `count >= 1`.
+@traceable function online_pad_columns(A, count)
+    B = copy(A)
+    for c in count+1:size(A, 2)
+        for i in 1:size(A, 1)
+            B[i, c] = A[i, 1]
+        end
+    end
+    B
+end
+@traceable function online_pad_entries(v, count)
+    u = copy(v)
+    for c in count+1:length(v)
+        u[c] = v[1]
+    end
+    u
+end
+
+# Columns `count + 1 .. end` of `A` zeroed (the unused tail of a report buffer).
+@traceable function online_zero_tail_columns(A, count)
+    B = copy(A)
+    for c in count+1:size(A, 2)
+        for i in 1:size(A, 1)
+            B[i, c] = 0.0
+        end
+    end
+    B
+end
+
+# A value as a new one (RKM assigns a local from a call), and the constants RKM cannot take as bare names.
+@traceable online_copy(x) = copy(x)
+@traceable online_first(v) = v[1]
+@traceable online_nan(x) = NaN + 0.0 * x
+@traceable online_nan_like(v) = fill(NaN, length(v))
+@traceable online_nan_fill(n) = fill(NaN, n)
+@traceable online_lowest_fill(n) = fill(-Inf, n)
