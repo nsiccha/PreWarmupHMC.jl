@@ -159,7 +159,9 @@ The resumable entries for one target, number of chains and settings (see online_
 `bindings` and prepared natively (`start_prepared`, `carried_prepared`, `draws_prepared`, `step_prepared`); `inputs` are the step entry's inputs that stay the same on every call but the
 seeds, `state0` a state of the right shapes. With the model's `layout`, `entry_inputs` is the entry that gives a
 dataset's inputs from its runtime data (online_inputs.jl), compiled with `entry_inputs_bindings` and prepared natively
-(`entry_inputs_prepared`, by ReactiveKernels for data of any size); `nothing` without one.
+(`entry_inputs_prepared`, by ReactiveKernels for data of any size); `nothing` without one. `frame` maps draws into a
+chart's frame (`frame_draws`), with its constant inputs `frame_inputs`; `frame_prepared` holds its native form once
+the first call has prepared it.
 """
 struct OnlineEntries{S,K,DR,T,SP,KP,DP,TP,B}
     start::S
@@ -191,6 +193,11 @@ struct OnlineEntries{S,K,DR,T,SP,KP,DP,TP,B}
     # with `groups = true`: the group, absorb and coordinate entries, prepared natively, and an
     # exemplar of what a group leaves for the barrier; `nothing` without
     groups::Any
+    # draws in a chart's frame (`frame_draws`): the entry, its constant inputs, and its native form, prepared on the
+    # first call so that entries never asked for it do not pay for its preparation
+    frame::Any
+    frame_inputs::NamedTuple
+    frame_prepared::Base.RefValue{Any}
 end
 
 # An exemplar of the state (`ONLINE_STATE`): its layout and cold-start defaults, for `d` coordinates, `C` chains,
@@ -259,6 +266,9 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc)
     # a chart from carried draws: the window's `N` rows as the exemplar's number of draws
     draws = (; D = zeros(d, N), GD = zeros(d, N), logw = zeros(N), ndraws = 0, w = zeros(N), used = 0, X0 = zeros(d, C),
              control = zeros(L), numbers = zeros(7), previous = fc, DX = zeros(N, d), DG = zeros(N, d), fit = refitted)
+    # draws in a chart's frame: the window's `N` rows
+    frame_map = (; D = zeros(d, N), control = zeros(L), fc, DT = zeros(N, d), holds = false, R = zeros(d, N),
+                 zero_gradients = zeros(N, d), zero_lp = zeros(N), into = frame(N))
     # the day's result (online_daily.jl): the window's `N` columns, the step's store of `K` draws a chain
     result = (; X = zeros(d, N), lw = zeros(N), lpc = zeros(N), ncarried = 0, ess_c = 0.0, KS = zeros(d, K * C),
               kstride = 0, counted = fill(false, C), cut = 0, ess_f = 0.0, carried = 0,
@@ -321,7 +331,7 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc)
         chains_checked = 0)
     # each point takes the hints of its locals: a name it holds as a parameter takes its input's layout
     hints_for(params) = NamedTuple(k => v for (k, v) in pairs(step) if !(k in params))
-    (; start, carried, draws, result, step = hints_for(STEP_PARAMS), group = hints_for(GROUP_PARAMS),
+    (; start, carried, draws, frame = frame_map, result, step = hints_for(STEP_PARAMS), group = hints_for(GROUP_PARAMS),
      coord = hints_for(COORD_PARAMS), absorb = (; chains_checked = 0, one = 0, n = 0, W = 0))
 end
 
@@ -407,6 +417,10 @@ function PreWarmupHMC.online_entries(t::Target; chains::Integer, settings::Onlin
                                      bindings = (; refit = bindings.refit), hints = hints.draws,
                                      outputs = (:control, :X0, :numbers, :used))
     draws_prepared = prepare ? prepare_with_data(draws) : nothing
+    frame_inputs = (; D = zeros(d, N), control = zeros(L), effects, shared, form, data)
+    frame = compile_state_transition(online_frame_phase, online_frame_map!, frame_inputs;
+                                     bindings = (; frame_rows = bindings.frame_rows, sits = bindings.sits),
+                                     hints = hints.frame, outputs = (:R, :holds))
     (; weigh, weigh_prepared, weigh_inputs) = weigh_entry(d, N, settings.ess; prepare)
     result_inputs = (; X = zeros(d, N), lw = fill(-Inf, N), lpc = zeros(N), ncarried = 0, ess_c = 0.0,
                      KS = zeros(d, K * C), kstride = 1, counted = fill(false, C), cut = 0, ess_f = 0.0)
@@ -446,7 +460,7 @@ function PreWarmupHMC.online_entries(t::Target; chains::Integer, settings::Onlin
     OnlineEntries(start, carried, draws, step, start_prepared, carried_prepared, draws_prepared, step_prepared, bindings,
                   start_inputs, carried_inputs, draws_inputs, weigh, weigh_prepared, weigh_inputs, result,
                   result_prepared, result_inputs, inputs, reports0, state0, C, N, entry_inputs, entry_inputs_prepared,
-                  entry_inputs_bindings, grouped)
+                  entry_inputs_bindings, grouped, frame, frame_inputs, Ref{Any}(nothing))
 end
 
 # The group, absorb and coordinate entries, from the step's inputs and its start state's layout.
@@ -621,6 +635,38 @@ function PreWarmupHMC.draws_start(E::OnlineEntries, D::AbstractMatrix, GD::Abstr
                                   log_step = fill(NaN, E.chains), data::NamedTuple = E.draws_inputs.data)
     fit = PreWarmupHMC.draws_chart(E, D, GD, logw; data)
     PreWarmupHMC.carried_start(E, fit.X0, fit.control, log_step; data)
+end
+
+function PreWarmupHMC.frame_draws(E::OnlineEntries, control::AbstractVector, D::AbstractMatrix;
+                                  data::NamedTuple = E.frame_inputs.data)
+    L = length(E.frame_inputs.control)
+    length(control) == L || throw(DimensionMismatch(
+        "a control of $(length(control)) numbers, but these entries' chart takes $L: a chart of another family, or " *
+        "for a model of another dimension"))
+    control[1] == 0 && throw(ArgumentError(
+        "the control's flag is 0: it holds no chart (as `draws_chart` returns from fewer usable draws than the " *
+        "family's refit needs), so there is no frame to map the draws into"))
+    d, N = size(E.frame_inputs.D)
+    size(D, 1) == d || throw(DimensionMismatch("the draws have $(size(D, 1)) coordinates, the model $d"))
+    M = size(D, 2)
+    M > 0 || throw(ArgumentError("no draws to map"))
+    prepared = E.frame_prepared[]
+    prepared === nothing && (prepared = E.frame_prepared[] = prepare_with_data(E.frame))
+    c = collect(Float64, control)
+    R, holds = fill(NaN, d, M), true
+    # the window's shape, a batch at a time: the batch's draws first, then copies of its last
+    for lo in 1:N:M
+        hi = min(lo + N - 1, M)
+        Dp = repeat(Float64.(D[:, hi]), 1, N)
+        Dp[:, 1:hi-lo+1] .= D[:, lo:hi]
+        out = outputs_of(transition!(prepared; D = Dp, control = c, data), (:R, :holds))
+        holds &= out.holds
+        holds || break
+        R[:, lo:hi] .= out.R[:, 1:hi-lo+1]
+    end
+    holds || fill!(R, NaN)
+    (; R, holds, condition = holds ? PreWarmupHMC.draws_condition(R) : NaN,
+     diagonal_condition = PreWarmupHMC.diagonal_condition(D))
 end
 
 """

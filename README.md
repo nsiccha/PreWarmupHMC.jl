@@ -152,6 +152,13 @@ what each does are in the docstrings of `PreWarmupHMC.OnlineSettings`, `PreWarmu
 `PreWarmupHMC.online_entries`. The daily update is `PreWarmupHMC.daily_weigh`, `PreWarmupHMC.draws_start` and
 `PreWarmupHMC.daily_result`; the first stage is `PreWarmupHMC.prewarmup`.
 
+How well would a chart fit a posterior you already have draws of? `PreWarmupHMC.draws_chart(entries, D, GD)` fits
+one from draws `D` and the gradients `GD` at them, and `PreWarmupHMC.frame_draws(entries, chart.control, D)` maps the
+draws into its frame, the coordinates the sampler would run in, without evaluating the model. It returns the mapped
+draws `R` and two condition numbers (`PreWarmupHMC.draws_condition`: the square root of the largest over the smallest
+eigenvalue of the draws' covariance, 1 when they are round): `condition` in the chart's frame and `diagonal_condition`
+for a diagonal metric on the same draws.
+
 ## With WarmupHMC
 
 With [WarmupHMC](https://github.com/nsiccha/WarmupHMC.jl) 0.3.36 or later loaded as well, its quorum sampler runs this

@@ -132,6 +132,25 @@ default_settings(model::NamedTuple; settings...) = default_settings(get(model, :
 default_settings(coupled::AbstractVector{Bool}; settings...) =
     OnlineSettings(; merge((; target = any(coupled) ? COUPLED_TARGET : ONLINE_TARGET), values(settings))...)
 
+"""
+    draws_condition(X) -> Float64
+
+How far from round the draws `X` (one a column) are: the square root of the largest over the smallest eigenvalue of
+their covariance, 1 for draws that are round. This is the condition number [`default_family`](@ref) quotes. Of the
+draws in a chart's frame ([`frame_draws`](@ref)'s `R`), it says how well the chart fits them; of the draws each
+divided by its coordinate's standard deviation, `X ./ std(X; dims = 2)`, how well a diagonal metric does. Rows of `X`
+select coordinates, for instance one cell's: `draws_condition(R[rows, :])`. `NaN` when `X` holds a number that is not
+finite or fewer than two draws.
+"""
+function draws_condition(X::AbstractMatrix)
+    (size(X, 2) >= 2 && all(isfinite, X)) || return NaN
+    ev = eigvals(Symmetric(cov(X; dims = 2)))
+    sqrt(maximum(ev) / minimum(ev))
+end
+
+# The same for a diagonal metric fitted to the draws: each coordinate divided by its standard deviation.
+diagonal_condition(X::AbstractMatrix) = draws_condition(X ./ std(X; dims = 2))
+
 Base.copy(c::Chart) = Chart(copy(c.d), copy(c.beta), copy(c.rho), copy(c.m), copy(c.L))
 Base.all(f::typeof(isfinite), c::Chart) = all(f, c.d) && all(f, c.beta) && all(f, c.rho) && all(f, c.m) && all(f, c.L)
 

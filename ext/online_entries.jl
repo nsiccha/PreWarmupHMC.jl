@@ -384,6 +384,32 @@ end
     return control, X0, numbers, used
 end
 
+# Draws in a chart's frame (`frame`): the draws `D` (one a column, model coordinates; the learning window's `rows`
+# columns, the host padding them with copies of a draw) and a chart `control` of the family. `holds` is the family's
+# own check (`sits`): the control holds a chart and every draw maps into its frame and back. Then `R` holds each draw's
+# frame position (a column, the coordinates in the model's order), from the family's own map (`frame_rows`), and NaN
+# otherwise. The map's frame density and gradient are not used: a position needs no gradient, so the model's gradients
+# and log densities it takes are zeros, and the entry evaluates no density.
+@kernel online_frame_phase(D, control) = begin
+    draws = size(D, 2)
+end
+
+@kernel online_frame_map!(s, effects, shared, form, data) = begin
+    D = s.D
+    control = s.control
+    fc = online_frame_control(control, effects, shared, form, data)
+    DT = online_transpose(D)
+    holds = sits(DT, fc)
+    R = online_nan_matrix(size(D, 1), size(D, 2))
+    if holds
+        zero_gradients = online_zeros_matrix(size(D, 2), size(D, 1))
+        zero_lp = online_zeros(size(D, 2))
+        into = frame_rows(DT, zero_gradients, zero_lp, fc)
+        R = online_transpose(into[1])
+    end
+    return R, holds
+end
+
 # ------------------------------------------------------------------------------------------------ step
 
 # The step's routines are written once, here, and spliced into the points that run them:

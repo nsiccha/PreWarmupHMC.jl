@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.16
+
+- **Draws in a chart's frame, without sampling.** `frame_draws(entries, control, D)` maps draws `D` (model
+  coordinates, one a column, any number of them) into the frame of a chart `control` of the entries' family, such as
+  the one `draws_chart` fits from the same draws, and returns `(; R, holds, condition, diagonal_condition)`. The map is
+  the family's own, the one the entries use, so it serves the per-effect and the few-directions chart alike; it
+  evaluates no density. `holds` says whether the chart holds every draw (otherwise `R` and `condition` are `NaN`).
+  `condition` is how far from round the draws are in the frame and `diagonal_condition` the same for a diagonal
+  metric fitted to the draws: `draws_condition(X)`, the square root of the largest over the smallest eigenvalue of
+  the draws' covariance, which `default_family`'s docstring quotes. Their ratio says what a chart gains on a diagonal
+  metric before any sampling; rows of `R` give one cell's. A control whose flag is 0 (no chart) or of another length
+  is refused.
+- The map is a new entry, `entries.frame`, written once as a ReactiveKernelMethods method like the others and emitted
+  with `cpp_source(entries.frame; bindings = (; bindings.frame_rows, bindings.sits))`: one compiled module serves
+  datasets of other dimensions. It is prepared natively on its first call, so entries that never map draws do not pay
+  for it, and entries built with `prepare = false` map draws too.
+
 ## 0.1.15
 
 - **The pooled step size settles when chains often leave the pooled range (batched-nuts 0.1.26).** A chain whose own

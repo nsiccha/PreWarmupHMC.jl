@@ -12,7 +12,7 @@ A model enters as a ReactiveKernelsPPL model with its cells: see [`Target`](@ref
 module PreWarmupHMC
 
 using LinearAlgebra
-using Statistics: mean, median, std
+using Statistics: mean, median, std, cov
 using ADTypes: AutoEnzyme
 import DifferentiationInterface   # loads ReactiveKernelsPPL's gradient preparation together with Enzyme
 import Enzyme
@@ -135,11 +135,14 @@ With `bindings = nothing` the model, its chart and the NUTS segment are bound na
 passing a closed `model` record such as from [`online_rkppl_model`](@ref)) every binding is a kernel and the entries
 emit to C++ (`cpp_source(entries.step; bindings)`, `cpp_source(entries.start; bindings = (; bindings.vg_model))`, and
 `cpp_source(entries.carried; bindings =
-(; bindings.vg_model, bindings.frame_rows, bindings.sits))`, `cpp_source(entries.draws; bindings = (; bindings.refit))`).
+(; bindings.vg_model, bindings.frame_rows, bindings.sits))`, `cpp_source(entries.draws; bindings = (; bindings.refit))`,
+`cpp_source(entries.frame; bindings = (; bindings.frame_rows, bindings.sits))`).
 The result holds the compiled `start`, `carried`, `draws` and `step`, their prepared native forms, the constant inputs
 (`inputs`, `start_inputs`, `carried_inputs`, `draws_inputs`), the report buffers (`reports0`) and the empty state
 (`state0`). Run it with [`online_start`](@ref), [`carried_start`](@ref) or [`draws_start`](@ref) and
-[`online_step`](@ref). See the package extension. It exists once ReactiveKernelMethods and ReactiveKernels are loaded.
+[`online_step`](@ref). It also holds `frame`, the entry that maps draws into a chart's frame ([`frame_draws`](@ref)),
+with its constant inputs `frame_inputs`; it is prepared natively on its first call. See the package extension. It
+exists once ReactiveKernelMethods and ReactiveKernels are loaded.
 
 With `groups = true` the result also holds, in `groups`, three entries that run the chains in groups:
 [`online_group`](@ref) steps any subset of the chains from one barrier to the next, [`online_absorb`](@ref) copies a
@@ -231,6 +234,32 @@ when the fitted chart holds the starts, the cold start from them otherwise. The 
 carried start's `C`, at the starts.
 """
 function draws_start end
+
+"""
+    frame_draws(entries, control, D; data = entries.frame_inputs.data) -> (; R, holds, condition, diagonal_condition)
+
+The `frame` entry of [`online_entries`](@ref): the draws `D` (one a column, in the model's coordinates) in the frame
+of the chart `control`, the coordinates the sampler runs in. `control` is a chart of the entries' family as the
+entries give it: [`draws_chart`](@ref)'s `control`, a state's `control` or `next_control`. The map is the family's
+own, the one the entries use, so it serves every chart family. It evaluates no density.
+
+- `R`: the draws in the chart's frame, one a column, the coordinates in the model's order (each effect where the model
+  has it, the shared values whitened by the chart's Gaussian).
+- `holds`: whether the chart holds every draw, mapping each into its frame and back within the family's tolerance, as
+  [`carried_start`](@ref) checks its starts. When it does not, `R` and `condition` are `NaN`.
+- `condition`: [`draws_condition`](@ref)`(R)`, how far from round the draws are in the frame.
+- `diagonal_condition`: [`draws_condition`](@ref)`(D ./ std(D; dims = 2))`, the same for a diagonal metric fitted to
+  the draws themselves.
+
+A chart that fits the draws gives a `condition` near 1; the ratio to `diagonal_condition` is what the chart gains on a
+diagonal metric. For one cell's effects, take `draws_condition(R[rows, :])` and the same rows of `D`.
+
+Any number of draws: the emitted entry takes the learning window's shape, `D` with `entries.rows` columns, and this
+function maps them that many at a time, padding the last batch with copies of its last draw. The entry is prepared
+natively on its first call. A `control` whose flag (`control[1]`) is 0 holds no chart, as [`draws_chart`](@ref)
+returns from too few usable draws, and is refused, as is one of another length than the family's.
+"""
+function frame_draws end
 
 """
     DailySettings(; k_gate = 0.7, gate_share = 0.1, prune = 1e-3, chart_rows = 4.0, agree = 0.01)

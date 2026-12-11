@@ -865,6 +865,44 @@ end
             # more draws than the window's rows, or draws of another model's dimension, are refused before the entry
             @test_throws ArgumentError Base.invokelatest(P_ONLINE.draws_chart, E, zeros(d, rows + 1), zeros(d, rows + 1))
             @test_throws DimensionMismatch Base.invokelatest(P_ONLINE.draws_chart, E, zeros(d + 1, 8), zeros(d + 1, 8))
+            # Draws in a chart's frame (`frame`): the effects chart's own map, `model_to_frame` (src/online/chart.jl),
+            # draw by draw. More draws than the window's rows are mapped a window at a time.
+            Je, pe = length(t.effects), length(t.shared)
+            chart_k = P_ONLINE.chart_from_vector(fitk.control[2:end], Je, pe)
+            fr = Base.invokelatest(P_ONLINE.frame_draws, E, fitk.control, Dk)
+            want_R = reduce(hcat, [P_ONLINE.model_to_frame(t, chart_k, Dk[:, i]) for i in 1:N])
+            @test fr.holds && size(fr.R) == size(Dk) && maximum(abs.(fr.R .- want_R)) < 1e-12
+            @test fr.condition == P_ONLINE.draws_condition(fr.R) &&
+                  fr.diagonal_condition == P_ONLINE.draws_condition(Dk ./ std(Dk; dims = 2))
+            @test 1 <= fr.condition < Inf && 1 <= fr.diagonal_condition < Inf
+            copies = cld(rows + 1, N)
+            fr_many = Base.invokelatest(P_ONLINE.frame_draws, E, fitk.control, repeat(Dk, 1, copies))
+            @test fr_many.holds && size(fr_many.R, 2) == copies * N > rows && isequal(fr_many.R, repeat(fr.R, 1, copies))
+            # a control whose chart does not sit (its factor's last diagonal 0): `holds` false, `R` and `condition` NaN
+            fr_bad = Base.invokelatest(P_ONLINE.frame_draws, E, bad_control, Dk)
+            @test !fr_bad.holds && all(isnan, fr_bad.R) && isnan(fr_bad.condition) &&
+                  fr_bad.diagonal_condition == fr.diagonal_condition
+            # no chart (flag 0, as `draws_chart` gives from too few draws), a control of another length, draws of another
+            # dimension: refused before the entry
+            @test_throws ArgumentError Base.invokelatest(P_ONLINE.frame_draws, E, fitf.control, Dk)
+            @test_throws DimensionMismatch Base.invokelatest(P_ONLINE.frame_draws, E, fitk.control[1:end-1], Dk)
+            @test_throws DimensionMismatch Base.invokelatest(P_ONLINE.frame_draws, E, fitk.control, zeros(d + 1, 8))
+            # the yardstick: the square root of the covariance's largest over its smallest eigenvalue
+            @test P_ONLINE.draws_condition([1.0 -1.0 0.0 0.0; 0.0 0.0 2.0 -2.0]) ≈ 2.0
+            @test P_ONLINE.draws_condition([1.0 -1.0 0.0 0.0; 0.0 0.0 1.0 -1.0]) ≈ 1.0
+            @test isnan(P_ONLINE.draws_condition(ones(2, 1))) && isnan(P_ONLINE.draws_condition([1.0 NaN; 0.0 1.0]))
+            # The few-directions chart through its own map: its plain inverse (`few_inverse`), draw by draw. Entries
+            # built for emission only map draws too: the frame entry is prepared on its first call.
+            few3 = P_ONLINE.FewChartFamily(3)
+            Ec = Base.invokelatest(P_ONLINE.online_entries, tc; chains = 4, settings, family = few3, prepare = false)
+            mf = Base.invokelatest(EXT_N.few_methods, tc; directions = 3, rows = N)
+            cf, _ = Base.invokelatest(EXT_N.few_refit, mf, permutedims(Dk), permutedims(GDk), ones(N),
+                                      EXT_N.few_omega(Jc, min(3 + 8, Jc)))
+            control_c = EXT_N.few_control_pack(vcat(1.0, zeros(length(Ec.frame_inputs.control) - 1)), cf.dl, cf.UF, cf.e,
+                                               cf.B, cf.m, cf.Lp)
+            frc = Base.invokelatest(P_ONLINE.frame_draws, Ec, control_c, Dk)
+            want_c = reduce(hcat, [Base.invokelatest(EXT_N.few_inverse, mf, cf, Dk[:, i]) for i in 1:N])
+            @test frc.holds && maximum(abs.(frc.R .- want_c)) < 1e-12 && frc.diagonal_condition == fr.diagonal_condition
             # The daily update. Its Pareto smoothing is arviz_stats' to rounding, on the stored reference
             # (psis_reference.jl): with yesterday's log weights 0 and today's log density minus yesterday's the
             # reference's log ratios, and no pruning (the entry's `lw` is renormalized over the draws it keeps; the
@@ -1146,6 +1184,32 @@ end
                         @test rel(fs["5a"], fs["5b"]) > 0.1
                     end
                 end
+                # The frame entry (`frame_draws`): one compiled module maps draws into a chart's frame for J = 5 and
+                # J = 7, as the plain map (`model_to_frame`) does; a chart that does not sit leaves `holds` false, `R` NaN.
+                frame_bindings(E) = (; frame_rows = E.bindings.frame_rows, sits = E.bindings.sits)
+                fr5 = string(ReactiveKernelMethods.cpp_source(E5.frame; bindings = frame_bindings(E5)))
+                @test fr5 == string(ReactiveKernelMethods.cpp_source(E7.frame; bindings = frame_bindings(E7)))
+                with_compiled(fr5) do f_fr
+                    fr_s = abi_structs(fr5)
+                    for (y_, s_, c_) in ((y5a, s5a, c5a), (y7, s7, c7))
+                        t_ = make_target(y_, s_, c_)
+                        d_, J_, p_ = P_ONLINE.dimension(t_), length(t_.effects), length(t_.shared)
+                        ds_in = P_ONLINE.online_entry_inputs(t_, settings; data = (; y = y_, s = s_, c = c_))
+                        ch = some_chart(Xoshiro(19), J_, p_)
+                        ctl = P_ONLINE.online_control(t_, ch)
+                        D_ = 0.5 .* randn(Xoshiro(23), d_, E5.rows)
+                        ins = (; D = D_, control = ctl, ds_in.start.effects, ds_in.start.shared, ds_in.start.form,
+                               ds_in.start.data)
+                        sz_fr = (; R = (d_, E5.rows), holds = ())
+                        got = abi_call(f_fr, fr_s, ins, sz_fr)
+                        want = reduce(hcat, [P_ONLINE.model_to_frame(t_, ch, D_[:, i]) for i in 1:E5.rows])
+                        @test got[:holds] && rel(got[:R], want) < 1e-13
+                        bad = copy(ctl)
+                        bad[end] = 0.0
+                        got_bad = abi_call(f_fr, fr_s, merge(ins, (; control = bad)), sz_fr)
+                        @test !got_bad[:holds] && all(isnan, got_bad[:R])
+                    end
+                end
 
                 # Legacy data-free model auto-adaptation when data === NamedTuple() and refusal when data is non-empty
                 @eval ReactiveKernels.@kernel _test_leg_dens(x) = begin; res = toyc_vg(x); lp = res[1]; gx = res[2]; end
@@ -1267,6 +1331,8 @@ end
                     D = hcat((s.X for s in runBB[1][2:end])...)[:, 1:min(end, 64)]
                     GD = hcat((s.GX for s in runBB[1][2:end])...)[:, 1:size(D, 2)]
                     @test same(P_ONLINE.draws_chart(EA, D, GD; data = dataB), P_ONLINE.draws_chart(EB, D, GD))
+                    fA = P_ONLINE.frame_draws(EA, control_B, D; data = dataB)
+                    @test fA.holds && same(fA, P_ONLINE.frame_draws(EB, control_B, D))
                     # the first stage's entries, with the model's density as a black box (as a host binds it)
                     EXT_RD = Base.get_extension(P_ONLINE, :PreWarmupHMCReactiveKernelMethodsExt)
                     dens = ReactiveKernels.prepare(mA.density.spec)

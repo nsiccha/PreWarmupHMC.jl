@@ -521,6 +521,15 @@ end
     A = zeros(m, n)
     A
 end
+@traceable function online_nan_matrix(m, n)
+    A = zeros(m, n)
+    for j in 1:n
+        for i in 1:m
+            A[i, j] = NaN
+        end
+    end
+    A
+end
 @traceable function online_int_zeros(n)
     v = fill(0, n)
     v
