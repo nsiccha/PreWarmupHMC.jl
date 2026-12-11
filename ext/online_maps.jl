@@ -60,26 +60,26 @@ end
     R
 end
 
+# Row `b`'s location of effect `j`: `cd[j]` plus its regression on the row's shared values, summed in `online_parts`'
+# order.
+@traceable function online_location(theta, cd, cbeta, b, j)
+    s = cd[j]
+    for k in 1:size(theta, 2)
+        s = s + cbeta[j, k] * theta[b, k]
+    end
+    s
+end
+
 # Per row and effect the pseudo-observation's precision and location and the effect's Gaussian given the shared values
-# (`online_parts` per row).
+# (`online_parts` per row). Each is a comprehension over rows and effects of `online_parts`' own expressions, so every
+# entry is the same number and emitted code computes the rows together.
 @traceable function online_parts_rows(MU, LS, LAMBDA, theta, cd, cbeta, crho)
     m = size(MU, 1)
     J = size(MU, 2)
-    p = size(theta, 2)
-    RP, LOC, A, V = zeros(m, J), zeros(m, J), zeros(m, J), zeros(m, J)
-    for b in 1:m
-        for j in 1:J
-            precision = exp(-2 * LS[b, j])
-            RP[b, j] = exp(-2 * (crho[j] + LAMBDA[b]))
-            V[b, j] = 1 / (precision + RP[b, j])
-            s = cd[j]
-            for k in 1:p
-                s = s + cbeta[j, k] * theta[b, k]
-            end
-            LOC[b, j] = s
-            A[b, j] = V[b, j] * (MU[b, j] * precision + RP[b, j] * LOC[b, j])
-        end
-    end
+    RP = [exp(-2 * (crho[j] + LAMBDA[b])) for b in 1:m, j in 1:J]
+    V = [1 / (exp(-2 * LS[b, j]) + RP[b, j]) for b in 1:m, j in 1:J]
+    LOC = [online_location(theta, cd, cbeta, b, j) for b in 1:m, j in 1:J]
+    A = [V[b, j] * (MU[b, j] * exp(-2 * LS[b, j]) + RP[b, j] * LOC[b, j]) for b in 1:m, j in 1:J]
     (RP, LOC, A, V)
 end
 

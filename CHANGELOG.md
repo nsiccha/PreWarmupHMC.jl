@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.1.17
+
+- **The warm-up's effects refit sums over rows with array operations.** In the ReactiveKernelMethods entries,
+  `online_refit_effects` fitted each candidate scale of a zoom level with its own loop over the window's rows. In
+  emitted JAX that loop ran once per row, candidate, zoom level and effect, and on a GPU each iteration pays a launch:
+  on the test GPU it was 83% of the toy's step. Each candidate's sums are now array reductions over the rows up to
+  the last one that carries weight: its terms as vectors, one matrix product for the right-hand side and one for the
+  normal matrix. Each row's terms are those of `refit_effects`; the sums run in another order, so the chart differs
+  from the plain Julia's in the last bits (relative differences up to 1e-14 on synthetic windows of up to 16,000 rows,
+  the same scales chosen). On that GPU the toy's step takes 16.2 s a call instead of 115.9 s (calls 3 to 7,
+  ReactiveKernels 0.1.651, every output within 4.3e-10 of native). Under JAX on one CPU core it takes 0.21 to 0.26 s
+  instead of 0.09 s: JAX keeps the window's static size, so the masked arrays work on rows the old loop skipped.
+  Natively, one refit of 207 effects takes about half the time (one thread: 0.96 s to 0.51 s at 1,000 filled rows,
+  12.5 s to 6.7 s at 16,000).
+- **The refit's Gaussian step for the shared values sums over rows with array operations too** (`online_gaussian`).
+  Its weighted means, covariances and losses are reductions over the window's rows of `bam_full_step`'s terms, and
+  each row's term of the population loss is one entry of a comprehension over the rows; only the order of the sums
+  changes (relative differences up to 5e-15 on synthetic windows of up to 16,000 rows, the same Gaussian kept or
+  refused). On that GPU the toy's step then takes 11.8 s a call instead of 16.2 s (calls 3 to 7, every output
+  within 4.3e-10 of native); under JAX on one CPU core 0.18 to 0.21 s instead of 0.21 to 0.26 s. Natively it is a
+  little slower, 19 ms instead of 7 ms for 207 effects, as its column slices are copies.
+- **The count of the window's weighted rows is one reduction** (`online_count_positive`), the same integer: 32,000
+  fewer loop iterations in each call of the toy's emitted step, a gain within the GPU's spread between calls.
+- **The chart's per-row quantities are comprehensions over the window's rows and effects** (`online_parts_rows`,
+  `online_rows_cotangents`, `online_effect_inputs`). Each entry is the loop's own expression, sums over the effects
+  included, so the results are bit for bit those of the loops (windows of 0 to 16,000 rows, 0 to 207 effects, 0 to 5
+  shared values), and emitted JAX computes the rows together (one `jax.vmap` per axis) instead of one loop iteration a
+  row and effect. Natively they are no slower, and `online_rows_cotangents` allocates 239 MB instead of 428 MB at 207
+  effects and 16,000 rows. With the regressors below, on that GPU the toy's step then takes 3.4 to 4.6 s a call instead
+  of 11.1 to 12.4 s (calls 3 to 15, every output within 4.3e-10 of native), and under JAX on one CPU core 0.16 to
+  0.21 s, as before; compiling it takes longer (about 230 s a call on the GPU instead of 140 to 160 s).
+- **The regressors' weighted centre and spread are array reductions** (`online_regressors`), and each standardised
+  column is one slice write: only the order of the sums changes (centre and scale within 7e-14 relative, the
+  regressors within 8e-15 absolute, on synthetic windows of up to 16,000 rows).
+- **The README says the step emits to JAX**, as it has since ReactiveKernels 0.1.634.
+- **ReactiveKernels 0.1.656 or later**, for C++ broadcasts over matrices (0.1.650), C++ slice writes (0.1.654) and
+  JAX comprehensions over several iterators (0.1.656); the compat floor was 0.1.650.
+- **The refit's C++ has matrix-vector products.** The portable source then includes `Eigen/Core` unless compiled with
+  `-DRK_CPP_MATVEC_LOOP` (plain loops, ReactiveKernels' C default) or `-DRK_CPP_MATVEC_BLAS`.
+  `bench/online_cpp_check.jl`, which the tests run, compiles with `-DRK_CPP_MATVEC_LOOP`.
+
 ## 0.1.16
 
 - **Draws in a chart's frame, without sampling.** `frame_draws(entries, control, D)` maps draws `D` (model

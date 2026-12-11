@@ -91,7 +91,8 @@ For effect `j` and candidate `rho`: the weighted least-squares coefficients on `
     loss = (sum weight (Sgg / r^2 + 2 Sgx / r + Sxx) - c ⋅ coef) / W
 
 Only draws with weight are summed, so the cost follows the draws that carry weight; `A` is symmetric, so its upper
-triangle is summed and then mirrored. The method's `online_profile` sums in the same order.
+triangle is summed and then mirrored. The method's `online_profile` takes the same terms for each draw but sums
+them as array reductions, all candidates of a zoom level at once, so its sums round in another order.
 """
 function effect_profile(rho::Real, S::EffectSums, E::EffectInputs, j::Integer)
     N, m = size(S.X)

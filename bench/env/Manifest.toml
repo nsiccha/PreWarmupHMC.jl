@@ -1018,7 +1018,7 @@ version = "0.2.4"
 deps = ["ADTypes", "DifferentiationInterface", "Enzyme", "LineSearches", "LinearAlgebra", "ReactiveKernels", "ReactiveKernelsPPL", "Statistics"]
 path = "../.."
 uuid = "43c545f7-d0b4-41fe-bd80-6887ff200c43"
-version = "0.1.16"
+version = "0.1.17"
 weakdeps = ["ReactiveKernelMethods", "WarmupHMC"]
 
     [deps.PreWarmupHMC.extensions]
@@ -1120,11 +1120,11 @@ version = "1.6.0"
 
 [[deps.ReactiveKernelMethods]]
 deps = ["LinearAlgebra", "LogDensityProblems", "LogExpFunctions", "MutatingFunctions", "Random", "ReactiveKernels", "RuntimeGeneratedFunctions", "SpecialFunctions", "Treebars"]
-git-tree-sha1 = "f0dc4503fe79e007366b35f651b4b7eebcd0d941"
-repo-rev = "db7ae1b235004dc1a99708cb5b970cc7ba3212c3"
+git-tree-sha1 = "092a9077f1eaac01a3df4db551a85994c9c24597"
+repo-rev = "3a9c62a449a0ab34bb3e6fb930d384b66c8e93b1"
 repo-url = "https://github.com/nsiccha/ReactiveKernelMethods.jl.git"
 uuid = "5337a054-8c84-4baa-b1c0-323172177eff"
-version = "0.1.55"
+version = "0.1.57"
 
     [deps.ReactiveKernelMethods.extensions]
     ReactiveKernelMethodsBRMExt = "BayesianRegressionModels"
@@ -1138,11 +1138,11 @@ version = "0.1.55"
 
 [[deps.ReactiveKernels]]
 deps = ["DiffRules", "DifferentiationInterface", "EnzymeCore", "InteractiveUtils", "InverseFunctions", "LinearAlgebra", "LogExpFunctions", "OutputSignatures", "PrecompileTools", "Preferences", "Profile", "Random", "Random123", "RuntimeGeneratedFunctions", "SHA", "SLEEFPirates"]
-git-tree-sha1 = "a38d96384c8c834b9de589a5a69dcf95f6513d45"
-repo-rev = "451cbfc1939762e979a0de1ca15593aab73ed694"
+git-tree-sha1 = "dd37e38b4ec0315f7a31b6a24ca0a85b2494acf7"
+repo-rev = "1135db393e8c9dc08f30c65b54ef3e1bd24a24a1"
 repo-url = "https://github.com/nsiccha/ReactiveKernels.jl.git"
 uuid = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
-version = "0.1.650"
+version = "0.1.665"
 
     [deps.ReactiveKernels.extensions]
     ReactiveKernelsAbstractFFTsExt = "AbstractFFTs"
@@ -1172,8 +1172,8 @@ version = "0.1.650"
 
 [[deps.ReactiveKernelsDistributionKernels]]
 deps = ["LinearAlgebra", "LogExpFunctions", "ReactiveKernels", "SpecialFunctions"]
-git-tree-sha1 = "5085a2af8aa55ac0cb094e4d9128c7a90a386701"
-repo-rev = "451cbfc1939762e979a0de1ca15593aab73ed694"
+git-tree-sha1 = "d22ea48bcd118552ad9184ff065b358b25557d43"
+repo-rev = "1135db393e8c9dc08f30c65b54ef3e1bd24a24a1"
 repo-subdir = "packages/ReactiveKernelsDistributionKernels"
 repo-url = "https://github.com/nsiccha/ReactiveKernels.jl.git"
 uuid = "4b169cd9-fc12-43fd-ba39-43e54ed8db7a"
@@ -1181,12 +1181,11 @@ version = "0.1.28"
 
 [[deps.ReactiveKernelsPPL]]
 deps = ["Compat", "DataAPI", "LinearAlgebra", "LogExpFunctions", "MutatingFunctions", "PrecompileTools", "ReactiveKernels", "ReactiveKernelsDistributionKernels", "Serialization", "SparseArrays", "SpecialFunctions", "Statistics"]
-git-tree-sha1 = "2dd6ff369969d6ecfa071d1ca1016517bb4b000d"
-repo-rev = "ab7d5461068859b471a32d8458b34f278a3c6084"
-repo-subdir = "packages/ReactiveKernelsPPL"
-repo-url = "https://github.com/nsiccha/ReactiveKernels.jl.git"
+git-tree-sha1 = "0d7416ed89f97780d1c93bb8358e6c522e0ab7c5"
+repo-rev = "f74e2c0910e9fe8975e97e04ca9168345bcbd81b"
+repo-url = "https://github.com/nsiccha/ReactiveKernelsPPL.jl.git"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
-version = "0.1.395"
+version = "0.1.397"
 
     [deps.ReactiveKernelsPPL.extensions]
     ReactiveKernelsPPLCategoricalArraysExt = "CategoricalArrays"

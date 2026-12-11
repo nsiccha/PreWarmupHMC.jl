@@ -251,11 +251,7 @@ end
     n
 end
 @traceable function online_count_positive(w)
-    n = 0
-    for i in 1:length(w)
-        n = n + ifelse(w[i] > 0.0, 1, 0)
-    end
-    n
+    sum(ifelse.(w .> 0.0, 1, 0))
 end
 @traceable function online_any(mask)
     out = false

@@ -295,108 +295,76 @@ end
 
 # ---------------------------------------------------------------- the refit on fixed shapes (src/online/refit.jl)
 
-# Per draw (rows) each effect in centered form and the likelihood's slope in it, and the shared values.
+# Per draw (rows) each effect in centered form and the likelihood's slope in it, and the shared values. Each is a
+# comprehension over rows (and effects) of the same expression, so every entry is the same number and emitted code
+# computes the rows together.
 @traceable function online_effect_inputs(X, GX, MU, LS, effects, shared, form)
     N = size(X, 1)
     J = length(effects)
     p = length(shared)
-    xc, glik, theta = zeros(N, J), zeros(N, J), zeros(N, p)
-    for b in 1:N
-        for j in 1:J
-            i = effects[j]
-            c = MU[b, j] + (X[b, i] - form[j] * MU[b, j]) * exp((1 - form[j]) * LS[b, j])
-            xc[b, j] = c
-            glik[b, j] = GX[b, i] * exp((form[j] - 1) * LS[b, j]) + (c - MU[b, j]) * exp(-2 * LS[b, j])
-        end
-        for k in 1:p
-            theta[b, k] = X[b, shared[k]]
-        end
-    end
+    xc = [MU[b, j] + (X[b, effects[j]] - form[j] * MU[b, j]) * exp((1 - form[j]) * LS[b, j]) for b in 1:N, j in 1:J]
+    glik = [GX[b, effects[j]] * exp((form[j] - 1) * LS[b, j]) + (xc[b, j] - MU[b, j]) * exp(-2 * LS[b, j])
+            for b in 1:N, j in 1:J]
+    theta = [X[b, shared[k]] for b in 1:N, k in 1:p]
     (xc, glik, theta)
 end
 
-# The regressors [1, (theta - centre) / scale] with the weighted centre and spread of the shared values.
+# The regressors [1, (theta - centre) / scale] with the weighted centre and spread of the shared values. The sums over
+# the rows are array reductions, so they round in another order than a loop over the rows.
 @traceable function online_regressors(theta, w)
     N = size(theta, 1)
     p = size(theta, 2)
-    W = 0.0
-    for b in 1:N
-        W = W + w[b]
-    end
+    W = sum(w)
     centre = zeros(p)
     scale = zeros(p)
     Xr = ones(N, p + 1)
     for k in 1:p
-        c = 0.0
-        for b in 1:N
-            c = c + w[b] * theta[b, k]
-        end
-        c = c / W
-        s2 = 0.0
-        for b in 1:N
-            s2 = s2 + w[b] * (theta[b, k] - c)^2
-        end
-        s = sqrt(s2 / W)
+        c = sum(w .* theta[:, k]) / W
+        s = sqrt(sum(w .* (theta[:, k] .- c) .^ 2) / W)
         s = s > 0 ? s : 1.0
         centre[k] = c
         scale[k] = s
-        for b in 1:N
-            Xr[b, k+1] = (theta[b, k] - c) / s
-        end
+        Xr[:, k+1] = (theta[:, k] .- c) ./ s
     end
     (Xr, centre, scale, W)
 end
 
-# For effect j and candidate rho: the weighted least-squares coefficients and the loss left (`effect_profile`).
-# `prec` holds each row's exp(-2 ls) for effect j (the prior's precision), which no candidate changes. Only rows with
-# weight are summed: a row of weight 0 (an unfilled window row, the draws entry's padding) adds nothing, so the cost
-# follows the rows that carry weight, not the window's size. The normal matrix is symmetric: its upper triangle is
-# summed and then mirrored.
-@traceable function online_profile(rho, j, xc, glik, prec, lambda, w, Xr, W)
-    N = size(Xr, 1)
-    m = size(Xr, 2)
-    A = zeros(m, m)
-    c = zeros(m)
-    total = 0.0
-    for b in 1:N
-        if w[b] > 0
-            r = exp(-2 * (rho + lambda[b]))
-            v = 1 / (prec[b] + r)
-            weight = v * r^2
-            g = glik[b, j]
-            x = xc[b, j]
-            Sg = w[b] * g
-            Sx = w[b] * x
-            Sgg = w[b] * g^2
-            Sgx = w[b] * g * x
-            Sxx = w[b] * x^2
-            Sy = Sg / r + Sx
-            Syy = Sgg / r^2 + 2 * Sgx / r + Sxx
-            total = total + weight * Syy
-            ww = weight * w[b]
-            for k in 1:m
-                c[k] = c[k] + weight * Sy * Xr[b, k]
-                a = ww * Xr[b, k]
-                for l in k:m
-                    A[k, l] = A[k, l] + a * Xr[b, l]
-                end
-            end
+# For effect j: the weighted least-squares coefficients and the loss left (`effect_profile`) at each candidate rho of
+# `cands`, one column of `coefs` and one entry of `losses` a candidate. The rows are the window's rows up to the last
+# that carries weight (`online_refit_effects` passes them); a row of weight 0 among them adds nothing, so the cost
+# follows the filled rows, not the window's size. `Sg` to `Sxx` hold each row's weighted sums for effect j and `prec`
+# its exp(-2 ls), which no candidate changes. Each row's terms are those of `effect_profile`, but a candidate's sums
+# over rows are array reductions: its terms as vectors over the rows, a matrix product for the right-hand side and one
+# for the normal matrix. So a candidate costs a few array operations, not a loop over the rows, and the sums round in
+# another order than `effect_profile`'s (whose normal matrix is symmetric by construction; here the two triangles can
+# differ in the last bit).
+@traceable function online_profile(cands, Sg, Sx, Sgg, Sgx, Sxx, prec, lv, wv, live, Xv, W)
+    m = size(Xv, 2)
+    n = length(cands)
+    losses = zeros(n)
+    coefs = zeros(m, n)
+    for c in 1:n
+        r = exp.(-2 .* (cands[c] .+ lv))
+        wt = ifelse.(live, (1 ./ (prec .+ r)) .* r .^ 2, 0.0)
+        total = sum(ifelse.(live, wt .* (Sgg ./ r .^ 2 .+ 2 .* Sgx ./ r .+ Sxx), 0.0))
+        cy = ifelse.(live, wt .* (Sg ./ r .+ Sx), 0.0)
+        cc = transpose(Xv) * cy
+        A = transpose(Xv .* (wt .* wv)) * Xv
+        coef = online_solve(A, cc)
+        fitted = 0.0
+        for k in 1:m
+            fitted = fitted + cc[k] * coef[k]
+        end
+        losses[c] = (total - fitted) / W
+        for k in 1:m
+            coefs[k, c] = coef[k]
         end
     end
-    for l in 1:m-1
-        for k in l+1:m
-            A[k, l] = A[l, k]
-        end
-    end
-    coef = online_solve(A, c)
-    fitted = 0.0
-    for k in 1:m
-        fitted = fitted + c[k] * coef[k]
-    end
-    (coef, (total - fitted) / W)
+    (losses, coefs)
 end
 
-# The effects' part of the chart (`refit_effects`): per effect the zoom search for rho on the 33 points of `grid`.
+# The effects' part of the chart (`refit_effects`): per effect the zoom search for rho on the 33 points of `grid`, each
+# level's candidates fitted by `online_profile` over the filled rows.
 @traceable function online_refit_effects(xc, glik, LS, lambda, theta, w, grid, levels)
     N = size(xc, 1)
     J = size(xc, 2)
@@ -407,30 +375,40 @@ end
     centre = regress[2]
     scale = regress[3]
     W = regress[4]
+    # the rows up to the last that carries weight (the window has at least one row)
+    on = w .> 0
+    nf = maximum(ifelse.(on, 1:N, 0))
+    rows = 1:min(nf, N)
+    Xv = Xr[rows, :]
+    wv = w[rows]
+    lv = lambda[rows]
+    live = wv .> 0
     d = zeros(J)
     beta = zeros(J, p)
     rho = zeros(J)
     loss = zeros(J)
-    prec = zeros(N)
     for j in 1:J
-        lo = Inf
-        hi = -Inf
-        for b in 1:N
-            if w[b] > 0
-                e = LS[b, j] - lambda[b]
-                lo = min(lo, e)
-                hi = max(hi, e)
-                prec[b] = exp(-2 * LS[b, j])
-            end
-        end
-        lo = lo - 6.0
-        hi = hi + 6.0
+        g = glik[rows, j]
+        x = xc[rows, j]
+        ls = LS[rows, j]
+        prec = ifelse.(live, exp.(-2 .* ls), 0.0)
+        # over the whole window, whose rows past `rows` carry no weight: never empty
+        e = LS[:, j] .- lambda
+        lo = minimum(ifelse.(on, e, Inf)) - 6.0
+        hi = maximum(ifelse.(on, e, -Inf)) + 6.0
         best = 0.5 * (lo + hi)
+        Sg = wv .* g
+        Sx = wv .* x
+        Sgg = wv .* g .^ 2
+        Sgx = wv .* g .* x
+        Sxx = wv .* x .^ 2
         for level in 1:levels
+            cands = lo .+ (hi - lo) .* grid
+            losses = online_profile(cands, Sg, Sx, Sgg, Sgx, Sxx, prec, lv, wv, live, Xv, W)[1]
             low = Inf
             at = 1
             for i in 1:n
-                l = online_profile(lo + (hi - lo) * grid[i], j, xc, glik, prec, lambda, w, Xr, W)[2]
+                l = losses[i]
                 l = isfinite(l) ? l : Inf
                 if l < low
                     low = l
@@ -443,9 +421,9 @@ end
             lo = new_lo
             hi = new_hi
         end
-        fitted = online_profile(best, j, xc, glik, prec, lambda, w, Xr, W)
-        coef = fitted[1]
-        loss[j] = fitted[2]
+        fitted = online_profile([best], Sg, Sx, Sgg, Sgx, Sxx, prec, lv, wv, live, Xv, W)
+        coef = fitted[2][:, 1]
+        loss[j] = fitted[1][1]
         s = coef[1]
         for k in 1:p
             beta[j, k] = coef[k+1] / scale[k]
@@ -480,99 +458,101 @@ end
     (nd, nbeta, nrho, kept)
 end
 
+# Row `b`'s cotangent of the log noise scale: `online_cotangents`' sum over the effects, in its order. `G` is the
+# likelihood's slope in each effect's chart coordinate before its scale (`g`), `QE` the coordinates.
+@traceable function online_clambda_row(G, RP, LOC, A, V, QE, b)
+    total = 0.0
+    for j in 1:size(G, 2)
+        total = total + G[b, j] * V[b, j] * RP[b, j] * (2 * (A[b, j] - LOC[b, j]) + sqrt(V[b, j]) * QE[b, j]) +
+                V[b, j] * RP[b, j]
+    end
+    total
+end
+
+# Row `b`'s part through the location's dependence on shared value `k`: `online_cotangents`' sum over the effects, in
+# its order.
+@traceable function online_through_row(G, RP, V, cbeta, b, k)
+    total = 0.0
+    for j in 1:size(G, 2)
+        total = total + G[b, j] * V[b, j] * RP[b, j] * cbeta[j, k]
+    end
+    total
+end
+
 # Every row's chart position under the new effects' chart and what its gradient needs before the prior's pullback
 # (`chart_point` per draw): the effects' coordinates `QE`, their gradients `GE`, the cotangents, and the part through
-# the location's dependence on the shared values.
+# the location's dependence on the shared values. Each is a comprehension over rows (and effects) of the expressions of
+# `online_parts` and `online_cotangents`, so every entry is the same number, sums over the effects included, and
+# emitted code computes the rows together.
 @traceable function online_rows_cotangents(X, GX, MU, LS, lambda, theta, cd, cbeta, crho, effects, form)
     N = size(X, 1)
-    dim = size(X, 2)
     J = length(effects)
     p = size(theta, 2)
-    QE = zeros(N, J)
-    GE = zeros(N, J)
-    CMU = zeros(N, J)
-    CLS = zeros(N, J)
-    TB = zeros(N, p)
-    CL = zeros(N)
-    for b in 1:N
-        mu = zeros(J)
-        ls = zeros(J)
-        th = zeros(p)
-        q = zeros(dim)
-        gx = zeros(dim)
-        for j in 1:J
-            mu[j] = MU[b, j]
-            ls[j] = LS[b, j]
-        end
-        for k in 1:p
-            th[k] = theta[b, k]
-        end
-        for i in 1:dim
-            q[i] = X[b, i]
-            gx[i] = GX[b, i]
-        end
-        parts = online_parts(mu, ls, lambda[b], th, cd, cbeta, crho)
-        a = parts[3]
-        v = parts[4]
-        for j in 1:J
-            i = effects[j]
-            centered = mu[j] + (X[b, i] - form[j] * mu[j]) * exp((1 - form[j]) * ls[j])
-            q[i] = (centered - a[j]) / sqrt(v[j])
-            QE[b, j] = q[i]
-        end
-        cot = online_cotangents(q, gx, mu, ls, parts[1], parts[2], a, v, cbeta, effects, form)
-        geff = cot[1]
-        cmu = cot[2]
-        cls = cot[3]
-        through = cot[5]
-        for j in 1:J
-            GE[b, j] = geff[j]
-            CMU[b, j] = cmu[j]
-            CLS[b, j] = cls[j]
-        end
-        CL[b] = cot[4]
-        for k in 1:p
-            TB[b, k] = through[k]
-        end
-    end
+    parts = online_parts_rows(MU, LS, lambda, theta, cd, cbeta, crho)
+    RP = parts[1]
+    LOC = parts[2]
+    A = parts[3]
+    V = parts[4]
+    QE = [(MU[b, j] + (X[b, effects[j]] - form[j] * MU[b, j]) * exp((1 - form[j]) * LS[b, j]) - A[b, j]) / sqrt(V[b, j])
+          for b in 1:N, j in 1:J]
+    G = [GX[b, effects[j]] * exp((form[j] - 1) * LS[b, j]) for b in 1:N, j in 1:J]
+    GE = [G[b, j] * sqrt(V[b, j]) for b in 1:N, j in 1:J]
+    CMU = [GX[b, effects[j]] * (form[j] - exp((form[j] - 1) * LS[b, j])) + G[b, j] * V[b, j] * exp(-2 * LS[b, j])
+           for b in 1:N, j in 1:J]
+    CLS = [GX[b, effects[j]] * (A[b, j] + sqrt(V[b, j]) * QE[b, j] - MU[b, j]) * (form[j] - 1) *
+           exp((form[j] - 1) * LS[b, j]) +
+           G[b, j] * exp(-2 * LS[b, j]) * V[b, j] * (2 * (A[b, j] - MU[b, j]) + sqrt(V[b, j]) * QE[b, j]) +
+           (form[j] - 1) + exp(-2 * LS[b, j]) * V[b, j] for b in 1:N, j in 1:J]
+    CL = [online_clambda_row(G, RP, LOC, A, V, QE, b) for b in 1:N]
+    TB = [online_through_row(G, RP, V, cbeta, b, k) for b in 1:N, k in 1:p]
     (QE, GE, CMU, CLS, CL, TB)
 end
 
+# Shared value `k`'s gradient at every row: the model's, the prior's pullback and the part through the location
+# (`online_gaussian`'s `gz`).
+@traceable function online_gz(GX, PULLED, TB, shared, k)
+    GX[:, shared[k]] .+ PULLED[:, shared[k]] .+ TB[:, k]
+end
+
+# Row `b`'s term of the population loss of shared value `k`: its shared values whitened by the new Gaussian
+# (`online_forward`), plus their gradient lifted by its factor, squared.
+@traceable function online_pop_term(theta, GX, PULLED, TB, shared, nm, nL, b, k)
+    p = length(shared)
+    centred = zeros(p)
+    for l in 1:p
+        centred[l] = theta[b, l] - nm[l]
+    end
+    zeta = online_forward(nL, centred)
+    lifted = 0.0
+    for l in 1:p
+        lifted = lifted + nL[l, k] * (GX[b, shared[l]] + PULLED[b, shared[l]] + TB[b, l])
+    end
+    (lifted + zeta[k])^2
+end
+
 # The shared values' Gaussian by Batch-and-Match's full step on the weighted rows (`bam_full_step`), its Cholesky
-# factor (the old Gaussian where it is not finite), and the chart's losses on the rows.
+# factor (the old Gaussian where it is not finite), and the chart's losses on the rows. Sums over the rows are array
+# reductions of the same terms, so they round in another order than `bam_full_step`'s.
 @traceable function online_gaussian(theta, GX, PULLED, TB, QE, GE, w, om, oL, shared, lambda_bam)
     N = size(theta, 1)
     p = size(theta, 2)
     J = size(QE, 2)
-    W = 0.0
-    for b in 1:N
-        W = W + w[b]
-    end
-    gz = zeros(N, p)
-    for b in 1:N
-        for k in 1:p
-            i = shared[k]
-            gz[b, k] = GX[b, i] + PULLED[b, i] + TB[b, k]
-        end
-    end
+    W = sum(w)
+    wn = w ./ W
     zbar = zeros(p)
     gbar = zeros(p)
     for k in 1:p
-        for b in 1:N
-            zbar[k] = zbar[k] + (w[b] / W) * theta[b, k]
-            gbar[k] = gbar[k] + (w[b] / W) * gz[b, k]
-        end
+        zbar[k] = sum(wn .* theta[:, k])
+        gbar[k] = sum(wn .* online_gz(GX, PULLED, TB, shared, k))
     end
     U = zeros(p, p)
     V = zeros(p, p)
     for k in 1:p
+        gk = online_gz(GX, PULLED, TB, shared, k)
         for l in 1:p
-            ckl = 0.0
-            gkl = 0.0
-            for b in 1:N
-                ckl = ckl + (w[b] / W) * (theta[b, k] - zbar[k]) * (theta[b, l] - zbar[l])
-                gkl = gkl + (w[b] / W) * (gz[b, k] - gbar[k]) * (gz[b, l] - gbar[l])
-            end
+            gl = online_gz(GX, PULLED, TB, shared, l)
+            ckl = sum(wn .* (theta[:, k] .- zbar[k]) .* (theta[:, l] .- zbar[l]))
+            gkl = sum(wn .* (gk .- gbar[k]) .* (gl .- gbar[l]))
             U[k, l] = lambda_bam * gkl + (lambda_bam / (1 + lambda_bam)) * gbar[k] * gbar[l]
             V[k, l] = ckl + lambda_bam * ckl
         end
@@ -675,24 +655,11 @@ end
     end
     effect_loss = zeros(J)
     for j in 1:J
-        for b in 1:N
-            effect_loss[j] = effect_loss[j] + (w[b] / W) * (GE[b, j] + QE[b, j])^2
-        end
+        effect_loss[j] = sum(wn .* (GE[:, j] .+ QE[:, j]) .^ 2)
     end
     pop_loss = zeros(p)
-    for b in 1:N
-        centred = zeros(p)
-        for k in 1:p
-            centred[k] = theta[b, k] - nm[k]
-        end
-        zeta = online_forward(nL, centred)
-        for k in 1:p
-            lifted = 0.0
-            for l in 1:p
-                lifted = lifted + nL[l, k] * gz[b, l]
-            end
-            pop_loss[k] = pop_loss[k] + (w[b] / W) * (lifted + zeta[k])^2
-        end
+    for k in 1:p
+        pop_loss[k] = sum(wn .* [online_pop_term(theta, GX, PULLED, TB, shared, nm, nL, b, k) for b in 1:N])
     end
     (nm, nL, effect_loss, pop_loss, !fine)
 end

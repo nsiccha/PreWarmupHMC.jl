@@ -257,11 +257,13 @@ function abi_try(f, structs, inputs::NamedTuple, sizes::NamedTuple)
     (; status, out, untouched)
 end
 
+# The refit's matrix-vector products are compiled as ReactiveKernels' plain loops (`RK_CPP_MATVEC_LOOP`, the C target's
+# default), so the check needs no Eigen headers; without the macro the portable source includes Eigen/Core.
 function with_compiled(f, source; compiler = something(Sys.which("clang++-21"), Sys.which("c++")))
     mktempdir() do dir
         file, lib = joinpath(dir, "method.cpp"), joinpath(dir, "method." * Libdl.dlext)
         write(file, source)
-        run(`$compiler -std=c++17 -shared -fPIC -O1 -ffp-contract=off $file -o $lib`)
+        run(`$compiler -std=c++17 -DRK_CPP_MATVEC_LOOP -shared -fPIC -O1 -ffp-contract=off $file -o $lib`)
         handle = Libdl.dlopen(lib)
         try
             f(Libdl.dlsym(handle, :transition))
