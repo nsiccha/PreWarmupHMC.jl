@@ -201,17 +201,33 @@ end
         @test P_ONLINE.pooled_lane_median([1.0, 2.0, 3.0, Inf], trues(4)) ≈ 2.0 atol = 1e-6
         @test P_ONLINE.pooled_lane_median([fill(2.6, 8); fill(Inf, 8)], trues(16)) == 2.6
         @test P_ONLINE.pooled_lane_median([1.0, NaN, 3.0, -Inf, 5.0], trues(5)) ≈ 3.0 atol = 1e-6
+        # 0.1.26 (test_only_a_restart_drops_the_step_size_evidence): a chain that leaves keeps its step-size evidence;
+        # only a restart drops it, all of it.
         P = P_ONLINE.PooledStep(fill(log(0.5), 4))
         P.own_reports .= [2.0, 3.0, 1.0, 4.0]
         P.own_steps .= [4.0, 9.0, 50.0, 8.0]
         P.step_weight, P.inverse_step, P.step_count = 10.0, 7.1, 40.0
-        P_ONLINE.drop_step_evidence!(P, [false, false, true, false], false)
-        @test P.step_weight == 9.0 && P.inverse_step ≈ 21 / 9 && P.step_count == 40
-        @test P.own_reports == [2.0, 3.0, 0.0, 4.0] && P.own_steps == [4.0, 9.0, 0.0, 8.0]
-        inverse = P.inverse_step
-        P_ONLINE.drop_step_evidence!(P, falses(4), true)
+        Q = deepcopy(P)
+        P_ONLINE.drop_step_evidence!(Q, false)
+        @test all(isequal(getfield(Q, f), getfield(P, f)) for f in fieldnames(P_ONLINE.PooledStep))
+        P_ONLINE.drop_step_evidence!(P, true)
         @test P.step_weight == P.step_count == 0 && all(iszero, P.own_reports) && all(iszero, P.own_steps)
-        @test P.inverse_step == inverse
+        @test P.inverse_step == 7.1
+        # In a round, a chain whose trajectory was rejected outright, so that its own step size leaves the factor-four
+        # range, leaves the step-size evidence as a chain that did not report would: it adds nothing and keeps what it
+        # gave. Four chains whose spread keeps the pool from settling, aimed at 0.95.
+        P = P_ONLINE.PooledStep(fill(log(0.3), 4); target = 0.95)
+        acc = [0.97, 0.985, 0.96, 0.97]
+        foreach(_ -> P_ONLINE.pooled_round!(P, trues(4), acc, fill(0.3, 4)), 1:3)
+        @test !P.pool_settled && P.own_reports ≈ fill(2.0, 4)
+        left, quiet = deepcopy(P), deepcopy(P)
+        P_ONLINE.pooled_round!(left, trues(4), [acc[1:3]; 0.0], fill(0.3, 4))
+        P_ONLINE.pooled_round!(quiet, [true, true, true, false], acc, fill(0.3, 4))
+        middle = sum(sort(log.(left.own_step))[2:3]) / 2
+        @test abs(log(left.own_step[4]) - middle) > 2 * log(P_ONLINE.POOLED_STEP_GROWTH)
+        @test left.own_reports ≈ quiet.own_reports ≈ [2.6, 2.6, 2.6, 1.6] && left.own_steps ≈ quiet.own_steps
+        @test left.step_weight ≈ quiet.step_weight ≈ 9.4 && left.inverse_step ≈ quiet.inverse_step &&
+              left.step_count == quiet.step_count
         # 0.1.24 (2ee460e): each chain's count for the step size starts again with its evidence, mirrored from
         # test_each_chains_count_starts_again_with_the_step_size_evidence. `short(c)` is batched-nuts' per-chain
         # `short`: own_clocks! with chain c alone pooled.

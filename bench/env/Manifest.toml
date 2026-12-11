@@ -1018,7 +1018,7 @@ version = "0.2.4"
 deps = ["ADTypes", "DifferentiationInterface", "Enzyme", "LineSearches", "LinearAlgebra", "ReactiveKernels", "ReactiveKernelsPPL", "Statistics"]
 path = "../.."
 uuid = "43c545f7-d0b4-41fe-bd80-6887ff200c43"
-version = "0.1.14"
+version = "0.1.15"
 weakdeps = ["ReactiveKernelMethods", "WarmupHMC"]
 
     [deps.PreWarmupHMC.extensions]

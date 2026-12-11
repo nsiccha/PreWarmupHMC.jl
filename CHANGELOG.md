@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.15
+
+- **The pooled step size settles when chains often leave the pooled range (batched-nuts 0.1.26).** A chain whose own
+  step size is more than a factor of four from the chains' median adds nothing to the shared step size. It used to
+  take the evidence it had given with it, while the step-size clock kept counting that evidence. The clock asks for
+  the evidence to double after the step size last moved, so once most of it had been dropped the step size had to hold
+  far longer than the pool kept. At a `target` of 0.95 one trajectory rejected outright divides a chain's own step
+  size by 3.9, which takes it out of the range, so chains left often. On a simulated 65-coordinate negative-binomial
+  model with two random walks (16 chains, two coupled cells), 99.5% of 362,272 reports had been dropped, the step size
+  last moved at report 361,991, and after the chart was learned (transition 175) no chain stopped warming up within
+  2,150 s; 3.7% of the transitions were divergent. A chain that leaves now keeps what it gave while inside and adds
+  nothing until it is back; all step-size evidence is still dropped when the chains' median moves by the factor. The
+  same run now settles 23 s after learning and ends on the evidence after 826 s (max R-hat 1.009, smallest bulk ESS
+  1,631, tail ESS 864, 20 divergent transitions of 61,585 kept, 4.26 million gradients). Its one-walk variant ends as
+  before (R-hat 1.008, smallest bulk ESS 1,972, none divergent). `pooled_round!` and the pooled step size's method
+  (`online_pooled_point`) change together; `drop_step_evidence!(P, restart)` no longer takes the chains that leave.
+  batched-nuts' measurements of the change on funnels and Student-t targets are in its 0.1.26 changelog.
 ## 0.1.14
 
 - Coupled cells can declare `centre_features`, named scalar or effect-shaped model quantities for a nonlinear

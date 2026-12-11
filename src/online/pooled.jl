@@ -1,22 +1,29 @@
 # The step size once the chart is learned, without a budget: batched-nuts' PooledStreaming with the metric fixed, in
 # the frozen chart. The source is src/batched_nuts/warmup.py of
-# batched-nuts 0.1.24 (2ee460e): `_implied_inverse_step`, `_start_stream`, `_forget`, `_pool_stream`, `_update_stream`,
+# batched-nuts 0.1.26: `_implied_inverse_step`, `_start_stream`, `_forget`, `_pool_stream`, `_update_stream`,
 # `_own_sums`, `_cluster_error`, `_standard_error`, `_lane_median`, `_drop_step_evidence`, `_own_clocks` and the stop in
 # `_stream_step`. Its defaults are DiagonalAdaptation's evidence "nuts" (one unit of evidence per trajectory end), mean
 # tree acceptance, the target 0.8 (here a caller's `target`, 0.8 by default), tolerance 1.1, no jitter and no
 # synchronization.
 #
 # 0.1.23 changed three things from 0.1.22 (67ff260). Each warming chain runs its own step size. Only the chains whose
-# own step size is within POOLED_STEP_GROWTH of the chains' median feed the pool: a chain that leaves takes its
-# step-size evidence with it, and all of it is dropped when that median moves by the factor from where it was. Once the
-# pool has settled it stays, and warm-up ends chain by chain: a chain whose own step size is below a quarter of the
-# shared one warms on and joins when it no longer is.
+# own step size is within POOLED_STEP_GROWTH of the chains' median feed the pool, and all step-size evidence is
+# dropped when that median moves by the factor from where it was. Once the pool has settled it stays, and warm-up ends
+# chain by chain: a chain whose own step size is below a quarter of the shared one warms on and joins when it no longer
+# is.
 #
 # 0.1.24 counts each chain's doubling on its estimate's own clock. The metric's
 # evidence is never dropped, so its count is the chain's total completed transitions. The step size's evidence starts
 # again at a restart, and so does its count: from the chain's total then (`own_start`). Under 0.1.23 every restart asked
 # every pooled chain to double its total, and with a few chains whose acceptance is noisy the next restart could come
 # first, for good.
+#
+# 0.1.25 takes only finite values in the median (PreWarmupHMC 0.1.11 carried it first). 0.1.26: a chain that leaves
+# keeps the step-size evidence it gave while inside, and adds none until it is back. Until then a chain that left took
+# its evidence with it while the step-size clock kept counting that evidence, so the pool held a small part of what the
+# clock asked to double. At a target of 0.95 one trajectory rejected outright divides a chain's own step size by 3.9,
+# out of the factor-four range, and chains left often: on a 65-coordinate model with two random walks 99.5% of 362,272
+# reports had been dropped, the step size last moved at report 361,991, and no chain ever ended its warm-up.
 #
 # batched-nuts runs every chain at once, one leapfrog step per chain in each round. Here a chain's trajectory is run
 # whole when it starts, and the rounds are replayed from the trajectories' lengths in leapfrog steps
@@ -128,22 +135,16 @@ function pooled_lane_median(values, take)
     high
 end
 
-# Remove departed chains' step evidence; a median move drops all step evidence.
-# The metric clock stays, as in batched-nuts, even when the metric is fixed.
-function drop_step_evidence!(P::PooledStep, leave, restart)
-    weight = sum(P.own_reports[c] for c in eachindex(leave) if leave[c]; init = 0.0)
-    steps = sum(P.own_steps[c] for c in eachindex(leave) if leave[c]; init = 0.0)
-    left = max(P.step_weight - weight, 0.0)
-    total = P.step_weight * P.inverse_step - steps
-    left > 0 && total > 0 && weight > 0 && (P.inverse_step = total / left)
-    P.step_weight = restart ? 0.0 : left
-    restart && (P.step_count = 0.0)
-    for c in eachindex(leave)
-        if leave[c] || restart
-            P.own_reports[c] = 0.0
-            P.own_steps[c] = 0.0
-        end
-    end
+# A median move drops all step evidence and its clock; the estimate stays until new evidence arrives. A chain that
+# leaves keeps what it gave (batched-nuts 0.1.26). The metric clock stays, as in batched-nuts, even when the metric is
+# fixed.
+function drop_step_evidence!(P::PooledStep, restart)
+    restart || return P
+    P.step_weight = 0.0
+    P.step_count = 0.0
+    P.own_reports .= 0.0
+    P.own_steps .= 0.0
+    P
 end
 
 # Cluster standard error of the log step size, also evaluated after the pool freezes.
@@ -163,8 +164,8 @@ end
     pooled_round!(P, ended, acceptance, step) -> settled::Bool
 
 Process trajectory reports for the chains still warming. Each chain averages its own
-implied inverse squared step with gain 0.75. The pool uses chains within a factor four
-of the median step; departed chains take their step evidence with them, and a median
+implied inverse squared step with gain 0.75. The pool takes reports from chains within a factor four
+of the median step; a chain outside adds nothing until it is back and keeps what it gave, and a median
 move by that factor restarts the step evidence.
 
 The pool settles once its estimates and cluster standard errors are within `tolerance`
@@ -201,7 +202,7 @@ function pooled_round!(P::PooledStep, ended::AbstractVector{Bool}, acceptance::A
         old_metric_since, old_step_since = P.metric_since, P.step_since
         restart = abs(middle - P.anchor) > reach
         restart && (P.anchor = middle)
-        drop_step_evidence!(P, pooling .& .!agree, restart)
+        drop_step_evidence!(P, restart)
         reports .&= pooled
         implied = ifelse.(reports, implied, 0.0)
         n = Float64(count(reports))

@@ -1117,10 +1117,10 @@ end
 end
 
 
-# batched-nuts 0.1.24: each chain's own step, agreeing evidence only, individual completion after the shared estimate
-# settles, and each chain's count on its estimate's own clock. Masks at the interface are Float64. One addition:
-# a chain's warm-up ends only while it is in the bulk (`arrived`), so that a chain still on its way in
-# keeps no draws from there.
+# batched-nuts 0.1.26: each chain's own step, reports from agreeing chains only (a chain that leaves keeps what it
+# gave), individual completion after the shared estimate settles, and each chain's count on its estimate's own clock.
+# Masks at the interface are Float64. One addition: a chain's warm-up ends only while it is in the bulk (`arrived`), so
+# that a chain still on its way in keeps no draws from there.
 @kernel online_pooled_point(ended, acceptance, step, count, metric_since, step_count, step_weight, inverse_step, log_step,
                             step_lag, step_since, own_reports, own_steps, own_metric_since, own_step_since, own_start,
                             completed, own_step, anchor,
@@ -1138,17 +1138,10 @@ end
     pooled = ifelse.((pooling .> 0.5) .& agree, 1.0, 0.0)
     restart = ifelse(pool_settled, false, abs(middle - anchor) > reach)
     next_anchor = ifelse(restart, middle, anchor)
-    leave = (pooling .> 0.5) .& ifelse.(agree, false, true)
-    leaving_weight = online_sum(ifelse.(leave, own_reports, 0.0))
-    leaving_steps = online_sum(ifelse.(leave, own_steps, 0.0))
-    left = max(step_weight - leaving_weight, 0.0)
-    left_steps = step_weight * inverse_step - leaving_steps
-    some_left = (left > 0.0) & (left_steps > 0.0) & (leaving_weight > 0.0)
-    before_inverse = ifelse(some_left, left_steps / ifelse(some_left, left, 1.0), inverse_step)
-    before_weight = ifelse(restart, 0.0, left)
+    before_weight = ifelse(restart, 0.0, step_weight)
     before_count = ifelse(restart, 0.0, step_count)
-    before_reports = ifelse.(leave .| restart, 0.0, own_reports)
-    before_steps = ifelse.(leave .| restart, 0.0, own_steps)
+    before_reports = ifelse.(restart, 0.0, own_reports)
+    before_steps = ifelse.(restart, 0.0, own_steps)
     taken = reports .* pooled
     implied = ifelse.(taken .> 0.5, raw_implied, 0.0)
     n = online_sum(taken)
@@ -1158,8 +1151,8 @@ end
     next_step_count = before_count + n
     keep = ifelse(n > 0.0, before_count / max(next_step_count, 1.0), 1.0)
     next_step_weight = keep * before_weight + n
-    next_inverse_step = ifelse(n > 0.0, (keep * before_weight * before_inverse + total_implied) / max(next_step_weight, 1.0),
-                               before_inverse)
+    next_inverse_step = ifelse(n > 0.0, (keep * before_weight * inverse_step + total_implied) / max(next_step_weight, 1.0),
+                               inverse_step)
     defined = (next_inverse_step > 0.0) & isfinite(next_inverse_step)
     next_log_step = ifelse(defined, -0.5 * log(max(next_inverse_step, 0.0)), log_step)
     lagged = keep * step_lag + (1.0 - keep) * next_log_step
@@ -1260,9 +1253,8 @@ function PreWarmupHMC.online_step_methods(d::Integer, chains::Integer, rows::Int
            own_metric_since = v, own_step_since = v, own_start = v, completed = v, own_step = ones(C), anchor = 0.0, pool_settled = false, warming = ones(C),
            arrived = ones(C), own_gain = PreWarmupHMC.POOLED_OWN_GAIN, tolerance = Float64(settings.tolerance), target = PreWarmupHMC.ONLINE_TARGET,
            growth = PreWarmupHMC.POOLED_STEP_GROWTH);
-        hints = (; n = 0.0, middle = 0.0, leaving_weight = 0.0, leaving_steps = 0.0,
-                   total_implied = 0.0, sums = (0.0, 0.0), behind = false, still_warming = 0.0, raw_implied = v,
-                   next_own_step = v), outputs = POOLED_OUTPUTS)
+        hints = (; n = 0.0, middle = 0.0, total_implied = 0.0, sums = (0.0, 0.0), behind = false, still_warming = 0.0,
+                   raw_implied = v, next_own_step = v), outputs = POOLED_OUTPUTS)
     dual = compile_state_transition(online_dual_point, online_evaluate!,
         (; center = v, iteration = 0, error_sum = v, log_average = v, acceptance = v,
            target = PreWarmupHMC.online_target(settings.target),
