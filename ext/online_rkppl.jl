@@ -241,8 +241,9 @@ function PreWarmupHMC.online_rkppl_model(built::NamedTuple, plan; cells::NamedTu
         append!(coupled, fill(PreWarmupHMC.cell_coupled(site, cell), length(owned)))
         loc_ep = record_wanted(cell.location)
         ls_ep = record_wanted(cell.log_scale)
+        centre_features = PreWarmupHMC.cell_centre_features(site, cell)
         push!(cell_records, (; site, count = length(owned), owned, target = target_val, pieces, loc = loc_ep,
-                               ls = ls_ep))
+                               ls = ls_ep, centre_features))
     end
     isempty(effects) && throw(ArgumentError("`cells` names no effects"))
     allunique(effects) || throw(ArgumentError("cells must own disjoint coordinates"))
@@ -509,7 +510,155 @@ function PreWarmupHMC.online_rkppl_model(built::NamedTuple, plan; cells::NamedTu
     pullback_rows = PureKernel(getfield(@__MODULE__, pb_rows_k_sym);
                                have = (:X, :CMU, :CLS, :CL, :data), want = :OUT)
 
-    (; density, prior, pullback, prior_rows, pullback_rows,
+    centres = _rkppl_centres(built, bp, cell_records, effects, size_ports, has_data, rec_name, backend)
+    (; density, prior, pullback, prior_rows, pullback_rows, centres...,
        data, data_names = raw_names, derived_names,
        names, effects, shared, form, coupled, layout = layout_kernel)
+end
+
+@traceable function online_feature_inner(F, C)
+    out = 0.0
+    for k in 1:size(F, 2)
+        for j in 1:size(F, 1)
+            out = out + F[j, k] * C[j, k]
+        end
+    end
+    out
+end
+
+# The model graph supplies the basis and its derivative. Slots are reused
+# between cells, with zero padding, rather than forming an all-cell basis.
+function _rkppl_centres(built, bp, records, effects, size_ports, has_data, rec_name, backend)
+    R = ReactiveKernelsPPL
+    width = maximum(r -> length(r.centre_features), records; init = 0)
+    names = unique(Symbol[f for r in records for f in r.centre_features])
+    wants = Tuple(unique([names; size_ports]))
+    arg_syms = [Symbol(:_f_, i) for i in eachindex(wants)]
+    args = Dict(w => a for (w, a) in zip(wants, arg_syms))
+    scalars = Dict{Symbol,Bool}()
+    if width > 0
+        query = R.prepare_query(built, bp, Tuple(names))
+        u0 = zeros(built.layout.total)
+        fp = ReactiveKernels.partition_footprint(query, u0).unconstrained
+        reads = fp === :whole ? effects : intersect(effects, fp)
+        isempty(reads) || throw(ArgumentError("centre features must depend only on shared parameters; " *
+            "they read transformed effect coordinates $(reads)"))
+        raw = Base.invokelatest(query, u0)
+        vals = length(names) == 1 ? (raw,) : raw
+        by_name = Dict(zip(names, vals))
+        for rec in records, name in rec.centre_features
+            v = by_name[name]
+            v isa Real || (v isa AbstractVector && length(v) == rec.count) || throw(ArgumentError(
+                "centre feature `$name` must be scalar or a vector with $(rec.count) entries"))
+            scalars[name] = v isa Real
+        end
+    end
+    spec_name, pack_name, cut_name = gensym(:centre_features), gensym(:pack_features), gensym(:feature_cut)
+    if width == 0
+        Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $spec_name(q, data) = begin
+            features = zeros(0, 0)
+        end))
+    else
+        # Cell lengths come from runtime layout ports, just as in the prior.
+        lens = [Symbol(:_length_, i) for i in eachindex(records)]
+        body = Any[]
+        for (i, rec) in enumerate(records)
+            push!(body, :($(lens[i]) = $(_rkppl_length_expr(rec.pieces, args))))
+        end
+        total = length(lens) == 1 ? only(lens) : Expr(:call, :+, lens...)
+        push!(body, :(F = zeros($total, $width)), :(offset = 0))
+        for (i, rec) in enumerate(records)
+            for (k, name) in enumerate(rec.centre_features)
+                val = scalars[name] ? args[name] : :($(args[name])[j])
+                push!(body, :(for j in 1:$(lens[i])
+                    F[offset + j, $k] = $val
+                end))
+            end
+            push!(body, :(offset = offset + $(lens[i])))
+        end
+        push!(body, :F)
+        Core.eval(@__MODULE__, :(ReactiveKernels.@traceable function $pack_name($(arg_syms...))
+            $(body...)
+        end))
+        cut = has_data ? R.entry_kernel(built, bp; want = wants, record = rec_name) :
+            ReactiveKernels.extract(built.spec; have = (:unconstrained,), want = wants)
+        Core.eval(@__MODULE__, :(const $cut_name = $cut))
+        lhs = length(wants) == 1 ? only(arg_syms) : Expr(:tuple, arg_syms...)
+        call = has_data ? :($cut_name(q, data)) : :($cut_name(q))
+        Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $spec_name(q, data) = begin
+            $lhs = $call
+            features = $pack_name($(arg_syms...))
+        end))
+    end
+    spec = getfield(@__MODULE__, spec_name)
+    features = PureKernel(spec; have = (:q, :data), want = :features)
+    pb_name, h_name, vg_name = gensym(:feature_pullback), gensym(:feature_inner), gensym(:feature_vg)
+    if width == 0
+        Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $pb_name(q, C, data) = begin
+            out = online_zero_pullback(q)
+        end))
+    else
+        Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $h_name(q, C, data) = begin
+            F = $spec_name(q, data)
+            h = online_feature_inner(F, C)
+        end))
+        vg = ReactiveKernels.ad_value_and_gradient_kernel(getfield(@__MODULE__, h_name), backend;
+                                                         active = :q, want = :h)
+        Core.eval(@__MODULE__, :(const $vg_name = $vg))
+        Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $pb_name(q, C, data) = begin
+            result = $vg_name(q, C, data)
+            out = result[2]
+        end))
+    end
+    rows_name, rows_fn = gensym(:feature_rows), gensym(:feature_rows_fn)
+    pb_rows_name, pb_rows_fn = gensym(:feature_pullback_rows), gensym(:feature_pb_rows_fn)
+    Core.eval(@__MODULE__, :(ReactiveKernels.@traceable function $rows_fn(X, data)
+        N = size(X, 1)
+        d = size(X, 2)
+        q = zeros(d)
+        if N > 0
+            q = few_row(X, 1)
+        end
+        F0 = $spec_name(q, data)
+        J = size(F0, 1)
+        out = zeros(N, J * $width)
+        for b in 1:N
+            F = $spec_name(few_row(X, b), data)
+            for k in 1:$width
+                for j in 1:J
+                    out[b, (k - 1) * J + j] = F[j, k]
+                end
+            end
+        end
+        out
+    end))
+    Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $rows_name(X, data) = begin
+        out = $rows_fn(X, data)
+    end))
+    Core.eval(@__MODULE__, :(ReactiveKernels.@traceable function $pb_rows_fn(X, C, data)
+        N = size(X, 1)
+        d = size(X, 2)
+        J = div(size(C, 2), max(1, $width))
+        out = zeros(N, d)
+        for b in 1:N
+            cot = zeros(J, $width)
+            for k in 1:$width
+                for j in 1:J
+                    cot[j, k] = C[b, (k - 1) * J + j]
+                end
+            end
+            g = $pb_name(few_row(X, b), cot, data)
+            for i in 1:d
+                out[b, i] = g[i]
+            end
+        end
+        out
+    end))
+    Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $pb_rows_name(X, C, data) = begin
+        out = $pb_rows_fn(X, C, data)
+    end))
+    (; centre_width = width, features,
+       feature_pullback = PureKernel(getfield(@__MODULE__, pb_name); have = (:q, :C, :data), want = :out),
+       feature_rows = PureKernel(getfield(@__MODULE__, rows_name); have = (:X, :data), want = :out),
+       feature_pullback_rows = PureKernel(getfield(@__MODULE__, pb_rows_name); have = (:X, :C, :data), want = :out))
 end

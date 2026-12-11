@@ -23,6 +23,14 @@ effect's scale from gradients, which gives its spread with every other coordinat
 that is several times their spread given the shared values, and its frame is worse than a diagonal metric's.
 Cells are not coupled by default.
 
+A coupled cell can declare `centre_features = (:feature_a, :feature_b)`, named scalar or effect-shaped vector
+model values that describe nonlinear changes in its conditional centre. The few-directions chart fits their
+coefficients as well as a linear term in the shared coordinates. Features may read shared parameters and data,
+but no transformed effect; structural dependency validation includes reads whose derivative is zero at the
+validation point. Features and their first-order pullback are evaluated from the model graph. Products or other
+nonlinear combinations must be named explicitly. Coefficients and feature slots are local to the declaring cell.
+An empty tuple (the default) keeps the original linear family.
+
 `noise_log_scale` names a scalar model value: the logarithm of the scale of the observation noise, where the model
 has one such scale as a parameter (`noise_log_scale = :sigma_ls` with `sigma_ls = log(sigma)` in the model). The
 stand-ins are then held in units of that scale. It, too, may depend on the shared parameters only.
@@ -43,7 +51,7 @@ task it runs. A `Target` put together from functions by hand (`Target(names, eff
 pullback; coupled = falses(length(effects)))`) has `replicate === nothing`, which says that its functions may be
 called from several tasks at once.
 """
-struct Target{D,P,B}
+struct Target{D,P,B,C}
     names::Vector{String}
     effects::Vector{Int}
     shared::Vector{Int}
@@ -52,11 +60,12 @@ struct Target{D,P,B}
     density::D
     prior::P
     pullback::B
+    centres::C
     replicate::Union{Nothing,Function}
     replicas::Vector{Any}                   # the replicates made so far, kept for the next call
 
     function Target(names, effects, form, density::D, prior::P, pullback::B; replicate = nothing,
-                    coupled = falses(length(effects))) where {D,P,B}
+                    coupled = falses(length(effects)), centres = nothing) where {D,P,B}
         d = length(names)
         allunique(effects) && all(in(1:d), effects) ||
             throw(ArgumentError("the effects' positions must be distinct and lie in 1:$d"))
@@ -66,12 +75,14 @@ struct Target{D,P,B}
         length(coupled) == length(effects) || throw(ArgumentError("`coupled` says, per effect, whether its cell is " *
                                                                   "coupled: it needs $(length(effects)) entries"))
         shared = setdiff(1:d, effects)
-        new{D,P,B}(collect(String, names), collect(Int, effects), shared, collect(Float64, form),
-                   collect(Bool, coupled), density, prior, pullback, replicate, Any[])
+        new{D,P,B,typeof(centres)}(collect(String, names), collect(Int, effects), shared, collect(Float64, form),
+                   collect(Bool, coupled), density, prior, pullback, centres, replicate, Any[])
     end
 end
 
 dimension(t::Target) = length(t.names)
+centre_width(t::Target) = t.centres === nothing ? 0 : t.centres.width
+centre_width(model::NamedTuple) = get(model, :centre_width, 0)
 
 # `n` targets of the same model that `n` tasks may use at the same time, the first being `t` itself. Call it from one
 # task: a replicate is prepared, and its gradient compiled, here and not in the tasks.
@@ -94,6 +105,64 @@ function cell_coupled(site, cell)
     c = get(cell, :coupled, false)
     c isa Bool || throw(ArgumentError("cell $site: `coupled` is true or false; got $(repr(c))"))
     c
+end
+
+# Feature slots are local to a cell. In particular, adding cells does not make
+# a dense matrix of every effect against every cell's features.
+function cell_centre_features(site, cell)
+    features = get(cell, :centre_features, ())
+    features isa Tuple && all(x -> x isa Symbol, features) || throw(ArgumentError(
+        "cell $site: `centre_features` must be a tuple of model value names"))
+    allunique(features) || throw(ArgumentError("cell $site: repeated centre feature"))
+    isempty(features) || cell_coupled(site, cell) || throw(ArgumentError(
+        "cell $site: `centre_features` requires `coupled = true`"))
+    features
+end
+
+function target_centres(built, plan, cells, blocks, effects, backend)
+    features = [cell_centre_features(site, cell) for (site, cell) in pairs(cells)]
+    width = maximum(length, features; init = 0)
+    width == 0 && return nothing
+    R = ReactiveKernelsPPL
+    wanted = unique(Symbol[f for fs in features for f in fs])
+    selection = Tuple(wanted)
+    q = R.prepare_query(built, plan, selection)
+    u0 = zeros(built.layout.total)
+    # Structural support includes both branch arms and reads whose derivative
+    # happens to vanish at the exemplar. A numerical gradient probe is not a
+    # dependency check.
+    fp = ReactiveKernels.partition_footprint(q, u0).unconstrained
+    reads = fp === :whole ? effects : intersect(effects, fp)
+    isempty(reads) || throw(ArgumentError("centre features must depend only on shared parameters; " *
+        "they read transformed effect coordinates $(reads)"))
+    values_at(x) = (v = Base.invokelatest(q, x); length(wanted) == 1 ? (v,) : v)
+    exemplar = values_at(u0)
+    slots = [Int[findfirst(==(f), wanted) for f in fs] for fs in features]
+    for (block, fs) in zip(blocks, slots), slot in fs
+        v = exemplar[slot]
+        v isa Real || (v isa AbstractVector && length(v) == length(block)) || throw(ArgumentError(
+            "centre feature `$(wanted[slot])` must be scalar or a vector with $(length(block)) entries"))
+    end
+    function values!(out, x)
+        fill!(out, 0.0)
+        vals = values_at(x)
+        for (block, fs) in zip(blocks, slots), (k, slot) in enumerate(fs)
+            v = vals[slot]
+            out[block, k] .= v
+        end
+        nothing
+    end
+    function seeds(c)
+        acc = Any[zero(v) for v in exemplar]
+        for (block, fs) in zip(blocks, slots), (k, slot) in enumerate(fs)
+            acc[slot] = acc[slot] + (exemplar[slot] isa Real ? sum(view(c, block, k)) : c[block, k])
+        end
+        length(wanted) == 1 ? only(acc) : Tuple(acc)
+    end
+    pb = R.prepare_query_ad(R.prepare_ad_pullback, built, plan, selection, backend,
+                            seeds(zeros(length(effects), width)), u0)
+    pullback! = (out, x, c) -> (out .= R.ad_pullback(pb, seeds(c), x); nothing)
+    (; width, values!, pullback!)
 end
 
 # One endpoint of a cell: a constant, or the position of a named model value among the queried ones.
@@ -133,6 +202,7 @@ function Target(built, plan; cells::NamedTuple, noise_log_scale::Union{Nothing,S
     noise = noise_log_scale === nothing ? nothing : port(noise_log_scale)
     J = length(effects)
     u0 = zeros(d)
+    centres = target_centres(built, plan, cells, blocks, effects, backend)
 
     replicate = () -> Target(built, plan; cells, noise_log_scale, backend)
     sampler = R.prepare_sampler(built, plan, u0; backend, warm = true)      # the gradient is compiled here
@@ -147,7 +217,7 @@ function Target(built, plan; cells::NamedTuple, noise_log_scale::Union{Nothing,S
             0.0
         end
         pullback = (out, x, cmu, cls, clambda) -> (fill!(out, 0.0); nothing)
-        return Target(names, effects, form, density, prior, pullback; replicate, coupled)
+        return Target(names, effects, form, density, prior, pullback; replicate, coupled, centres)
     end
 
     selection = Tuple(wanted)               # a selection of one name gives its value, not a tuple of one
@@ -192,7 +262,7 @@ function Target(built, plan; cells::NamedTuple, noise_log_scale::Union{Nothing,S
         nothing
     end
 
-    t = Target(names, effects, form, density, prior, pullback; replicate, coupled)
+    t = Target(names, effects, form, density, prior, pullback; replicate, coupled, centres)
     # The lanes change the effects' coordinates but not the shared parameters', and they read the prior's location
     # and log scale at a point of either kind. That is only right if neither reads an effect.
     probe = zeros(d)

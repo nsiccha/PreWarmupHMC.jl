@@ -65,6 +65,11 @@ it, and a Gaussian `N(m, Lp Lp')` for the shared values. Its control is `[flag; 
 the range finder of its refit draws one random matrix for the whole run (ReactiveKernelMethods' extension,
 `ext/few_family.jl`).
 
+With a cell's `centre_features`, its natural linear term additionally includes fitted coefficients times those
+model values. Controls for this form have a feature marker and width before `dl`, and the feature coefficients
+after `B`; controls without features retain the layout above. Carry controls only between runs of the same model
+and feature declaration. `FewChartFamily(directions)` takes the feature layout from the target automatically.
+
 The default for a target with a coupled cell ([`default_family`](@ref)), and only there. Where each effect has its
 own data it is not better than [`EffectChartFamily`](@ref): on pilots (16 chains from prior draws, 8 December 2026)
 it took 148 gradients per effective draw with 8 directions, against 63 for the effects chart; with 4 directions one
@@ -72,8 +77,12 @@ chain stayed apart in `sigma_b`, the scale of the eight effects `b`, and the run
 """
 struct FewChartFamily <: ChartFamily
     directions::Int
+    centre_width::Int
 end
-FewChartFamily() = FewChartFamily(8)
+FewChartFamily(directions::Integer = 8) = FewChartFamily(Int(directions), 0)
+configured_family(t, family::FewChartFamily) = FewChartFamily(family.directions, centre_width(t))
+configured_family(t, family::ChartFamily) = centre_width(t) == 0 ? family :
+    throw(ArgumentError("centre features require FewChartFamily"))
 
 """
     default_family(t::Target) -> ChartFamily
@@ -96,8 +105,8 @@ faster on gp_pois_regr and did not end on EpiNow2, which is why a coupled cell a
 ([`default_settings`](@ref)). On hierarchical models whose effects each have their own data the per-effect chart was
 nearly round itself, 1.0 to 1.1.
 """
-default_family(t::Target) = default_family(t.coupled)
-default_family(model::NamedTuple) = default_family(get(model, :coupled, Bool[]))
+default_family(t::Target) = configured_family(t, default_family(t.coupled))
+default_family(model::NamedTuple) = configured_family(model, default_family(get(model, :coupled, Bool[])))
 default_family(coupled::AbstractVector{Bool}) = any(coupled) ? FewChartFamily() : EffectChartFamily()
 
 """

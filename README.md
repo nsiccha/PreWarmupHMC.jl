@@ -108,6 +108,24 @@ the caller.
 
 ## The warm-up
 
+For a coupled cell whose conditional centre bends with the shared parameters, declare named model quantities:
+
+```julia
+cells = (effects = (location = 0.0, log_scale = :effect_log_scale, target = 0.0,
+                    coupled = true, centre_features = (:curve, :interaction)),)
+```
+
+Each feature is scalar or has its cell's effect-vector shape. It may read data and shared parameters, but no
+transformed effect. The sampler learns its coefficient; the model graph supplies the value and derivative.
+Declare products explicitly as model quantities. Omitting `centre_features` keeps the linear centre.
+
+The resumable warm-up fits chart candidates without the newest segment, then compares them on that segment.
+It also checks changes in shared positions and gradients, with independent chains as the units of uncertainty.
+Material movement resets its plateau clock. This learning diagnostic does not establish posterior convergence:
+the retained stream still has to meet its ESS and R-hat thresholds. A chart stays frozen throughout that stream.
+Checking shared-coordinate stability needs at least two contributing chains; an explicit learning cap still
+ends learning without claiming it settled.
+
 ```julia
 using ReactiveKernelMethods
 

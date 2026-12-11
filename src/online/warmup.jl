@@ -121,7 +121,7 @@ of the segment's chains in the bulk when a chart was taken in it (else `nothing`
 """
 function online_end(E::OnlineEnd, transitions::Integer, most::Bool, loss)
     E.in_since = most ? something(E.in_since, Int(transitions)) : nothing
-    clean = loss !== nothing && E.in_since !== nothing
+    clean = loss !== nothing && E.in_since !== nothing && isfinite(loss)
     if E.in_since === nothing
         empty!(E.recent)
         E.mark = E.since = nothing

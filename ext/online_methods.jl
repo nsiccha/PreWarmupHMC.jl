@@ -952,7 +952,33 @@ function online_bindings(t::Target)
         end
         OUT
     end
-    (; density, prior, pullback, prior_rows, pullback_rows)
+    F = PreWarmupHMC.centre_width(t)
+    function features(q, data)
+        out = zeros(J, F)
+        F == 0 || t.centres.values!(out, q)
+        out
+    end
+    function feature_pullback(q, c, data)
+        out = zeros(d)
+        F == 0 || t.centres.pullback!(out, q, c)
+        out
+    end
+    function feature_rows(X, data)
+        out = zeros(size(X, 1), J * F)
+        for b in 1:size(X, 1)
+            out[b, :] .= vec(features(X[b, :], data))
+        end
+        out
+    end
+    function feature_pullback_rows(X, C, data)
+        out = zeros(size(X))
+        for b in 1:size(X, 1)
+            out[b, :] .= feature_pullback(X[b, :], reshape(C[b, :], J, F), data)
+        end
+        out
+    end
+    (; density, prior, pullback, prior_rows, pullback_rows, features, feature_rows,
+       feature_pullback, feature_pullback_rows)
 end
 
 """
@@ -1053,7 +1079,7 @@ end
                          flat_tol) = begin
     next_in_since = ifelse(most, ifelse(in_since >= 0.0, in_since, transitions), -1.0)
     watching = next_in_since >= 0.0
-    clean = taken & watching
+    clean = taken & watching & isfinite(loss)
     next_ring = online_ring_push(ring, loss, clean)
     next_losses = ifelse(watching, losses + ifelse(clean, 1.0, 0.0), 0.0)
     smooth = online_median(next_ring)

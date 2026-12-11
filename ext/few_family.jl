@@ -18,24 +18,66 @@
 using PreWarmupHMC: FewChartFamily
 using ReactiveKernels: random_fold, random_normal
 
+@kernel few_empty_features(q, data) = begin
+    out = zeros(0, 0)
+end
+@kernel few_empty_feature_rows(X, data) = begin
+    out = zeros(size(X, 1), 0)
+end
+@kernel few_empty_feature_pullback(q, C, data) = begin
+    out = zeros(length(q))
+end
+@kernel few_empty_feature_pullback_rows(X, C, data) = begin
+    out = zeros(size(X, 1), size(X, 2))
+end
+
+function few_feature_kernels(t, model, has_data)
+    roles = (:features, :feature_rows, :feature_pullback, :feature_pullback_rows)
+    have = ((:q, :data), (:X, :data), (:q, :C, :data), (:X, :C, :data))
+    defaults = (few_empty_features, few_empty_feature_rows, few_empty_feature_pullback, few_empty_feature_pullback_rows)
+    if PreWarmupHMC.centre_width(t) > 0
+        all(r -> hasproperty(model, r), roles) || throw(ArgumentError(
+            "a model with centre features must provide their value and pullback kernels"))
+    end
+    NamedTuple{roles}(Tuple(hasproperty(model, role) ? adapt_data_kernel(getproperty(model, role), h, has_data, role) :
+        PureKernel(k; have = h, want = :out) for (role, h, k) in zip(roles, have, defaults)))
+end
+
 few_family_directions(t::Target, family::FewChartFamily) = min(Int(family.directions), length(t.effects))
 few_control_length(J, K, p) = 1 + 2 * J + J * K + J * p + p + p * p
+few_control_length(J, K, p, F) = few_control_length(J, K, p) + (F == 0 ? 0 : 2 + J * F)
 
 # ---------------------------------------------------------------- the control
 
 # The number of directions a control holds, from its length.
-@traceable few_directions_of(control, J, p) = div(length(control) - 1 - 2 * J - J * p - p - p * p, J)
+@traceable few_header(control) = control[2] == -1.0 ? 2 : 0
+@traceable function few_width_of(control, J, p)
+    width = 0
+    if few_header(control) == 2
+        v = control[3]
+        limit = div(length(control) - 3 - 2 * J - J * p - p - p * p, J)
+        if isfinite(v) & (v >= 1.0) & (v <= limit)
+            width = Int(floor(v))
+        end
+    end
+    width
+end
+@traceable few_directions_of(control, J, p) =
+    div(length(control) - 1 - few_header(control) - 2 * J - J * p - p - p * p, J) - few_width_of(control, J, p)
 
-@traceable function few_control_unpack(control, J, K, p)
+@traceable function few_control_unpack_features(control, J, K, p, F)
     dl, e, m = zeros(J), zeros(J), zeros(p)
     UF, B, Lp = zeros(J, K), zeros(J, p), zeros(p, p)
-    o_UF = 1 + J
+    H = F == 0 ? 0 : 2
+    DF = zeros(J, F)
+    o_UF = 1 + H + J
     o_e = o_UF + J * K
     o_B = o_e + J
-    o_m = o_B + J * p
+    o_D = o_B + J * p
+    o_m = o_D + J * F
     o_L = o_m + p
     for j in 1:J
-        dl[j] = control[1 + j]
+        dl[j] = control[1 + H + j]
         e[j] = control[o_e + j]
     end
     for k in 1:K
@@ -52,23 +94,39 @@ few_control_length(J, K, p) = 1 + 2 * J + J * K + J * p + p + p * p
             Lp[l, k] = control[o_L + (k - 1) * p + l]
         end
     end
-    (dl, UF, e, B, m, Lp)
+    for k in 1:F
+        for j in 1:J
+            DF[j, k] = control[o_D + (k - 1) * J + j]
+        end
+    end
+    (dl, UF, e, B, m, Lp, DF)
+end
+
+@traceable function few_control_unpack(control, J, K, p)
+    few_control_unpack_features(control, J, K, p, few_width_of(control, J, p))
 end
 
 # A chart's control (flag 1) of the length of `control`.
-@traceable function few_control_pack(control, dl, UF, e, B, m, Lp)
+@traceable function few_control_pack_features(control, dl, UF, e, B, m, Lp, DF)
     J = length(dl)
     K = size(UF, 2)
     p = length(m)
+    F = size(DF, 2)
+    H = F == 0 ? 0 : 2
     out = copy(control)
-    o_UF = 1 + J
+    o_UF = 1 + H + J
     o_e = o_UF + J * K
     o_B = o_e + J
-    o_m = o_B + J * p
+    o_D = o_B + J * p
+    o_m = o_D + J * F
     o_L = o_m + p
     out[1] = 1.0
+    if F > 0
+        out[2] = -1.0
+        out[3] = 1.0 * F
+    end
     for j in 1:J
-        out[1 + j] = dl[j]
+        out[1 + H + j] = dl[j]
         out[o_e + j] = e[j]
     end
     for k in 1:K
@@ -85,34 +143,74 @@ end
             out[o_L + (k - 1) * p + l] = Lp[l, k]
         end
     end
+    for k in 1:F
+        for j in 1:J
+            out[o_D + (k - 1) * J + j] = DF[j, k]
+        end
+    end
     out
+end
+
+@traceable function few_control_pack(control, dl, UF, e, B, m, Lp)
+    few_control_pack_features(control, dl, UF, e, B, m, Lp, zeros(length(e), 0))
 end
 
 # A usable chart: non-zero flag, every number finite, the diagonal of the curvature non-negative (so that every
 # 1 + s^2 dl is positive) and a positive diagonal of `Lp`.
 @traceable function few_control_valid(control, J, p)
-    K = few_directions_of(control, J, p)
-    ok = isfinite(control[1]) & (control[1] != 0.0)
-    for i in 2:length(control)
-        ok = ok & isfinite(control[i])
-    end
-    for j in 1:J
-        ok = ok & (control[1 + j] >= 0.0)
-    end
-    o_L = 1 + 2 * J + J * K + J * p + p
-    for k in 1:p
-        ok = ok & (control[o_L + (k - 1) * p + k] > 0.0)
-    end
-    ok
+    few_control_valid_features(control, J, p, few_width_of(control, J, p))
 end
 
 # The few chart's record: its numbers from `control` and where the effects and the shared values are, and the runtime
 # data (what the frame point and the maps below take).
 @traceable function few_record(control, effects, shared, form, data)
+    few_record_features(control, effects, shared, form, data, 0)
+end
+
+@traceable function few_record_features(control, effects, shared, form, data, F)
     J = length(effects)
     p = length(shared)
-    c = few_control_unpack(control, J, few_directions_of(control, J, p), p)
-    (; dl = c[1], UF = c[2], e = c[3], B = c[4], cm = c[5], cL = c[6], effects, shared, form, data)
+    H = F == 0 ? 0 : 2
+    K = div(length(control) - 1 - H - 2*J - J*p - J*F - p - p*p, J)
+    c = few_control_unpack_features(control, J, K, p, F)
+    (; dl = c[1], UF = c[2], e = c[3], B = c[4], cm = c[5], cL = c[6], DF = c[7], effects, shared, form, data)
+end
+
+# The declared number of feature slots is model structure. Keeping it in the
+# binding (rather than reading a changing control value as an array size)
+# lets JAX retain fixed shapes through every chart update.
+const FEW_RECORDS = Dict{Int,Any}()
+function few_record_for_width(F)
+    F == 0 && return few_record
+    get!(FEW_RECORDS, F) do
+        name = gensym(:few_record_features)
+        Core.eval(@__MODULE__, :(ReactiveKernels.@traceable function $name(control, effects, shared, form, data)
+            few_record_features(control, effects, shared, form, data, $F)
+        end))
+        getfield(@__MODULE__, name)
+    end
+end
+
+@traceable function few_control_valid_features(control, J, p, F)
+    H = F == 0 ? 0 : 2
+    K = div(length(control) - 1 - H - 2*J - J*p - J*F - p - p*p, J)
+    ok = isfinite(control[1]) & (control[1] != 0.0)
+    ok = ok & (K >= 0) & (K <= J) &
+         (length(control) == 1 + H + 2*J + J*K + J*p + J*F + p + p*p)
+    if F > 0
+        ok = ok & (control[2] == -1.0) & (control[3] == F)
+    end
+    for i in 2:length(control)
+        ok = ok & isfinite(control[i])
+    end
+    for j in 1:J
+        ok = ok & (control[1 + H + j] >= 0.0)
+    end
+    o_L = 1 + H + 2*J + J*K + J*p + J*F + p
+    for k in 1:p
+        ok = ok & (control[o_L + (k - 1)*p + k] > 0.0)
+    end
+    ok
 end
 
 # The range finder's random matrix for J effects and n columns: standard normals from a fixed counter-based key.
@@ -153,13 +251,14 @@ end
 # Per row, from frame positions `RR` (chart positions `Q`) and the chart's gradient `GQ`: the model point `X`, the
 # model's gradient in the effects `GXE` (closed form, above; zero elsewhere), the prior's cotangents `CMU`, `CLS`
 # (and `CL`, zero) for its pullback, the part through the effects' location `CT`, and the log volume.
-@traceable function few_model_rows_parts(Q, GQ, MU, LS, dl, UF, e, B, cL, effects, shared, form)
+@traceable function few_model_rows_parts(Q, GQ, MU, LS, F, dl, UF, e, B, DF, cL, effects, shared, form)
     N = size(Q, 1)
     d = size(Q, 2)
     J = length(effects)
     p = length(shared)
     X, GXE = zeros(N, d), zeros(N, d)
     CMU, CLS, CT, CL, LOGVOL = zeros(N, J), zeros(N, J), zeros(N, p), zeros(N), zeros(N)
+    CF = zeros(N, J * size(DF, 2))
     for b in 1:N
         q = few_row(Q, b)
         mu, ls, gqe = few_row(MU, b), few_row(LS, b), zeros(J)
@@ -168,7 +267,7 @@ end
         end
         theta = online_theta(q, shared)
         sf = few_scales(ls, form)
-        parts = few_parts(sf[1], theta, dl, UF, e, B)
+        parts = few_parts(sf[1], theta, dl, UF, few_feature_location(e, DF, few_feature_row(F, b, J)), B)
         way = few_to_model(q, mu, sf[2], form, parts[8], parts[3], parts[4], parts[5], effects)
         back = few_mul(parts[4], online_forward(few_plus_identity(parts[5]), few_tmul(parts[4], gqe)))
         gx = zeros(d)
@@ -189,8 +288,13 @@ end
             CT[b, k] = cot[4][k]
         end
         LOGVOL[b] = few_log_volume(ls, form, parts[2], parts[5], cL)
+        for k in 1:size(DF, 2)
+            for j in 1:J
+                CF[b, (k - 1) * J + j] = cot[5][j] * DF[j, k]
+            end
+        end
     end
-    (X, GXE, CMU, CLS, CT, CL, LOGVOL)
+    (X, GXE, CMU, CLS, CT, CL, LOGVOL, CF)
 end
 
 # The model's gradient per row: the effects' from `GXE`; the shared values' the chart's less the prior's pullback and
@@ -212,19 +316,20 @@ end
 # Per row, from model points `X` with the model's gradients `GX`: the frame position `R`, the chart's gradient in the
 # effects (`GQ`, the model's elsewhere until the shared values are completed), the prior's cotangents and the part
 # through the effects' location, and the log volume.
-@traceable function few_frame_rows_parts(X, GX, MU, LS, dl, UF, e, B, cm, cL, effects, shared, form)
+@traceable function few_frame_rows_parts(X, GX, MU, LS, F, dl, UF, e, B, DF, cm, cL, effects, shared, form)
     N = size(X, 1)
     d = size(X, 2)
     J = length(effects)
     p = length(shared)
     R, GQ = zeros(N, d), copy(GX)
     CMU, CLS, CT, CL, LOGVOL = zeros(N, J), zeros(N, J), zeros(N, p), zeros(N), zeros(N)
+    CF = zeros(N, J * size(DF, 2))
     for b in 1:N
         x, gx = few_row(X, b), few_row(GX, b)
         mu, ls = few_row(MU, b), few_row(LS, b)
         theta = online_theta(x, shared)
         sf = few_scales(ls, form)
-        parts = few_parts(sf[1], theta, dl, UF, e, B)
+        parts = few_parts(sf[1], theta, dl, UF, few_feature_location(e, DF, few_feature_row(F, b, J)), B)
         q = few_from_model(x, mu, sf[2], form, parts[8], parts[2], parts[4], parts[5], effects)
         way = few_to_model(q, mu, sf[2], form, parts[8], parts[3], parts[4], parts[5], effects)
         cot = few_cotangents(gx, mu, sf[1], sf[2], form, dl, UF, B, parts[1], parts[2], parts[3], parts[4], parts[5],
@@ -242,8 +347,13 @@ end
             CT[b, k] = cot[4][k]
         end
         LOGVOL[b] = few_log_volume(ls, form, parts[2], parts[5], cL)
+        for k in 1:size(DF, 2)
+            for j in 1:J
+                CF[b, (k - 1) * J + j] = cot[5][j] * DF[j, k]
+            end
+        end
     end
-    (R, GQ, CMU, CLS, CT, CL, LOGVOL)
+    (R, GQ, CMU, CLS, CT, CL, LOGVOL, CF)
 end
 
 # The frame density's gradient per row: the chart's gradient completed in the shared values (the model's, the prior's
@@ -265,12 +375,13 @@ end
 end
 
 # Per row the model point of chart position `Q`.
-@traceable function few_model_points_rows(Q, MU, LS, dl, UF, e, B, effects, shared, form)
+@traceable function few_model_points_rows(Q, MU, LS, F, dl, UF, e, B, DF, effects, shared, form)
     X = copy(Q)
     for b in 1:size(Q, 1)
         q, mu, ls = few_row(Q, b), few_row(MU, b), few_row(LS, b)
         sf = few_scales(ls, form)
-        parts = few_parts(sf[1], online_theta(q, shared), dl, UF, e, B)
+        ef = few_feature_location(e, DF, few_feature_row(F, b, length(effects)))
+        parts = few_parts(sf[1], online_theta(q, shared), dl, UF, ef, B)
         x = few_to_model(q, mu, sf[2], form, parts[8], parts[3], parts[4], parts[5], effects)[1]
         for i in 1:length(x)
             X[b, i] = x[i]
@@ -280,13 +391,14 @@ end
 end
 
 # Per row the frame position of model point `X`, and the log volume there.
-@traceable function few_frame_positions_rows(X, MU, LS, dl, UF, e, B, cm, cL, effects, shared, form)
+@traceable function few_frame_positions_rows(X, MU, LS, F, dl, UF, e, B, DF, cm, cL, effects, shared, form)
     R = copy(X)
     LOGVOL = zeros(size(X, 1))
     for b in 1:size(X, 1)
         x, mu, ls = few_row(X, b), few_row(MU, b), few_row(LS, b)
         sf = few_scales(ls, form)
-        parts = few_parts(sf[1], online_theta(x, shared), dl, UF, e, B)
+        ef = few_feature_location(e, DF, few_feature_row(F, b, length(effects)))
+        parts = few_parts(sf[1], online_theta(x, shared), dl, UF, ef, B)
         r = few_whiten(few_from_model(x, mu, sf[2], form, parts[8], parts[2], parts[4], parts[5], effects), cm, cL,
                        shared)
         for i in 1:length(r)
@@ -319,67 +431,80 @@ end
 
 # ---------------------------------------------------------------- the maps as methods
 
-@kernel few_model_rows_point(RR, GR, FR, dl, UF, e, B, cm, cL, effects, shared, form, data, prior_rows,
-                             pullback_rows) = begin
+@kernel few_model_rows_point(RR, GR, FR, dl, UF, e, B, DF, cm, cL, effects, shared, form, data, prior_rows,
+                             pullback_rows, feature_rows, feature_pullback_rows) = begin
     Q = online_unwhiten_rows(RR, cm, cL, shared)
     pr = prior_rows(Q, data)
     GQ = online_chart_gradient_rows(GR, cL, shared)
-    parts = few_model_rows_parts(Q, GQ, pr[1], pr[2], dl, UF, e, B, cL, effects, shared, form)
+    feature_values = feature_rows(Q, data)
+    parts = few_model_rows_parts(Q, GQ, pr[1], pr[2], feature_values, dl, UF, e, B, DF, cL, effects, shared, form)
     X = parts[1]
     pulled = pullback_rows(Q, parts[3], parts[4], parts[6], data)
-    GX = few_model_gradient_rows(GQ, parts[2], pulled, parts[5], effects, shared)
+    feature_pulled = feature_pullback_rows(Q, parts[8], data)
+    GX = few_model_gradient_rows(GQ, parts[2], pulled .+ feature_pulled, parts[5], effects, shared)
     LP = FR .- parts[7]
 end
 
-@kernel few_frame_rows_point(X, GX, LP, dl, UF, e, B, cm, cL, effects, shared, form, data, prior_rows,
-                             pullback_rows) = begin
+@kernel few_frame_rows_point(X, GX, LP, dl, UF, e, B, DF, cm, cL, effects, shared, form, data, prior_rows,
+                             pullback_rows, feature_rows, feature_pullback_rows) = begin
     pr = prior_rows(X, data)
-    parts = few_frame_rows_parts(X, GX, pr[1], pr[2], dl, UF, e, B, cm, cL, effects, shared, form)
+    feature_values = feature_rows(X, data)
+    parts = few_frame_rows_parts(X, GX, pr[1], pr[2], feature_values, dl, UF, e, B, DF, cm, cL, effects, shared, form)
     R = parts[1]
     pulled = pullback_rows(X, parts[3], parts[4], parts[6], data)
-    G = few_frame_gradient_rows(parts[2], pulled, parts[5], cL, shared)
+    feature_pulled = feature_pullback_rows(X, parts[8], data)
+    G = few_frame_gradient_rows(parts[2], pulled .+ feature_pulled, parts[5], cL, shared)
     F = LP .+ parts[7]
 end
 
-@kernel few_model_points_point(RR, dl, UF, e, B, cm, cL, effects, shared, form, data, prior_rows) = begin
+@kernel few_model_points_point(RR, dl, UF, e, B, DF, cm, cL, effects, shared, form, data, prior_rows, feature_rows) = begin
     Q = online_unwhiten_rows(RR, cm, cL, shared)
     pr = prior_rows(Q, data)
-    X = few_model_points_rows(Q, pr[1], pr[2], dl, UF, e, B, effects, shared, form)
+    feature_values = feature_rows(Q, data)
+    X = few_model_points_rows(Q, pr[1], pr[2], feature_values, dl, UF, e, B, DF, effects, shared, form)
 end
 
 # The chart sits if every row goes into its frame and back (the prior evaluated again at the shared values coming
 # back).
-@kernel few_sits_point(X, dl, UF, e, B, cm, cL, effects, shared, form, data, prior_rows) = begin
+@kernel few_sits_point(X, dl, UF, e, B, DF, cm, cL, effects, shared, form, data, prior_rows, feature_rows) = begin
     pr = prior_rows(X, data)
-    into = few_frame_positions_rows(X, pr[1], pr[2], dl, UF, e, B, cm, cL, effects, shared, form)
+    feature_values = feature_rows(X, data)
+    into = few_frame_positions_rows(X, pr[1], pr[2], feature_values, dl, UF, e, B, DF, cm, cL, effects, shared, form)
     R = into[1]
     Q = online_unwhiten_rows(R, cm, cL, shared)
     pr2 = prior_rows(Q, data)
-    BACK = few_model_points_rows(Q, pr2[1], pr2[2], dl, UF, e, B, effects, shared, form)
+    feature_values2 = feature_rows(Q, data)
+    BACK = few_model_points_rows(Q, pr2[1], pr2[2], feature_values2, dl, UF, e, B, DF, effects, shared, form)
     sits = few_round_trip(X, R, BACK, into[2], 1e-5)
 end
 
 # One map (`kind`) of the few chart with K directions compiled for `N` points.
 function few_map_method(t::Target, bindings, kind::Symbol, N::Int, K::Int, data::NamedTuple = NamedTuple())
     J, p, d = length(t.effects), length(t.shared), dimension(t)
+    nf = PreWarmupHMC.centre_width(t)
     effects, shared, form = collect(Int, t.effects), collect(Int, t.shared), collect(Float64, t.form)
-    chart = (; dl = zeros(J), UF = zeros(J, K), e = zeros(J), B = zeros(J, p), cm = zeros(p),
+    chart = (; dl = zeros(J), UF = zeros(J, K), e = zeros(J), B = zeros(J, p), DF = zeros(J, nf), cm = zeros(p),
                cL = Matrix{Float64}(I, p, p))
     M, NJ, Np, v = zeros(N, d), zeros(N, J), zeros(N, p), zeros(N)
     pr = (NJ, NJ, v)
-    parts = (M, M, NJ, NJ, Np, v, v)
-    rowbind = (; prior_rows = bindings.prior_rows, pullback_rows = bindings.pullback_rows)
-    priorbind = (; prior_rows = bindings.prior_rows)
+    feature_values = zeros(N, J * nf)
+    feature_pulled = M
+    parts = (M, M, NJ, NJ, Np, v, v, feature_values)
+    rowbind = (; prior_rows = bindings.prior_rows, pullback_rows = bindings.pullback_rows,
+                feature_rows = bindings.feature_rows, feature_pullback_rows = bindings.feature_pullback_rows)
+    priorbind = (; prior_rows = bindings.prior_rows, feature_rows = bindings.feature_rows)
     make(kernel, inputs, b, hints) = compile_state_transition(kernel, online_evaluate!, inputs; bindings = b, hints,
                                                               outputs = MAPS_OUTPUTS[kind])
     kind === :model_rows ? make(few_model_rows_point, (; RR = M, GR = M, FR = v, chart..., effects, shared, form, data),
-                                rowbind, (; Q = M, pr, GQ = M, parts, X = M, pulled = M, GX = M, LP = v)) :
+                                rowbind, (; Q = M, pr, GQ = M, parts, X = M, pulled = M, feature_values, feature_pulled,
+                                            GX = M, LP = v)) :
     kind === :frame_rows ? make(few_frame_rows_point, (; X = M, GX = M, LP = v, chart..., effects, shared, form, data),
-                                rowbind, (; pr, parts, R = M, pulled = M, G = M, F = v)) :
+                                rowbind, (; pr, parts, R = M, pulled = M, feature_values, feature_pulled, G = M, F = v)) :
     kind === :sits ? make(few_sits_point, (; X = M, chart..., effects, shared, form, data), priorbind,
-                          (; pr, into = (M, v), R = M, Q = M, pr2 = pr, BACK = M, sits = false)) :
+                          (; pr, into = (M, v), R = M, Q = M, pr2 = pr, feature_values, feature_values2 = feature_values,
+                             BACK = M, sits = false)) :
     kind === :model_points ? make(few_model_points_point, (; RR = M, chart..., effects, shared, form, data), priorbind,
-                                  (; Q = M, pr, X = M)) :
+                                  (; Q = M, pr, feature_values, X = M)) :
     throw(ArgumentError("no map $kind"))
 end
 
@@ -387,17 +512,24 @@ end
 
 # The few chart's rule (online_family.jl), with K = min(directions, J): its control all zero but `Lp = I`, and a refit
 # once the draws held are at least twice the regressors, 1 + p + K.
-@traceable function few_chart_sizes(J, p, directions)
+@traceable function few_chart_feature_sizes(J, p, directions, F)
     K = min(directions, J)
-    (online_identity_control(1 + 2 * J + J * K + J * p + p, p), 2 * (1 + p + K))
+    H = F == 0 ? 0 : 2
+    control = online_identity_control(1 + H + 2 * J + J * K + J * p + J * F + p, p)
+    if F > 0
+        control[2] = -1.0
+        control[3] = 1.0 * F
+    end
+    (control, 2 * (1 + p + F + K))
 end
-online_chart_rule(family::FewChartFamily) = (few_chart_sizes, (Int(family.directions),))
+@traceable few_chart_sizes(J, p, directions) = few_chart_feature_sizes(J, p, directions, 0)
+online_chart_rule(family::FewChartFamily) = (few_chart_feature_sizes, (family.directions, family.centre_width))
 
 few_chart_of(control, J, K, p) = FewChart(few_control_unpack(control, J, K, p)...)
 
 function online_frame_function(t::Target, family::FewChartFamily)
     J, p, d, K = length(t.effects), length(t.shared), dimension(t), few_family_directions(t, family)
-    m = few_methods(t; directions = K, rows = 2 * (1 + p + K))
+    m = few_methods(t; directions = K, rows = 2 * (1 + p + PreWarmupHMC.centre_width(t) + K))
     function frame(control, r)
         if control[1] == 0
             g = zeros(d)
@@ -412,25 +544,26 @@ end
 function online_chart_bindings(t::Target, family::FewChartFamily; rows::Integer, settings::OnlineSettings,
                                data::NamedTuple = NamedTuple(), bindings = online_bindings(t))
     J, p, K = length(t.effects), length(t.shared), few_family_directions(t, family)
+    nf = PreWarmupHMC.centre_width(t)
     methods = few_methods(t; directions = K, rows, data)
     omega = few_omega(J, min(K + 8, J))
     prepared = Dict{Tuple{Symbol,Int},Any}()
     map_of(kind, N) = get!(() -> prepare_with_data(few_map_method(t, bindings, kind, Int(N), K, data)), prepared,
                            (kind, Int(N)))
     chart(fc) = (c = few_control_unpack(fc.control, J, K, p); (; dl = c[1], UF = c[2], e = c[3], B = c[4], cm = c[5],
-                                                                  cL = c[6], data = fc.data))
+                                                                  cL = c[6], DF = c[7], data = fc.data))
     model_rows(RR, GR, FR, fc) = tuple_of(transition!(map_of(:model_rows, size(RR, 1)); RR, GR, FR, chart(fc)...),
                                           MAPS_OUTPUTS.model_rows)
     frame_rows(X, GX, LP, fc) = tuple_of(transition!(map_of(:frame_rows, size(X, 1)); X, GX, LP, chart(fc)...),
                                          MAPS_OUTPUTS.frame_rows)
-    sits(X, fc) = few_control_valid(fc.control, J, p) &&
+    sits(X, fc) = few_control_valid_features(fc.control, J, p, nf) &&
                   outputs_of(transition!(map_of(:sits, size(X, 1)); X, chart(fc)...), MAPS_OUTPUTS.sits)
     model_points(RR, fc) = outputs_of(transition!(map_of(:model_points, size(RR, 1)); RR, chart(fc)...),
                                       MAPS_OUTPUTS.model_points)
     # `levels` is the effects chart's setting: the few chart's refit has no zoom search to read it
     function refit(X, GX, w, levels, fc)
         out = transition!(methods.refit_prepared; X, GX, w, omega, data = fc.data)
-        (few_control_pack(fc.control, out.dl, out.UF, out.e, out.B, out.m, out.Lp), few_refit_trace(out.ec))
+        (few_control_pack_features(fc.control, out.dl, out.UF, out.e, out.B, out.m, out.Lp, out.DF), few_refit_trace(out.ec))
     end
     (; model_rows, frame_rows, sits, model_points, refit)
 end
@@ -443,30 +576,34 @@ end
 function online_closed_chart_bindings(t::Target, family::FewChartFamily, model; rows::Integer, settings::OnlineSettings,
                                       data::NamedTuple = NamedTuple())
     J, K = length(t.effects), few_family_directions(t, family)
+    nf = PreWarmupHMC.centre_width(t)
+    record = few_record_for_width(nf)
     effects, shared, form = collect(Int, t.effects), collect(Int, t.shared), collect(Float64, t.form)
     native = online_bindings(t)
     methods = few_methods(t; directions = K, rows, data, prepare = false)
-    frame_bindings = (; prior = model.prior, density = model.density, pullback = model.pullback)
-    row_bindings = (; prior_rows = model.prior_rows, pullback_rows = model.pullback_rows)
-    prior_binding = (; prior_rows = model.prior_rows)
+    frame_bindings = (; prior = model.prior, density = model.density, pullback = model.pullback,
+                       features = model.features, feature_pullback = model.feature_pullback)
+    row_bindings = (; prior_rows = model.prior_rows, pullback_rows = model.pullback_rows,
+                     feature_rows = model.feature_rows, feature_pullback_rows = model.feature_pullback_rows)
+    prior_binding = (; prior_rows = model.prior_rows, feature_rows = model.feature_rows)
     method(kind) = few_map_method(t, native, kind, Int(rows), K, data)
     n = min(K + 8, J)
-    refit = chart_closed(methods.refit, row_bindings, (:X, :GX, :w, :levels), FEW_REFIT_OUTPUTS; record = few_record,
+    refit = chart_closed(methods.refit, row_bindings, (:X, :GX, :w, :levels), FEW_REFIT_OUTPUTS; record,
                          ignore = (:levels,), rename = (; oUF = :UF),
                          lets = (:omega => :(few_omega(length(fc.effects), $n)),),
-                         finish = (:out_control => :(few_control_pack(fc.control, res.dl, res.UF, res.e, res.B, res.m,
-                                                                      res.Lp)),
+                         finish = (:out_control => :(few_control_pack_features(fc.control, res.dl, res.UF, res.e, res.B, res.m,
+                                                                      res.Lp, res.DF)),
                                    :out_numbers => :(few_refit_trace(res.ec))))
-    (; record = few_record(online_default_control(t, family), effects, shared, form, data),
-       unpack = few_record,
+    (; record = Base.invokelatest(record, online_default_control(t, family), effects, shared, form, data),
+       unpack = record,
        vg_frame = closed_frame_target(methods.frame, frame_bindings),
        model_rows = chart_closed(method(:model_rows), row_bindings, (:RR, :GR, :FR), MAPS_OUTPUTS.model_rows;
-                                 record = few_record),
+                                 record),
        frame_rows = chart_closed(method(:frame_rows), row_bindings, (:X, :GX, :LP), MAPS_OUTPUTS.frame_rows;
-                                 record = few_record),
-       sits = chart_closed(method(:sits), prior_binding, (:X,), MAPS_OUTPUTS.sits; record = few_record,
-                           valid = :(few_control_valid(fc.control, length(fc.effects), length(fc.shared)))),
+                                 record),
+       sits = chart_closed(method(:sits), prior_binding, (:X,), MAPS_OUTPUTS.sits; record,
+                           valid = :(few_control_valid_features(fc.control, length(fc.effects), length(fc.shared), $nf))),
        model_points = chart_closed(method(:model_points), prior_binding, (:RR,), MAPS_OUTPUTS.model_points;
-                                   record = few_record),
+                                   record),
        refit)
 end

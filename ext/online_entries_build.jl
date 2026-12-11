@@ -200,7 +200,7 @@ function online_state_exemplar(d, C, J, p, N, F, L, K)
     z, i, b, M = zeros(C), zeros(Int, C), fill(false, C), zeros(d, C)
     (; phase = 0, R = M, F = z, G = M, X = M, LP = z, GX = M, log_step = z, next_t = i, control = zeros(L),
        next_control = zeros(L), WX = zeros(N, d), WGX = zeros(N, d), WS = zeros(N), WLP = zeros(N), wnext = 0,
-       wfilled = 0, lp_now = fill(-Inf, C), in_since = -1.0, ring = zeros(F), losses = 0.0, mark = 0.0, since = -1.0,
+       wfilled = 0, lp_now = fill(-Inf, C), learning_reference = zeros(C, 4 * p + 1), in_since = -1.0, ring = zeros(F), losses = 0.0, mark = 0.0, since = -1.0,
        learned = false, transitions = 0, segments = 0, learned_at = 0, n_nuts = 0, n_first_step = 0,
        n_model_evaluations = 0, n_divergent = 0, n_kept_nuts = 0, step = z, pool_count = 0.0, metric_since = 0.0,
        step_count = 0.0, step_weight = 0.0, inverse_step = 0.0, pool_log_step = 0.0, step_lag = 0.0, step_since = 0.0,
@@ -281,10 +281,12 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc)
         pushed = (zeros(N, d), zeros(N, d), zeros(N), zeros(N), 0, 0, bn), use = bn, evidence = true,
         book = (0.0, bC, bC, false, 0.0, zeros(N), zeros(C)), arrived = bC, inside = bC, most = false, first_in = 0.0,
         w = zeros(N), next_log_step = zeros(C), watched = bn, learn_edge = 0.0,
-        row = zeros(length(ONLINE_TRACE_FIELDS)), taken = false,
+        row = zeros(length(ONLINE_TRACE_FIELDS)), taken = false, scored = false, train_w = zeros(N),
         found_anew = false, new_effect = 0.0, new_population = 0.0, previous = fc, fit = refitted,
         new_control = zeros(L), nfc = fc, XT = zeros(C, d),
         GXT = zeros(C, d), into = frame(C), fresh = frame(nC), losses_new = (0.0, 0.0), again = bC, searched = 0,
+        fresh_old = frame(nC), losses_old = (0.0, 0.0), candidate_loss = 0.0, previous_loss = 0.0,
+        moments = zeros(C, 4*p+1), stability = (false, false), shifted = false, stable_test = false,
         loss_now = 0.0, flat = 0.0, ending = (0.0, zeros(F), 0.0, 0.0, 0.0, false), learning_over = false,
         # begin!
         single = tapes(1, D), single_out = seg(1), new_PR = v, new_PF = 0.0, new_PG = v, new_Pacc = 0.0, new_Pn = 0,
@@ -337,7 +339,9 @@ online_group_out_exemplar(d, C, n, W) =
 function layout_only_target(model::NamedTuple)
     uncalled(args...) = error("layout-only target carries no native closures; pass closed bindings")
     Target(model.names, model.effects, model.form, uncalled, uncalled, uncalled;
-           coupled = get(model, :coupled, falses(length(model.effects))))
+           coupled = get(model, :coupled, falses(length(model.effects))),
+           centres = PreWarmupHMC.centre_width(model) == 0 ? nothing :
+               (; width = PreWarmupHMC.centre_width(model), values! = uncalled, pullback! = uncalled))
 end
 
 function PreWarmupHMC.online_entries(t::Target; chains::Integer, settings::OnlineSettings = PreWarmupHMC.default_settings(t; chains),
@@ -345,6 +349,7 @@ function PreWarmupHMC.online_entries(t::Target; chains::Integer, settings::Onlin
                                      family::ChartFamily = PreWarmupHMC.default_family(t), nuts = nothing,
                                      bindings = nothing, data::NamedTuple = NamedTuple(), layout = nothing,
                                      prepare::Bool = true, groups::Bool = false)
+    family = PreWarmupHMC.configured_family(t, family)
     settings.ending === :evidence || throw(ArgumentError("the entries run the warm-up with ending = :evidence"))
     settings.learn in (:bulk, :band) || throw(ArgumentError("settings.learn is $(repr(settings.learn)); :bulk or :band"))
     settings.ess > 0 || throw(ArgumentError("the stream ends when the bulk and tail ESS reach settings.ess > 0"))
@@ -718,11 +723,13 @@ without, its `effects` and `form`.
 """
 function PreWarmupHMC.online_entry_inputs(t::Target, settings::OnlineSettings; data::NamedTuple = NamedTuple(),
                                           family::ChartFamily = PreWarmupHMC.default_family(t))
+    family = PreWarmupHMC.configured_family(t, family)
     online_entry_inputs_of(online_inputs_record(t.effects, t.shared, t.form, family, settings), data)
 end
 function PreWarmupHMC.online_entry_inputs(model::NamedTuple, settings::OnlineSettings;
                                           data::NamedTuple = get(model, :data, NamedTuple()),
                                           family::ChartFamily = PreWarmupHMC.default_family(model))
+    family = PreWarmupHMC.configured_family(model, family)
     layout = get(model, :layout, nothing)
     if layout === nothing
         # online_rkppl_model leaves `layout` empty where a cell owns part of an entry that moves with the data
@@ -869,6 +876,7 @@ function PreWarmupHMC.online_closed_bindings(t::Target, model; chains::Integer,
                                              max_depth::Integer = settings.max_depth, rows::Integer = window_size(settings),
                                              family::ChartFamily = PreWarmupHMC.default_family(t),
                                              data::NamedTuple = get(model, :data, NamedTuple()))
+    family = PreWarmupHMC.configured_family(t, family)
     C, N, F = Int(chains), Int(rows), Int(settings.flat_segments)
     J, p, d = length(t.effects), length(t.shared), dimension(t)
     effects, shared, form = collect(Int, t.effects), collect(Int, t.shared), collect(Float64, t.form)
@@ -878,7 +886,7 @@ function PreWarmupHMC.online_closed_bindings(t::Target, model; chains::Integer,
     pullback = adapt_data_kernel(model.pullback, (:q, :cmu, :cls, :clambda, :data), has_data, :pullback)
     prior_rows = adapt_data_kernel(model.prior_rows, (:X, :data), has_data, :prior_rows)
     pullback_rows = adapt_data_kernel(model.pullback_rows, (:X, :CMU, :CLS, :CL, :data), has_data, :pullback_rows)
-    kernels = (; density, prior, pullback, prior_rows, pullback_rows)
+    kernels = (; density, prior, pullback, prior_rows, pullback_rows, few_feature_kernels(t, model, has_data)...)
     chart = online_closed_chart_bindings(t, family, kernels; rows = N, settings, data)
     steps = PreWarmupHMC.online_step_methods(d, C, N; settings, prepare = false)
     vg_model = hasproperty(model, :target) ? model.target : closed_model_target(density)

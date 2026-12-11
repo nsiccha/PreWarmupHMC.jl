@@ -84,8 +84,9 @@ function online_closed_chart_bindings end
 # A family's control of the model's own coordinates and the fewest rows its refit needs, by its rule.
 online_chart_sizes(family::ChartFamily, J, p) = (r = online_chart_rule(family); r[1](J, p, r[2]...))
 online_default_control(t::Target, family::ChartFamily) =
-    online_chart_sizes(family, length(t.effects), length(t.shared))[1]
-online_min_rows(t::Target, family::ChartFamily) = online_chart_sizes(family, length(t.effects), length(t.shared))[2]
+    online_chart_sizes(PreWarmupHMC.configured_family(t, family), length(t.effects), length(t.shared))[1]
+online_min_rows(t::Target, family::ChartFamily) =
+    online_chart_sizes(PreWarmupHMC.configured_family(t, family), length(t.effects), length(t.shared))[2]
 
 # A control of `o + p p` numbers, zero but for the identity in its last `p p` (a chart's factor of the shared values,
 # column by column, after the `o` numbers before it): every family's control of the model's own coordinates.

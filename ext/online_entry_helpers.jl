@@ -377,6 +377,99 @@ end
     (ifelse(n > 0, eff, NaN), ifelse(n > 0, sh, NaN))
 end
 
+# The newest segment is validation data, never part of its candidate's fit.
+@traceable function online_training_weights(w, stamps, now)
+    out = copy(w)
+    for b in 1:length(w)
+        out[b] = stamps[b] < now ? w[b] : 0.0
+    end
+    out
+end
+
+# A block's means and variances of shared positions and model gradients,
+# with one row per independently seeded chain. Serial draws inside a chain
+# are averaged, not counted as independent replicates.
+@traceable function online_learning_moments(X, GX, mask, shared, n, C)
+    p = length(shared)
+    out = zeros(C, 4 * p + 1)
+    for c in 1:C
+        count = 0.0
+        for b in (c - 1) * n + 1:c * n
+            if mask[b]
+                count = count + 1.0
+                for k in 1:p
+                    x, g = X[b, shared[k]], GX[b, shared[k]]
+                    dx = x - out[c, k]
+                    dg = g - out[c, p + k]
+                    out[c, k] = out[c, k] + dx / count
+                    out[c, p + k] = out[c, p + k] + dg / count
+                    out[c, 2 * p + k] = out[c, 2 * p + k] + dx * (x - out[c, k])
+                    out[c, 3 * p + k] = out[c, 3 * p + k] + dg * (g - out[c, p + k])
+                end
+            end
+        end
+        for k in 2*p+1:4*p
+            out[c, k] = out[c, k] / max(1.0, count)
+        end
+        out[c, 4 * p + 1] = count
+    end
+    out
+end
+
+# Compare to the last reference block, keeping it until exploration changes.
+# Paired chain differences estimate the uncertainty of a change. Spreads
+# around the common mean are compared as log ratios: raw second-moment
+# differences can hide even a large contraction behind their squared tails.
+# Bonferroni's 1% threshold covers positions, gradients, means and spreads.
+# This is an adaptation diagnostic, not a posterior convergence claim.
+@traceable function online_learning_shift(reference, current)
+    C = size(current, 1)
+    q = div(size(current, 2) - 1, 2)
+    paired = 0.0
+    new_chain = false
+    for c in 1:C
+        old_ok = reference[c, 2 * q + 1] > 0.0
+        new_ok = current[c, 2 * q + 1] > 0.0
+        paired = paired + ifelse(old_ok & new_ok, 1.0, 0.0)
+        new_chain = new_chain | (new_ok & !old_ok)
+    end
+    tested = (q == 0) | (paired >= 2.0)
+    shifted = new_chain
+    upper = 0.01 / (4.0 * max(1, q))
+    z = online_normal_quantile(1.0 - upper, upper)
+    # Small numbers of independent chains need a wider threshold than the
+    # normal limit. These are the first two Student-t quantile corrections.
+    df = max(1.0, paired - 1.0)
+    critical = z + (z^3 + z) / (4.0 * df) + (5.0 * z^5 + 16.0 * z^3 + 3.0 * z) / (96.0 * df * df)
+    for k in 1:q
+        anchor = 0.0
+        for c in 1:C
+            if (reference[c, 2*q+1] > 0.0) & (current[c, 2*q+1] > 0.0)
+                anchor = anchor + 0.5 * (reference[c, k] + current[c, k]) / max(1.0, paired)
+            end
+        end
+        for moment in 1:2
+            delta, squares = 0.0, 0.0
+            for c in 1:C
+                if (reference[c, 2*q+1] > 0.0) & (current[c, 2*q+1] > 0.0)
+                    a = current[c, k] - reference[c, k]
+                    before = reference[c, q+k] + (reference[c, k] - anchor)^2
+                    after = current[c, q+k] + (current[c, k] - anchor)^2
+                    v = moment == 1 ? a : log(max(after, 1e-300)) - log(max(before, 1e-300))
+                    delta = delta + v
+                    squares = squares + v * v
+                end
+            end
+            mean = delta / max(1.0, paired)
+            variance = max(0.0, squares - delta * mean) / df
+            floor = moment == 1 ? 1e-20 * (1.0 + anchor * anchor) : 1e-20
+            moved = !isfinite(mean) | (mean * mean > max(floor, critical * critical * variance / max(1.0, paired)))
+            shifted = shifted | (tested & moved)
+        end
+    end
+    (shifted, tested)
+end
+
 # Which chains count (`pooled_chains`): at least half the median number of kept draws, and 8; and the number each is
 # cut to, and the median number of kept draws.
 @traceable function online_counted(kept)
@@ -646,10 +739,12 @@ end
 end
 
 # The new chart's losses on the watched draws, and the end of learning's fields.
-@traceable function online_trace_end(trace, taken, new_effect, new_population, searched, learn_from, in_since, losses,
+# Fresh-segment losses are those of the selected chart, including the old
+# chart when a candidate was rejected. `chart_taken` remains the refit's flag.
+@traceable function online_trace_end(trace, scored, new_effect, new_population, searched, learn_from, in_since, losses,
                                      mark, since, learned)
     out = copy(trace)
-    if taken
+    if scored
         out[25] = new_effect
         out[26] = new_population
     end

@@ -353,7 +353,111 @@ end
         end
         ctheta[k] = t
     end
-    (gqe, cmu, cls, ctheta)
+    (gqe, cmu, cls, ctheta, cbar)
+end
+
+@traceable function few_feature_location(e, D, F)
+    out = copy(e)
+    for k in 1:size(D, 2)
+        for j in 1:length(e)
+            out[j] = out[j] + D[j, k] * F[j, k]
+        end
+    end
+    out
+end
+
+@traceable function few_feature_cotangents(cbar, D)
+    out = zeros(size(D, 1), size(D, 2))
+    for k in 1:size(D, 2)
+        for j in 1:size(D, 1)
+            out[j, k] = cbar[j] * D[j, k]
+        end
+    end
+    out
+end
+
+# A row of feature values/cotangents, stored with the effect index fastest.
+@traceable function few_feature_row(F, b, J)
+    n = div(size(F, 2), J)
+    out = zeros(J, n)
+    for k in 1:n
+        for j in 1:J
+            out[j, k] = F[b, (k - 1) * J + j]
+        end
+    end
+    out
+end
+
+# Cell-local basis regression. A tiny ridge on standardized slopes makes
+# redundant declared features and unused padding harmless. The intercept is
+# unpenalized. The solve uses the existing QR, with added ridge rows, without
+# squaring the condition number in normal equations.
+@traceable function few_basis_fit(T, F, Y, w)
+    N = size(T, 1)
+    J = size(Y, 2)
+    p = size(T, 2)
+    nf = div(size(F, 2), J)
+    q = p + nf
+    coef = zeros(q + 1, J)
+    W = 0.0
+    for b in 1:N
+        W = W + w[b]
+    end
+    for j in 1:J
+        centre, scale = zeros(q), zeros(q)
+        A, y = zeros(N + q, q + 1), zeros(N + q, 1)
+        for k in 1:q
+            c = 0.0
+            for b in 1:N
+                v = k <= p ? T[b, k] : F[b, (k - p - 1) * J + j]
+                c = c + w[b] * v
+            end
+            centre[k] = c / W
+            v2 = 0.0
+            for b in 1:N
+                v = k <= p ? T[b, k] : F[b, (k - p - 1) * J + j]
+                v2 = v2 + w[b] * (v - centre[k]) * (v - centre[k])
+            end
+            scale[k] = sqrt(max(v2 / W, 1e-24))
+            for b in 1:N
+                v = k <= p ? T[b, k] : F[b, (k - p - 1) * J + j]
+                A[b, k + 1] = sqrt(w[b]) * (v - centre[k]) / scale[k]
+            end
+            A[N + k, k + 1] = sqrt(1e-10 * W)
+        end
+        for b in 1:N
+            A[b, 1] = sqrt(w[b])
+            y[b, 1] = sqrt(w[b]) * Y[b, j]
+        end
+        fit = few_lstsq(A, y)
+        intercept = fit[1, 1]
+        for k in 1:q
+            coef[k + 1, j] = fit[k + 1, 1] / scale[k]
+            intercept = intercept - coef[k + 1, j] * centre[k]
+        end
+        coef[1, j] = intercept
+    end
+    coef
+end
+
+@traceable function few_basis_residual(T, F, Y, w, factor)
+    coef = few_basis_fit(T, F, Y, w)
+    N, J, p = size(T, 1), size(Y, 2), size(T, 2)
+    nf = div(size(F, 2), J)
+    out = zeros(N, J)
+    for j in 1:J
+        for b in 1:N
+            mean = coef[1, j]
+            for k in 1:p
+                mean = mean + coef[k + 1, j] * T[b, k]
+            end
+            for k in 1:nf
+                mean = mean + coef[p + k + 1, j] * F[b, (k - 1) * J + j]
+            end
+            out[b, j] = (Y[b, j] - mean) * factor[j]
+        end
+    end
+    out
 end
 
 # ---------------------------------------------------------------- the fit
@@ -574,7 +678,7 @@ end
 # in them), s (the effects' prior scales), theta (the shared values) with weights w; `omega` is the range finder's
 # random matrix (J x min(K + 8, J)), K the number of directions. Also the K values the directions' matrix had before
 # it was made non-negative (`ec`).
-@traceable function few_effects_fit(Z, G, S, T, w, omega, K)
+@traceable function few_effects_fit_features(Z, G, S, T, F, w, omega, K)
     N = size(Z, 1)
     J = size(Z, 2)
     p = size(T, 2)
@@ -604,8 +708,9 @@ end
         end
     end
     X1w = few_weighted(X1, sw)
-    bt = few_residual(X1, X1w, Bt, sw, invD)
-    yt = few_residual(X1, X1w, Y, sw, D)
+    nf = div(size(F, 2), J)
+    bt = nf == 0 ? few_residual(X1, X1w, Bt, sw, invD) : few_basis_residual(T, F, Bt, w, invD)
+    yt = nf == 0 ? few_residual(X1, X1w, Y, sw, D) : few_basis_residual(T, F, Y, w, D)
     Yw = few_weighted(yt, sw)
     QR = few_qr(few_tmatmul(Yw, few_matmul(Yw, omega)))
     Q = QR[1]
@@ -686,19 +791,28 @@ end
             for k in 1:K
                 t = t + BU[b, k] * UF[j, k]
             end
-            Yc[b, j] = t * sw[b]
+            Yc[b, j] = nf == 0 ? t * sw[b] : t
         end
     end
-    cb = few_lstsq(X1w, Yc)
+    cb = nf == 0 ? few_lstsq(X1w, Yc) : few_basis_fit(T, F, Yc, w)
     e = zeros(J)
     B = zeros(J, p)
+    DF = zeros(J, nf)
     for j in 1:J
         e[j] = cb[1, j]
         for k in 1:p
             B[j, k] = cb[k+1, j]
         end
+        for k in 1:nf
+            DF[j, k] = cb[p+k+1, j]
+        end
     end
-    (dl, UF, e, B, ec)
+    (dl, UF, e, B, ec, DF)
+end
+
+@traceable function few_effects_fit(Z, G, S, T, w, omega, K)
+    fit = few_effects_fit_features(Z, G, S, T, zeros(size(T, 1), 0), w, omega, K)
+    (fit[1], fit[2], fit[3], fit[4], fit[5])
 end
 
 # The shared values' Gaussian N(m, Lp Lp') from the weighted rows' positions `Th` and gradients `Gt` in the chart (the
@@ -801,12 +915,13 @@ end
 # Per row the cotangents of the chart's frame position at the row's model point under the effects' part of a chart
 # (the shared values left as they are): the effects' gradient is not needed, only what goes to the shared values (the
 # prior's cotangents for its pullback, and the part through the effects' location).
-@traceable function few_rows_cotangents(X, GX, MU, LS, T, dl, UF, e, B, effects, shared, form)
+@traceable function few_rows_cotangents(X, GX, MU, LS, T, F, dl, UF, e, B, DF, effects, shared, form)
     N = size(X, 1)
     J = length(effects)
     p = length(shared)
     d = size(X, 2)
     CMU, CLS, CT, CL = zeros(N, J), zeros(N, J), zeros(N, p), zeros(N)
+    CF = zeros(N, J * size(DF, 2))
     for b in 1:N
         x, gx, mu, ls, theta = zeros(d), zeros(d), zeros(J), zeros(J), zeros(p)
         for i in 1:d
@@ -821,7 +936,8 @@ end
             theta[k] = T[b, k]
         end
         sf = few_scales(ls, form)
-        parts = few_parts(sf[1], theta, dl, UF, e, B)
+        ef = few_feature_location(e, DF, few_feature_row(F, b, J))
+        parts = few_parts(sf[1], theta, dl, UF, ef, B)
         q = few_from_model(x, mu, sf[2], form, parts[8], parts[2], parts[4], parts[5], effects)
         way = few_to_model(q, mu, sf[2], form, parts[8], parts[3], parts[4], parts[5], effects)
         cot = few_cotangents(gx, mu, sf[1], sf[2], form, dl, UF, B, parts[1], parts[2], parts[3], parts[4], parts[5],
@@ -833,8 +949,13 @@ end
         for k in 1:p
             CT[b, k] = cot[4][k]
         end
+        for k in 1:size(DF, 2)
+            for j in 1:J
+                CF[b, (k - 1) * J + j] = cot[5][j] * DF[j, k]
+            end
+        end
     end
-    (CMU, CLS, CT, CL)
+    (CMU, CLS, CT, CL, CF)
 end
 
 # The shared values' gradient per row: the model's, the prior's pullback and the part through the effects' location.
@@ -855,7 +976,8 @@ end
 
 # The sampler's density at frame position `r` under the few-directions chart (`dl`, `UF`, `e`, `B`, `cm`, `cL`),
 # with its gradient `g`; also the model point `x`, the model's log density `lp` and gradient `gx` there.
-@kernel few_frame_point(r, dl, UF, e, B, cm, cL, effects, shared, form, data, prior, density, pullback) = begin
+@kernel few_frame_point(r, dl, UF, e, B, DF, cm, cL, effects, shared, form, data, prior, density, pullback,
+                        features, feature_pullback) = begin
     q = online_unwhiten(r, cm, cL, shared)
     theta = online_theta(q, shared)
     pr = prior(q, data)
@@ -864,7 +986,9 @@ end
     sf = few_scales(ls, form)
     s = sf[1]
     fe = sf[2]
-    parts = few_parts(s, theta, dl, UF, e, B)
+    F = features(q, data)
+    ef = few_feature_location(e, DF, F)
+    parts = few_parts(s, theta, dl, UF, ef, B)
     c = parts[1]
     dg = parts[2]
     h = parts[3]
@@ -883,18 +1007,22 @@ end
     cot = few_cotangents(gx, mu, s, fe, form, dl, UF, B, c, dg, h, A, Lg, w, beta, a, way[2], way[3], way[4], way[5],
                          way[6], way[7], effects)
     pulled = pullback(q, cot[2], cot[3], 0.0, data)
-    gq = online_chart_gradient(gx, cot[1], pulled, cot[4], effects, shared)
+    CF = few_feature_cotangents(cot[5], DF)
+    feature_pulled = feature_pullback(q, CF, data)
+    gq = online_chart_gradient(gx, cot[1], pulled .+ feature_pulled, cot[4], effects, shared)
     g = online_frame_gradient(gq, cL, shared)
 end
 
 # The frame position `r` of model point `x` under the chart, and its chart position `q` (the shared values not whitened).
-@kernel few_inverse_point(x, dl, UF, e, B, cm, cL, effects, shared, form, data, prior) = begin
+@kernel few_inverse_point(x, dl, UF, e, B, DF, cm, cL, effects, shared, form, data, prior, features) = begin
     theta = online_theta(x, shared)
     pr = prior(x, data)
     mu = pr[1]
     ls = pr[2]
     sf = few_scales(ls, form)
-    parts = few_parts(sf[1], theta, dl, UF, e, B)
+    F = features(x, data)
+    ef = few_feature_location(e, DF, F)
+    parts = few_parts(sf[1], theta, dl, UF, ef, B)
     q = few_from_model(x, mu, sf[2], form, parts[8], parts[2], parts[4], parts[5], effects)
     r = few_whiten(q, cm, cL, shared)
 end
@@ -902,46 +1030,58 @@ end
 # The chart fitted on the rows `X` (model points), `GX` (the model's gradients) with weights `w`:
 # the effects' part by `few_effects_fit` with the range finder's random matrix `omega`, as many directions as the old
 # chart `oUF` has, then the shared values' Gaussian from their gradients in that chart.
-@kernel few_refit_point(X, GX, w, omega, oUF, effects, shared, form, data, prior_rows, pullback_rows) = begin
+@kernel few_refit_point(X, GX, w, omega, oUF, effects, shared, form, data, prior_rows, pullback_rows,
+                        feature_rows, feature_pullback_rows) = begin
     pr = prior_rows(X, data)
     MU = pr[1]
     LS = pr[2]
     packed = few_pack(X, GX, MU, LS, effects, shared, form)
     T = packed[4]
-    fit = few_effects_fit(packed[1], packed[2], packed[3], T, w, omega, size(oUF, 2))
+    F = feature_rows(X, data)
+    fit = few_effects_fit_features(packed[1], packed[2], packed[3], T, F, w, omega, size(oUF, 2))
     dl = fit[1]
     UF = fit[2]
     e = fit[3]
     B = fit[4]
     ec = fit[5]
-    rows = few_rows_cotangents(X, GX, MU, LS, T, dl, UF, e, B, effects, shared, form)
+    DF = fit[6]
+    rows = few_rows_cotangents(X, GX, MU, LS, T, F, dl, UF, e, B, DF, effects, shared, form)
     pulled = pullback_rows(X, rows[1], rows[2], rows[4], data)
-    Gt = few_shared_gradient(GX, pulled, rows[3], shared)
+    feature_pulled = feature_pullback_rows(X, rows[5], data)
+    Gt = few_shared_gradient(GX, pulled .+ feature_pulled, rows[3], shared)
     gauss = few_gaussian(T, Gt, w)
     m = gauss[1]
     Lp = gauss[2]
 end
 
-const FEW_REFIT_OUTPUTS = (:dl, :UF, :e, :B, :m, :Lp, :ec)
+const FEW_REFIT_OUTPUTS = (:dl, :UF, :e, :B, :m, :Lp, :ec, :DF)
 
-function few_refit_hints(N, J, K, p, d)
+function few_refit_hints(N, J, K, p, d, nf = 0)
     NJ, Np, e = zeros(N, J), zeros(N, p), zeros(J)
-    (; pr = (NJ, NJ, zeros(N)), packed = (NJ, NJ, NJ, Np), T = Np, fit = (e, zeros(J, K), e, zeros(J, p), zeros(K)),
-       rows = (NJ, NJ, Np, zeros(N)), pulled = zeros(N, d), Gt = Np, gauss = (zeros(p), zeros(p, p)))
+    (; pr = (NJ, NJ, zeros(N)), packed = (NJ, NJ, NJ, Np), T = Np, F = zeros(N, J * nf),
+       fit = (e, zeros(J, K), e, zeros(J, p), zeros(K), zeros(J, nf)),
+       rows = (NJ, NJ, Np, zeros(N), zeros(N, J * nf)), pulled = zeros(N, d), feature_pulled = zeros(N, d),
+       Gt = Np, gauss = (zeros(p), zeros(p, p)))
 end
 
 const FEW_FRAME_OUTPUTS = (:f, :g, :x, :lp, :gx)
 
-function few_frame_hints(J, K, p, d)
+# One point's feature values `F` as the `features` kernel gives them, an effect a row and a feature a column. A target
+# without centre features has the empty kernel (few_family.jl's `few_empty_features`, or a model's width-0 kernel in
+# online_rkppl.jl), whose value is 0 x 0, and a prepared method keeps every intermediate at its exemplar's axes.
+few_feature_values_hint(J, nf) = nf == 0 ? zeros(0, 0) : zeros(J, nf)
+
+function few_frame_hints(J, K, p, d, nf = 0)
     v, e = zeros(d), zeros(J)
-    (; q = v, theta = zeros(p), pr = (e, e, 0.0), sf = (e, e),
+    (; q = v, theta = zeros(p), pr = (e, e, 0.0), sf = (e, e), F = few_feature_values_hint(J, nf), ef = e,
+       CF = zeros(J, nf),
        parts = (e, e, e, zeros(J, K), zeros(K, K), e, zeros(K), e), way = (v, e, zeros(K), zeros(K), zeros(K), e, e),
-       x = v, model = (0.0, v), volume = 0.0, cot = (e, e, e, zeros(p)), pulled = v, gq = v, g = v)
+       x = v, model = (0.0, v), volume = 0.0, cot = (e, e, e, zeros(p), e), pulled = v, feature_pulled = v, gq = v, g = v)
 end
 
-function few_inverse_hints(J, K, p, d)
+function few_inverse_hints(J, K, p, d, nf = 0)
     v, e = zeros(d), zeros(J)
-    (; theta = zeros(p), pr = (e, e, 0.0), sf = (e, e),
+    (; theta = zeros(p), pr = (e, e, 0.0), sf = (e, e), F = few_feature_values_hint(J, nf), ef = e,
        parts = (e, e, e, zeros(J, K), zeros(K, K), e, zeros(K), e), q = v, r = v)
 end
 
@@ -967,10 +1107,10 @@ struct FewMethods{F,V,R,PF,PV,PR,D}
 end
 
 """
-    FewChart(dl, UF, e, B, m, Lp)
+    FewChart(dl, UF, e, B, m, Lp, DF = zeros(length(e), 0))
 
-A few-directions chart: the effects' curvature `diag(dl) + UF UF'`, their location `e + B theta` in it, and the shared
-values' Gaussian `N(m, Lp Lp')`.
+A few-directions chart: the effects' curvature `diag(dl) + UF UF'`, their natural term
+`e + B theta + sum(DF .* features; dims = 2)`, and the shared values' Gaussian `N(m, Lp Lp')`.
 """
 struct FewChart
     dl::Vector{Float64}
@@ -979,28 +1119,36 @@ struct FewChart
     B::Matrix{Float64}
     m::Vector{Float64}
     Lp::Matrix{Float64}
+    DF::Matrix{Float64}
 end
+FewChart(dl, UF, e, B, m, Lp) = FewChart(dl, UF, e, B, m, Lp, zeros(length(e), 0))
 
 function few_methods(t::Target; directions::Integer = 8, rows::Integer = 64, data::NamedTuple = NamedTuple(),
-                     prepare::Bool = true)
+                     prepare::Bool = true, bindings = online_bindings(t))
     J, p, d, K = length(t.effects), length(t.shared), dimension(t), Int(directions)
-    b = online_bindings(t)
+    nf = PreWarmupHMC.centre_width(t)
+    b = bindings
+    # Empty feature operations are already closed kernels, so existing
+    # no-feature methods still emit with their original model bindings.
+    nf == 0 && (b = merge(b, few_feature_kernels(t, (;), true)))
     effects, shared, form = collect(Int, t.effects), collect(Int, t.shared), collect(Float64, t.form)
-    chart = (; dl = zeros(J), UF = zeros(J, K), e = zeros(J), B = zeros(J, p), cm = zeros(p),
+    chart = (; dl = zeros(J), UF = zeros(J, K), e = zeros(J), B = zeros(J, p), DF = zeros(J, nf), cm = zeros(p),
                cL = Matrix{Float64}(I, p, p))
     frame = compile_state_transition(few_frame_point, online_evaluate!,
         (; r = zeros(d), chart..., effects, shared, form, data);
-        bindings = (; prior = b.prior, density = b.density, pullback = b.pullback),
-        hints = few_frame_hints(J, K, p, d), outputs = FEW_FRAME_OUTPUTS)
+        bindings = (; prior = b.prior, density = b.density, pullback = b.pullback,
+                      features = b.features, feature_pullback = b.feature_pullback),
+        hints = few_frame_hints(J, K, p, d, nf), outputs = FEW_FRAME_OUTPUTS)
     inverse = compile_state_transition(few_inverse_point, online_evaluate!,
         (; x = zeros(d), chart..., effects, shared, form, data);
-        bindings = (; prior = b.prior), hints = few_inverse_hints(J, K, p, d), outputs = (:r, :q))
+        bindings = (; prior = b.prior, features = b.features), hints = few_inverse_hints(J, K, p, d, nf), outputs = (:r, :q))
     N = Int(rows)
     refit = compile_state_transition(few_refit_point, online_evaluate!,
         (; X = zeros(N, d), GX = zeros(N, d), w = ones(N), omega = zeros(J, min(K + 8, J)), oUF = zeros(J, K), effects,
            shared, form, data);
-        bindings = (; prior_rows = b.prior_rows, pullback_rows = b.pullback_rows),
-        hints = few_refit_hints(N, J, K, p, d), outputs = FEW_REFIT_OUTPUTS)
+        bindings = (; prior_rows = b.prior_rows, pullback_rows = b.pullback_rows,
+                      feature_rows = b.feature_rows, feature_pullback_rows = b.feature_pullback_rows),
+        hints = few_refit_hints(N, J, K, p, d, nf), outputs = FEW_REFIT_OUTPUTS)
     prepared(m) = prepare ? prepare_with_data(m) : nothing
     FewMethods(frame, inverse, refit, prepared(frame), prepared(inverse), prepared(refit), J, K, p, d, N, data)
 end
@@ -1011,17 +1159,17 @@ function few_refit(m::FewMethods, X::AbstractMatrix, GX::AbstractMatrix, w::Abst
     size(X, 1) == m.rows || throw(ArgumentError("the method is prepared for $(m.rows) rows, got $(size(X, 1))"))
     out = transition!(m.refit_prepared; X = collect(Float64, X), GX = collect(Float64, GX), w = collect(Float64, w),
                       omega = collect(Float64, omega), data)
-    FewChart(copy(out.dl), copy(out.UF), copy(out.e), copy(out.B), copy(out.m), copy(out.Lp)), copy(out.ec)
+    FewChart(copy(out.dl), copy(out.UF), copy(out.e), copy(out.B), copy(out.m), copy(out.Lp), copy(out.DF)), copy(out.ec)
 end
 
 function few_frame(m::FewMethods, c::FewChart, r::AbstractVector; data::NamedTuple = m.data)
-    out = transition!(m.frame_prepared; r = collect(Float64, r), dl = c.dl, UF = c.UF, e = c.e, B = c.B, cm = c.m,
+    out = transition!(m.frame_prepared; r = collect(Float64, r), dl = c.dl, UF = c.UF, e = c.e, B = c.B, DF = c.DF, cm = c.m,
                       cL = c.Lp, data)
     (; f = out.f, g = copy(out.g), x = copy(out.x), lp = out.lp, gx = copy(out.gx))
 end
 
 function few_inverse(m::FewMethods, c::FewChart, x::AbstractVector; data::NamedTuple = m.data)
-    out = transition!(m.inverse_prepared; x = collect(Float64, x), dl = c.dl, UF = c.UF, e = c.e, B = c.B, cm = c.m,
+    out = transition!(m.inverse_prepared; x = collect(Float64, x), dl = c.dl, UF = c.UF, e = c.e, B = c.B, DF = c.DF, cm = c.m,
                       cL = c.Lp, data)
     copy(out.r)
 end

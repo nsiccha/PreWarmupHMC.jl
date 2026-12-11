@@ -39,7 +39,7 @@
 
 # The state the entries carry, in the order `start` and `carried` return it and `step` takes it.
 const ONLINE_STATE = (:phase, :R, :F, :G, :X, :LP, :GX, :log_step, :next_t, :control, :next_control, :WX, :WGX, :WS,
-    :WLP, :wnext, :wfilled, :lp_now, :in_since, :ring, :losses, :mark, :since, :learned, :transitions, :segments,
+    :WLP, :wnext, :wfilled, :lp_now, :learning_reference, :in_since, :ring, :losses, :mark, :since, :learned, :transitions, :segments,
     :learned_at, :n_nuts, :n_first_step, :n_model_evaluations, :n_divergent, :n_kept_nuts, :step, :pool_count,
     :metric_since, :step_count, :step_weight, :inverse_step, :pool_log_step, :step_lag, :step_since, :own_reports,
     :own_steps, :own_metric_since, :own_step_since, :own_start, :completed, :own_step, :anchor, :pool_settled,
@@ -115,6 +115,7 @@ end
     wnext = 0
     wfilled = 0
     lp_now = online_lowest_fill(C)
+    learning_reference = online_zeros_matrix(C, 4 * length(shared) + 1)
     in_since = -1.0
     ring = online_zeros(flat_segments)
     losses = 0.0
@@ -188,7 +189,7 @@ end
     stopped = false
     look_row = online_nan_fill(8)
     return phase, R, F, G, X, LP, GX, log_step, next_t, control, next_control, WX, WGX, WS, WLP, wnext, wfilled,
-           lp_now, in_since, ring, losses, mark, since, learned, transitions, segments, learned_at, n_nuts, n_first_step,
+           lp_now, learning_reference, in_since, ring, losses, mark, since, learned, transitions, segments, learned_at, n_nuts, n_first_step,
            n_model_evaluations, n_divergent, n_kept_nuts, step, pool_count, metric_since, step_count, step_weight,
            inverse_step, pool_log_step, step_lag, step_since, own_reports, own_steps, own_metric_since, own_step_since,
            own_start, completed, own_step, anchor, pool_settled, warming, pool_change, pool_error, settled_pooled, start, PR, PF, PG,
@@ -266,6 +267,7 @@ end
     wnext = 0
     wfilled = 0
     lp_now = online_lowest_fill(C)
+    learning_reference = online_zeros_matrix(C, 4 * length(shared) + 1)
     in_since = -1.0
     ring = online_zeros(flat_segments)
     losses = 0.0
@@ -337,7 +339,7 @@ end
     stopped = false
     look_row = online_nan_fill(8)
     return phase, R, F, G, X, LP, GX, log_step, next_t, control, next_control, WX, WGX, WS, WLP, wnext, wfilled,
-           lp_now, in_since, ring, losses, mark, since, learned, transitions, segments, learned_at, n_nuts, n_first_step,
+           lp_now, learning_reference, in_since, ring, losses, mark, since, learned, transitions, segments, learned_at, n_nuts, n_first_step,
            n_model_evaluations, n_divergent, n_kept_nuts, step, pool_count, metric_since, step_count, step_weight,
            inverse_step, pool_log_step, step_lag, step_since, own_reports, own_steps, own_metric_since, own_step_since,
            own_start, completed, own_step, anchor, pool_settled, warming, pool_change, pool_error, settled_pooled, start, PR, PF, PG,
@@ -635,20 +637,42 @@ const LEARN_BARRIER = quote
     row = online_trace_segment(trace, transitions, log_step, acceptance, steps_taken, n, divergent, n_nuts,
                                arrived, inside, watched, wfilled, w, lp_now, edge)
     taken = false
+    scored = false
     found_anew = false
     new_effect = online_nan(0.0)
     new_population = online_nan(0.0)
-    if online_count_positive(w) >= min_rows
+    train_w = online_training_weights(w, WS, t_now)
+    if online_count_positive(train_w) >= min_rows
         if charted
             previous = online_frame_control(control, effects, shared, form, data)
         else
             previous = online_frame_control(default_control, effects, shared, form, data)
         end
-        fit = refit(WX, WGX, w, levels, previous)
+        fit = refit(WX, WGX, train_w, levels, previous)
         new_control = online_copy(fit[1])
         nfc = online_frame_control(new_control, effects, shared, form, data)
         XT = online_transpose(X)
         taken = sits(XT, nfc)
+        if taken
+            fresh = frame_rows(NX, NGX, NLP, nfc)
+            losses_new = online_new_draw_loss(fresh[1], fresh[3], watched, effects, shared)
+            candidate_loss = max(losses_new[1], losses_new[2])
+            taken = isfinite(candidate_loss)
+            if charted
+                fresh_old = frame_rows(NX, NGX, NLP, previous)
+                losses_old = online_new_draw_loss(fresh_old[1], fresh_old[3], watched, effects, shared)
+                previous_loss = max(losses_old[1], losses_old[2])
+                taken = taken & ((!isfinite(previous_loss)) | (candidate_loss <= previous_loss))
+                new_effect = losses_old[1] + 0.0
+                new_population = losses_old[2] + 0.0
+                scored = isfinite(previous_loss)
+            end
+            if taken
+                new_effect = losses_new[1] + 0.0
+                new_population = losses_new[2] + 0.0
+                scored = true
+            end
+        end
         row = online_trace_refit(row, fit[2], taken)
         if taken
             found_anew = !charted
@@ -659,10 +683,6 @@ const LEARN_BARRIER = quote
             R = online_transpose(into[1])
             F = online_copy(into[2])
             G = online_transpose(into[3])
-            fresh = frame_rows(NX, NGX, NLP, nfc)
-            losses_new = online_new_draw_loss(fresh[1], fresh[3], watched, effects, shared)
-            new_effect = losses_new[1] + 0.0
-            new_population = losses_new[2] + 0.0
         end
     end
     log_step = online_copy(next_log_step)
@@ -678,14 +698,24 @@ const LEARN_BARRIER = quote
     end
     loss_now = max(new_effect, new_population)
     flat = 1.0 * flat_segments
-    ending = book_end(t_now, most, taken, loss_now, in_since, ring, losses, mark, since, flat, flat_tol)
+    moments = online_learning_moments(NX, NGX, watched, shared, n, C)
+    stability = online_learning_shift(learning_reference, moments)
+    shifted = stability[1] & true
+    stable_test = stability[2] & true
+    if shifted
+        learning_reference = online_copy(moments)
+        since = scored ? t_now + 0.0 : -1.0
+        losses = 0.0
+        mark = scored ? loss_now + 0.0 : 0.0
+    end
+    ending = book_end(t_now, most, scored & stable_test, loss_now, in_since, ring, losses, mark, since, flat, flat_tol)
     in_since = ending[1] + 0.0
     ring = online_copy(ending[2])
     losses = ending[3] + 0.0
     mark = ending[4] + 0.0
     since = ending[5] + 0.0
-    learned = ending[6] & true
-    trace = online_trace_end(row, taken, new_effect, new_population, searched, first_in, in_since, losses, mark,
+    learned = ending[6] & stable_test & !shifted & scored
+    trace = online_trace_end(row, scored, new_effect, new_population, searched, first_in, in_since, losses, mark,
                              since, learned)
     learning_over = learned | (transitions >= cap)
     learning = online_learning(t_now, in_since, losses, since, flat, learning_over)

@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.13
+
+- Coupled cells can declare `centre_features`, named scalar or effect-shaped model quantities for a nonlinear
+  chart centre. Their coefficients are learned locally per cell. Values and first-order derivatives come from
+  the model graph; structural validation rejects features that read transformed effects. The empty declaration
+  retains the linear family and its control layout.
+- Resumable chart learning excludes the newest segment from a candidate's fit and compares the candidate with
+  the current chart on that segment. Shared position and gradient changes reset the learning clock, using
+  independent chains to estimate uncertainty. Retained sampling continues to use one frozen chart. The entry
+  state gains `learning_reference`; regenerate emitted entries and start a new state after upgrading.
+
 ## 0.1.12
 
 - **A finished run's gradients are counted once.** `daily_result`'s `cost.sampling_gradients` read the run's state

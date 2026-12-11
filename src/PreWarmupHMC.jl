@@ -18,6 +18,7 @@ import DifferentiationInterface   # loads ReactiveKernelsPPL's gradient preparat
 import Enzyme
 import LineSearches
 import ReactiveKernelsPPL
+import ReactiveKernels
 
 export Target, StandIns, LaneEnds, lanes, ended
 
@@ -319,6 +320,12 @@ The step entry of [`online_entries`](@ref): from `state` to the next report poin
 completed in the call and the call's look (`look_row`). `state` may carry reports (from [`online_start`](@ref),
 [`carried_start`](@ref), or a call's merged in); without them the step takes empty ones.
 
+During learning, a candidate chart is fit without the newest segment and compared with the current chart on that
+segment. Changes in shared positions or gradients reset the plateau clock, with uncertainty estimated across
+independently seeded chains and spread changes compared as log ratios. At least two contributing chains are
+needed for this check when there are shared coordinates. This learning diagnostic does not replace the retained
+stream's convergence checks. Once that stream starts, its chart stays fixed.
+
 The stream ends on its evidence: the chains that count (at least half the median number of kept draws, and 8) reach
 `settings.ess` in bulk and tail ESS with R-hat below `settings.rhat`, and every chain with at least 8 kept draws, counted
 or not, agrees with them (their R-hat, each cut to the fewest, is below `settings.rhat` too). A chain left out for
@@ -446,11 +453,16 @@ function online_entry_inputs end
 """
     online_rkppl_model(built, plan; cells, noise_log_scale = nothing, backend = AutoEnzyme()) -> NamedTuple
 
-Build a closed runtime-data model record `(; density, prior, pullback, prior_rows, pullback_rows, data, data_names,
-derived_names, names, effects, shared, form, coupled, layout)` directly from a `ReactiveKernelsPPL` `(built, plan)` pair
-and cell specification `cells` (as [`Target`](@ref)'s, a cell's `coupled = true` included), suitable for
+Build a closed runtime-data model record directly from a `ReactiveKernelsPPL` `(built, plan)` pair
+and cell specification `cells` (as [`Target`](@ref)'s, including `coupled` and `centre_features`), suitable for
 [`online_closed_bindings`](@ref) and [`online_entries`](@ref). `coupled` says, per effect, whether its cell is coupled;
 it picks the entries' default chart family ([`default_family`](@ref)).
+
+The record holds `density`, `prior`, `pullback`, their row bindings `prior_rows` and `pullback_rows`, and the
+nonlinear-centre bindings `features`, `feature_pullback`, `feature_rows`, `feature_pullback_rows`, with
+`centre_width` feature slots per cell. It also holds `data`, `data_names`, `derived_names`, `names`, `effects`,
+`shared`, `form`, `coupled` and `layout`. Centre features and their derivatives come from named model quantities;
+structural validation rejects any feature that reads a transformed effect.
 
 The runtime `data` record matches `ReactiveKernelsPPL`'s C++ boundary (raw caller-named data followed by `:data`
 derived values); neither dataset values nor runtime cell lengths are baked into the emitted C++/WASM source.
