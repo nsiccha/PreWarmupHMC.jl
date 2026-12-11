@@ -1015,10 +1015,10 @@ uuid = "85a6dd25-e78a-55b7-8502-1745935b8125"
 version = "0.2.4"
 
 [[deps.PreWarmupHMC]]
-deps = ["ADTypes", "DifferentiationInterface", "Enzyme", "LineSearches", "LinearAlgebra", "ReactiveKernels", "ReactiveKernelsPPL", "Statistics"]
+deps = ["ADTypes", "DifferentiationInterface", "Enzyme", "LineSearches", "LinearAlgebra", "PrecompileTools", "Preferences", "ReactiveKernels", "ReactiveKernelsPPL", "Statistics"]
 path = "../.."
 uuid = "43c545f7-d0b4-41fe-bd80-6887ff200c43"
-version = "0.1.17"
+version = "0.1.18"
 weakdeps = ["ReactiveKernelMethods", "WarmupHMC"]
 
     [deps.PreWarmupHMC.extensions]

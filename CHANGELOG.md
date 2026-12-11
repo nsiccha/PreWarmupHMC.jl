@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.1.19
+
+- **`draws_condition` is `Inf` when the draws' covariance is singular**, instead of throwing or returning a large
+  number that reads like a measurement. With no more draws than coordinates the covariance always is (`n` draws vary
+  in at most `n - 1` directions): its smallest eigenvalue came out as a rounding error, and a negative one made the
+  square root throw a `DomainError` that named neither the draws nor the function, through `frame_draws` too (its
+  `condition` and `diagonal_condition`). On 12 coordinates, 6 and 12 draws threw, and 12 draws scaled by their
+  standard deviations gave 3e8. Such draws now return `Inf` at once, without the eigenvalues, and so do draws that
+  vary in fewer directions than there are coordinates, to rounding (`rank`'s default tolerance). Fewer than two draws,
+  or a number that is not finite, still give `NaN`.
+- **It is computed from the singular values of the draws minus their mean** rather than the covariance's eigenvalues:
+  the same number (the singular values are the eigenvalues' square roots up to one factor), but no rounding error can
+  make the smallest negative, and conditions up to about `1 / (d * eps)` are resolved. Draws constructed with a
+  condition of exactly 1e7 gave 9.96e6 before and 1.0e7 now; with 1e12 the old way threw, the new gives 1.0e12. On
+  one thread, 524 coordinates and 1,000 draws take 0.03 s (0.05 s before), 1,500 and 3,000 take 1.3 s (0.8 s before).
+
+## 0.1.18
+
+- **The entries can be compiled while the package image is built**, so a fit process does not compile them before its
+  first draw. `online_entries` compiles about thirteen minutes of code in a fresh process, nearly all of it the same for
+  every model. With the preference `[PreWarmupHMC] precompile_workload = true` in an environment's
+  `LocalPreferences.toml`, the extension with ReactiveKernelMethods builds the entries for three small hand-written
+  models (each chart family, with and without a centre feature) and runs their start and one step while its image is
+  built (`ext/precompile_workload.jl`, with PrecompileTools). On one thread of a loaded host (load 30 to 57 on 32
+  CPUs), in a fresh process, the first model's `online_entries` (the tests' coupled cell with a centre feature) took
+  127 s instead of 779 s (compilation 121 s instead of 772 s, 1.9 GB allocated instead of 28 GB), its first
+  `online_step` 33 s instead of 40 s. Two further models in the same process (the cell without the feature, eight
+  schools) took 165 s and 186 s instead of 212 s and 223 s: each model still compiles its own part. The image then
+  takes about 35 to 40 minutes to build instead of 2 (2,036 s and 2,465 s against 117 s, on that host), with about
+  15 GB of memory at its peak, and is built again whenever PreWarmupHMC or a dependency changes. The workload is
+  therefore off by default: turn it on where many fit processes run on one set of versions, not in a checkout whose
+  source changes often. The preference is PreWarmupHMC's, `PreWarmupHMC.PRECOMPILE_WORKLOAD`, since an extension's
+  preferences cannot be set.
+- **PrecompileTools and Preferences are direct dependencies.** Both were already in every environment through
+  ReactiveKernelsPPL.
+
 ## 0.1.17
 
 - **The warm-up's effects refit sums over rows with array operations.** In the ReactiveKernelMethods entries,

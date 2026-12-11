@@ -139,13 +139,24 @@ How far from round the draws `X` (one a column) are: the square root of the larg
 their covariance, 1 for draws that are round. This is the condition number [`default_family`](@ref) quotes. Of the
 draws in a chart's frame ([`frame_draws`](@ref)'s `R`), it says how well the chart fits them; of the draws each
 divided by its coordinate's standard deviation, `X ./ std(X; dims = 2)`, how well a diagonal metric does. Rows of `X`
-select coordinates, for instance one cell's: `draws_condition(R[rows, :])`. `NaN` when `X` holds a number that is not
-finite or fewer than two draws.
+select coordinates, for instance one cell's: `draws_condition(R[rows, :])`.
+
+`NaN` when `X` holds a number that is not finite or fewer than two draws. `Inf` when the covariance is singular, so
+that its smallest eigenvalue is 0: always when there are no more draws than coordinates (`n` draws vary in at most
+`n - 1` directions), and when the draws vary in fewer directions than there are coordinates, to rounding (`rank` of the
+draws minus their mean is below the number of coordinates). Draws of more coordinates than there are draws are scored
+on fewer coordinates at a time, as one cell's above.
+
+It is computed from the singular values of the draws minus their mean, which are the square roots of the covariance's
+eigenvalues up to one common factor, so a rounding error never makes the smallest one negative.
 """
 function draws_condition(X::AbstractMatrix)
-    (size(X, 2) >= 2 && all(isfinite, X)) || return NaN
-    ev = eigvals(Symmetric(cov(X; dims = 2)))
-    sqrt(maximum(ev) / minimum(ev))
+    d, n = size(X)
+    (n >= 2 && all(isfinite, X)) || return NaN
+    n > d || return Inf    # n draws vary in at most n - 1 directions: the covariance is singular
+    s = svdvals(X .- mean(X; dims = 2))    # d values, the largest first
+    # fewer than d of them above `rank`'s default tolerance, d * eps times the largest: singular to rounding
+    Float64(s[end] > d * eps(eltype(s)) * s[1] ? s[1] / s[end] : Inf)
 end
 
 # The same for a diagonal metric fitted to the draws: each coordinate divided by its standard deviation.

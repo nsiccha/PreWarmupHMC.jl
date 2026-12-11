@@ -47,6 +47,20 @@ The lanes of `lanes` are plain Julia and need only ReactiveKernelsPPL. Everythin
 and the daily update, is in the package extension, which loads once ReactiveKernels and ReactiveKernelMethods are
 loaded beside PreWarmupHMC.
 
+A fresh process compiles the entries of the warm-up, about thirteen minutes on one thread of a loaded host before a
+model's first draw. An environment that runs many fits on one set of versions can compile the model-independent part
+once, while the extension's package image is built: add
+
+```toml
+[PreWarmupHMC]
+precompile_workload = true
+```
+
+to the `LocalPreferences.toml` beside the environment's `Project.toml`, which lists PreWarmupHMC. A fresh process then builds its first
+model's entries in about two minutes instead of thirteen, and each further model in the process in about three. The
+image takes about half an hour and 15 GB of memory to build instead of two minutes, again whenever PreWarmupHMC or a
+dependency changes, so the workload is off by default.
+
 Gradients are taken with Enzyme. The tests run with the `dogfood` branch of
 [nsiccha/Enzyme.jl](https://github.com/nsiccha/Enzyme.jl), which carries repairs that no registered Enzyme release
 has yet, on Julia 1.10. `bench/env` is that environment: its `Manifest.toml` pins every unregistered package at the
@@ -157,7 +171,9 @@ one from draws `D` and the gradients `GD` at them, and `PreWarmupHMC.frame_draws
 draws into its frame, the coordinates the sampler would run in, without evaluating the model. It returns the mapped
 draws `R` and two condition numbers (`PreWarmupHMC.draws_condition`: the square root of the largest over the smallest
 eigenvalue of the draws' covariance, 1 when they are round): `condition` in the chart's frame and `diagonal_condition`
-for a diagonal metric on the same draws.
+for a diagonal metric on the same draws. Both are `Inf` when there are no more draws than coordinates, since the
+covariance is then singular; `PreWarmupHMC.draws_condition(R[rows, :])` scores fewer coordinates at a time, such as one
+cell's.
 
 ## With WarmupHMC
 

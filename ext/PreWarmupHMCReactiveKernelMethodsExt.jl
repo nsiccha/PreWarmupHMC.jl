@@ -545,5 +545,7 @@ include("few_family.jl")
 include("online_inputs.jl")
 # The first stage: L-BFGS lanes to the pooled MALA level, then every step a draw.
 include("first_stage.jl")
+# The entries compiled for small models while the package image is built (when the preference turns it on).
+include("precompile_workload.jl")
 
 end

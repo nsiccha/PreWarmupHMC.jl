@@ -891,6 +891,14 @@ end
             @test P_ONLINE.draws_condition([1.0 -1.0 0.0 0.0; 0.0 0.0 2.0 -2.0]) ≈ 2.0
             @test P_ONLINE.draws_condition([1.0 -1.0 0.0 0.0; 0.0 0.0 1.0 -1.0]) ≈ 1.0
             @test isnan(P_ONLINE.draws_condition(ones(2, 1))) && isnan(P_ONLINE.draws_condition([1.0 NaN; 0.0 1.0]))
+            @test P_ONLINE.draws_condition([1.0 -1.0 0.0 0.0; 0.0 0.0 1e-12 -1e-12]) ≈ 1e12
+            # A singular covariance gives Inf: no more draws than coordinates (12 coordinates: 6 and 12 draws threw a
+            # DomainError, 12 draws over their standard deviations gave 3e8), a repeated coordinate, identical draws
+            Xs = randn(Xoshiro(1), 12, 200)
+            @test all(n -> P_ONLINE.draws_condition(Xs[:, 1:n]) == P_ONLINE.diagonal_condition(Xs[:, 1:n]) == Inf,
+                      (2, 6, 12))
+            @test 1 <= P_ONLINE.draws_condition(Xs[:, 1:13]) < Inf && 1 <= P_ONLINE.draws_condition(Xs) < Inf
+            @test P_ONLINE.draws_condition(vcat(Xs, Xs[12:12, :])) == Inf && P_ONLINE.draws_condition(ones(3, 5)) == Inf
             # The few-directions chart through its own map: its plain inverse (`few_inverse`), draw by draw. Entries
             # built for emission only map draws too: the frame entry is prepared on its first call.
             few3 = P_ONLINE.FewChartFamily(3)

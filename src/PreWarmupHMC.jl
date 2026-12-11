@@ -19,8 +19,18 @@ import Enzyme
 import LineSearches
 import ReactiveKernelsPPL
 import ReactiveKernels
+using Preferences: @load_preference
 
 export Target, StandIns, LaneEnds, lanes, ended
+
+# Whether the extension with ReactiveKernelMethods compiles the resumable entries for small models while its package
+# image is built (ext/precompile_workload.jl), so a process does not compile that code again before its first draw.
+# Off by default: the image then takes about half an hour and 15 GB to build instead of two minutes, again whenever
+# PreWarmupHMC or a dependency changes. An environment that runs many fits turns it on with
+# `[PreWarmupHMC] precompile_workload = true` in its LocalPreferences.toml (or `Preferences.set_preferences!(PreWarmupHMC,
+# "precompile_workload" => true)`). Read here, in the package, because the preferences of an extension cannot be set:
+# changing this one rebuilds the package and its extensions.
+const PRECOMPILE_WORKLOAD = @load_preference("precompile_workload", false)::Bool
 
 include("target.jl")
 include("coordinates.jl")
@@ -252,7 +262,9 @@ own, the one the entries use, so it serves every chart family. It evaluates no d
   the draws themselves.
 
 A chart that fits the draws gives a `condition` near 1; the ratio to `diagonal_condition` is what the chart gains on a
-diagonal metric. For one cell's effects, take `draws_condition(R[rows, :])` and the same rows of `D`.
+diagonal metric. For one cell's effects, take `draws_condition(R[rows, :])` and the same rows of `D`. With no more
+draws than coordinates both numbers are `Inf`, since the draws' covariance is then singular; a cell with fewer effects
+than there are draws still gets a number this way.
 
 Any number of draws: the emitted entry takes the learning window's shape, `D` with `entries.rows` columns, and this
 function maps them that many at a time, padding the last batch with copies of its last draw. The entry is prepared
