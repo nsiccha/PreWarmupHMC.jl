@@ -1,6 +1,7 @@
 # WarmupHMC's quorum sampler with the chart route (ext/PreWarmupHMCWarmupHMCExt.jl): eight schools and the toy through
 # `completion_warmup_mcmc(rngs, t; adaptation = :chart, ...)`, the fields of its result, the keywords it refuses by
-# name, and its draws against the route called directly with the same seeds.
+# name, and its draws against the route called directly with the same seeds; and eight schools started from a fit's
+# draws (`draws`), with the chart fitted from them and only the step sizes adapted, or cold when it does not hold.
 using Random
 
 # The fields of a counted chain's result: those WarmupHMC's completion results and the chart route both have.
@@ -30,6 +31,25 @@ function chart_route_directly(rngs, t, pool; settings)
     end
 end
 
+# The route from carried draws called directly: the warm-up seeds as the method draws them (after the first stage's,
+# which it draws but does not use), `draws_start`, then the entries until they finish. Returns the state after the
+# start, the last state and each chain's kept draws.
+function draws_route_directly(rngs, t, D, GD; settings)
+    n = length(rngs)
+    foreach(rng -> rand(rng, UInt32), rngs)
+    warmup_seeds = [Int64(rand(rng, UInt32)) for rng in rngs]
+    E = PreWarmupHMC.online_entries(t; chains = n, settings)
+    s0 = PreWarmupHMC.draws_start(E, D, GD)
+    s, X = s0, [Vector{Float64}[] for _ in 1:n]
+    while true
+        s, r = PreWarmupHMC.online_step(E, warmup_seeds, s)
+        for k in 1:r.kept_count
+            push!(X[r.kept_chain[k]], r.kept_X[:, k])
+        end
+        r.finished && return s0, s, X
+    end
+end
+
 refusal(f) = try
     f()
     nothing
@@ -44,6 +64,15 @@ end
         @eval using ReactiveKernelMethods, WarmupHMC
         complete(args...; kwargs...) = Base.invokelatest(WarmupHMC.completion_warmup_mcmc, args...; kwargs...)
         direct(args...; kwargs...) = Base.invokelatest(chart_route_directly, args...; kwargs...)
+        direct_draws(args...; kwargs...) = Base.invokelatest(draws_route_directly, args...; kwargs...)
+        cold8 = Ref{Any}(nothing)    # the first run's outcome: the existing fit the runs from draws start from
+        # a fit's draws and gradients, at most 1,000 of them evenly spaced (the chart takes up to the window's rows)
+        function fit_draws(fit)
+            D = reduce(hcat, map(r -> r.posterior_position, fit.results))
+            GD = reduce(hcat, map(r -> r.posterior_gradient, fit.results))
+            keep = unique(round.(Int, range(1, size(D, 2); length = min(size(D, 2), 1000))))
+            D[:, keep], GD[:, keep]
+        end
 
         eight_schools = @rkppl begin
             mu ~ Normal(0, 5)
@@ -94,6 +123,51 @@ end
             @test c.online_lockstep_gradient_calls == Int(row[3])    # as the look that ended the run counted them
             @test all(r -> r.posterior_position == reduce(hcat, X[r.chain_index][1:s.cut]), out.results)
             @test c.seeds.first_stage == [Int64(rand(Xoshiro(100 + i), UInt32)) for i in 1:n8]
+            @test c.chart.source === :learned && c.chart.draws === nothing
+            cold8[] = out
+        end
+
+        @testset "eight schools from a fit's draws: the chart fitted from them, only the step sizes adapted" begin
+            cold = cold8[].completion
+            D, GD = fit_draws(cold8[])
+            out = complete([Xoshiro(100 + i) for i in 1:n8], t8; adaptation = :chart, draws = (; D, GD))
+            c = out.completion
+            @test c.adaptation === :chart && c.quorum_met && c.stop_reason in (:all_completed, :evidence)
+            @test c.ess_bulk >= c.settings.ess && c.ess_tail >= c.settings.ess && c.rhat < c.settings.rhat
+            # the chart is the one fitted from the draws, held by the starts and never re-learned
+            @test c.chart.source === :draws && c.chart.learned
+            @test c.chart.draws.n_draws == c.chart.draws.used == size(D, 2)
+            @test c.chart.control == c.chart.draws.control && c.chart.control[1] != 0
+            @test length(c.chart.draws.numbers) == 7
+            # no first stage; the warm-up seeds are a cold call's with the same RNGs
+            @test c.first_stage === nothing && c.seeds.first_stage === nothing && c.seeds.warmup == cold.seeds.warmup
+            # the caller's gradients cost the route nothing; the starts' evaluations are the online run's
+            @test c.initialization_gradient_calls == 0 && all(ch -> ch.initialization_gradient_calls == 0, c.chains)
+            @test c.lockstep_gradient_calls == c.online_lockstep_gradient_calls + c.result_gradient_calls
+            for r in out.results
+                @test propertynames(r) == CHART_RESULT_FIELDS && size(r.posterior_position) == (d8, c.cut)
+            end
+            s0, s, X = direct_draws([Xoshiro(100 + i) for i in 1:n8], t8, D, GD; settings = c.settings)
+            @test Int(s0.phase) == 2 && s0.control == c.chart.control
+            @test findall(s.counted) == c.completed_chain_indices && s.cut == c.cut
+            @test all(r -> r.posterior_position == reduce(hcat, X[r.chain_index][1:s.cut]), out.results)
+            # without `GD` the route evaluates the target's gradients at the draws, one a draw: the same run
+            out2 = complete([Xoshiro(100 + i) for i in 1:n8], t8; adaptation = :chart, draws = (; D))
+            @test out2.completion.initialization_gradient_calls == size(D, 2)
+            @test out2.completion.lockstep_gradient_calls == size(D, 2) + c.lockstep_gradient_calls
+            @test out2.completion.chart.control == c.chart.control
+            @test map(r -> r.posterior_position, out2.results) == map(r -> r.posterior_position, out.results)
+        end
+
+        @testset "draws that give no chart: the chains start cold from them, and the completion says so" begin
+            D, _ = fit_draws(cold8[])
+            draws = (; D, GD = fill(NaN, size(D)), log_step = 0.0)    # no draw has a finite gradient
+            out = @test_logs (:warn, r":cold_fallback") match_mode = :any complete(
+                [Xoshiro(300 + i) for i in 1:n8], t8; adaptation = :chart, draws)
+            c = out.completion
+            @test c.chart.source === :cold_fallback && c.chart.draws.used == 0 && c.chart.draws.control[1] == 0
+            @test c.quorum_met && c.chart.learned            # the warm-up learned a chart from the draws' starts
+            @test c.first_stage === nothing && c.initialization_gradient_calls == 0
         end
 
         @testset "keywords the route cannot honour are refused by name, before any chain starts" begin
@@ -115,6 +189,24 @@ end
             @test e isa ArgumentError && occursin("min_completed", e.msg)
             e = refusal(() -> complete(rngs, t8; adaptation = :chart, init = pool8, first_stage = (; level = 1)))
             @test e isa ArgumentError && occursin("`level`", e.msg)
+            # a start from draws: what it takes, checked before any RNG is read
+            D = randn(Xoshiro(9), d8, 40)
+            for (kw, needle) in (((; init = pool8, draws = (; D)), "`init` and `draws`"),
+                                 ((; draws = (; D), first_stage = (; seconds = 1.0)), "`first_stage`"),
+                                 ((; draws = (; D, logw = zeros(40))), "no `logw`"),
+                                 ((; draws = (; D, weights = 1)), "not `weights`"),
+                                 ((; draws = (; GD = D)), "needs `D`"),
+                                 ((; draws = D), "NamedTuple"),
+                                 ((; draws = (; D, log_step = zeros(3))), "one a chain"),
+                                 ((; draws = (; D = D[1:2, :])), "2 coordinates"),
+                                 ((; draws = (; D, GD = D[:, 1:3])), "gradients at the draws"))
+                e = refusal(() -> complete(rngs, t8; adaptation = :chart, kw...))
+                @test (e isa ArgumentError || e isa DimensionMismatch) && occursin(needle, sprint(showerror, e))
+            end
+            rows = PreWarmupHMC.window_size(PreWarmupHMC.default_settings(t8; chains = 4))
+            e = refusal(() -> complete(rngs, t8; adaptation = :chart, draws = (; D = zeros(d8, rows + 1))))
+            @test e isa ArgumentError && occursin("learning window's $rows", e.msg)
+            @test rngs[1] == Xoshiro(1)                               # refused before a seed was drawn
             # without `adaptation = :chart` the call is WarmupHMC's own, which alone knows this keyword's history
             e = refusal(() -> complete(rngs, t8; grace_seconds = 1))
             @test e isa ArgumentError && occursin("`grace_seconds` was removed", e.msg)

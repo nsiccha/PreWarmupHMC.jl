@@ -173,6 +173,17 @@ gradient requests, is `nothing`. `min_completed` sets how many chains
 must count, and `settings`, `family` and `first_stage` pass through to the route. WarmupHMC's own keywords that the
 route cannot honour, such as `n_draws` or `checkpoint_dir`, are refused by name.
 
+To start from an existing fit instead, pass its draws (one a column) and, if you have them, the gradients at them:
+
+```julia
+(; results, completion) = WarmupHMC.completion_warmup_mcmc(rngs, target; adaptation = :chart, draws = (; D, GD))
+completion.chart.source      # :draws, or :cold_fallback when the fitted chart does not hold the starts
+```
+
+No first stage runs: the chart is fitted from the draws, the chains start at draws resampled evenly from them, and
+only their step sizes adapt. When the draws give no chart, or the chart does not hold the starts, the chains start
+cold from the draws and learn a chart in warm-up, with a warning.
+
 ## Emitted code
 
 The entries are ReactiveKernelMethods methods, so their sources come from ReactiveKernelMethods: with the model's

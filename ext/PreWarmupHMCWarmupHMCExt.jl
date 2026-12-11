@@ -1,10 +1,12 @@
 # The chart route behind WarmupHMC's quorum sampler: `WarmupHMC.completion_warmup_mcmc(rngs, t::Target;
 # adaptation = :chart, ...)` runs PreWarmupHMC's own route (the first stage, then the warm-up that learns its chart and
 # the pooled stream, through the entries) and returns the `(; results, completion)` WarmupHMC's completion returns.
-# Without `adaptation = :chart` a call goes to WarmupHMC's own method, as before this extension.
+# With `draws` it starts instead from carried draws: the chart fitted from them (`draws_chart`), the chains started at
+# them (`carried_start`), and only the step sizes adapted in the stream. Without `adaptation = :chart` a call goes to
+# WarmupHMC's own method, as before this extension.
 module PreWarmupHMCWarmupHMCExt
 
-using PreWarmupHMC: PreWarmupHMC, Target, default_family, default_settings
+using PreWarmupHMC: PreWarmupHMC, Target, default_family, default_settings, window_size
 using WarmupHMC: WarmupHMC
 
 function WarmupHMC.completion_warmup_mcmc(rngs::AbstractVector, t::Target; adaptation = nothing, kwargs...)
@@ -50,10 +52,60 @@ pool_matrix(init::AbstractMatrix, d, n) = (size(init, 1) == d && size(init, 2) >
 pool_matrix(init::AbstractVector{<:AbstractVector}, d, n) = pool_matrix(reduce(hcat, init), d, n)
 pool_matrix(::Missing, d, n) =
     throw(ArgumentError("the chart route starts from points: pass `init`, a $d × m matrix with m ≥ $n (for " *
-                        "example draws from the model's prior); its first $n columns start the chains"))
+                        "example draws from the model's prior); its first $n columns start the chains. Or pass " *
+                        "`draws = (; D)`, posterior draws to fit the chart from and start at"))
 pool_matrix(init, d, n) = throw(ArgumentError("`init` must be a matrix of points (columns) or one vector per chain"))
 
 const FIRST_STAGE_KEYS = (:seconds, :max_steps, :states, :rounds)
+
+# What `draws` holds: the draws `D` (one a column, in the target's coordinates), the gradients `GD` at them (evaluated
+# by the route when left out) and the chains' `log_step` (a number or one a chain; NaN searches a chain's step size in
+# the fitted chart). The route weighs every draw equally.
+const DRAWS_KEYS = (:D, :GD, :log_step)
+
+# The carried draws checked before any RNG is read: `(; D, GD, log_step)`, `GD` `nothing` when the route evaluates it.
+function draws_checked(draws::NamedTuple, init, first_stage, d, n, rows)
+    init === missing || throw(ArgumentError(
+        "`init` and `draws` are two starts: with `draws` the chains start at the draws and no first stage runs; pass " *
+        "one of them"))
+    isempty(first_stage) || throw(ArgumentError(
+        "`first_stage` sets the first stage, which does not run when the chains start from `draws`"))
+    for k in keys(draws)
+        k === :logw && throw(ArgumentError(
+            "`draws` takes no `logw`: the chart route weighs every draw equally (weighted draws, as the daily update's, " *
+            "go through `daily_weigh` and `draws_start`)"))
+        k in DRAWS_KEYS || throw(ArgumentError("`draws` takes $(join(DRAWS_KEYS, ", ")); not `$k`"))
+    end
+    haskey(draws, :D) || throw(ArgumentError("`draws` needs `D`, the draws, one a column"))
+    D = draws.D
+    D isa AbstractMatrix{<:Real} || throw(ArgumentError("`draws.D` must be a matrix of draws, one a column"))
+    M = size(D, 2)
+    size(D, 1) == d || throw(DimensionMismatch("the draws have $(size(D, 1)) coordinates, the target $d"))
+    1 <= M <= rows || throw(ArgumentError(
+        "$M draws, but the chart is fitted from 1 to the learning window's $rows: pass a subset, for instance the " *
+        "columns `round.(Int, range(1, $M; length = $rows))`"))
+    GD = get(draws, :GD, nothing)
+    GD === nothing || GD isa AbstractMatrix{<:Real} && size(GD) == size(D) ||
+        throw(DimensionMismatch("`draws.GD` must hold the gradients at the draws, a $d × $M matrix"))
+    log_step = get(draws, :log_step, NaN)
+    log_step = log_step isa Real ? fill(Float64(log_step), n) :
+               log_step isa AbstractVector{<:Real} && length(log_step) == n ? collect(Float64, log_step) :
+               throw(ArgumentError("`draws.log_step` must be a number or one a chain ($n)"))
+    (; D = collect(Float64, D), GD = GD === nothing ? nothing : collect(Float64, GD), log_step)
+end
+draws_checked(draws, init, first_stage, d, n, rows) =
+    throw(ArgumentError("`draws` must be a NamedTuple `(; D, GD, log_step)`; `D` alone will do"))
+
+# The target's gradients at the draws, one evaluation a draw: NaN where the log density is not finite, so that the
+# chart's fit leaves that draw out.
+function draw_gradients(t::Target, D)
+    GD, g = similar(D), zeros(size(D, 1))
+    for j in axes(D, 2)
+        v = Float64(t.density(g, D[:, j]))
+        GD[:, j] .= isfinite(v) ? g : NaN
+    end
+    GD
+end
 
 # Why a chain that does not count was left out: its log density is not a number where it ended, it never ended its
 # warm-up, or it kept too few draws to count.
@@ -68,7 +120,7 @@ function slot_costs(steps, counted, cut)
     (; all, retained)
 end
 
-function chart_completion(rngs::AbstractVector, t::Target; init = missing, min_completed = nothing,
+function chart_completion(rngs::AbstractVector, t::Target; init = missing, draws = nothing, min_completed = nothing,
                           settings = nothing, family = nothing, first_stage::NamedTuple = (;),
                           stop_requested = nothing, kwargs...)
     refuse(kwargs)
@@ -82,18 +134,41 @@ function chart_completion(rngs::AbstractVector, t::Target; init = missing, min_c
     for k in keys(first_stage)
         k in FIRST_STAGE_KEYS || throw(ArgumentError("`first_stage` takes $(join(FIRST_STAGE_KEYS, ", ")); not `$k`"))
     end
-    pool = pool_matrix(init, d, n)
+    pool = draws === nothing ? pool_matrix(init, d, n) : nothing
     settings = something(settings, default_settings(t; chains = n))
     settings.chains == n || throw(ArgumentError("`settings.chains` is $(settings.chains); there are $n RNGs"))
+    carried = draws === nothing ? nothing : draws_checked(draws, init, first_stage, d, n, window_size(settings))
     family = something(family, default_family(t))
     # Two counter-based seeds a chain, drawn from its RNG in this order: the first stage's lane, then the warm-up's
-    # chain, so that the two never read the same numbers.
+    # chain, so that the two never read the same numbers. A start from draws runs no first stage but draws both, so a
+    # chain's warm-up seed is the one a cold call with the same RNGs gives it.
     first_seeds = [Int64(rand(rng, UInt32)) for rng in rngs]
     warmup_seeds = [Int64(rand(rng, UInt32)) for rng in rngs]
     began = time_ns()
-    stage = PreWarmupHMC.prewarmup(t, pool; chains = n, seeds = first_seeds, first_stage...)
-    E = PreWarmupHMC.online_entries(t; chains = n, settings, family)
-    s = PreWarmupHMC.online_start(E, stage.x)
+    if carried === nothing
+        stage = PreWarmupHMC.prewarmup(t, pool; chains = n, seeds = first_seeds, first_stage...)
+        E = PreWarmupHMC.online_entries(t; chains = n, settings, family)
+        s = PreWarmupHMC.online_start(E, stage.x)
+        source, fitted, initialization = :learned, nothing, Int(stage.gradients)
+    else
+        stage = nothing
+        GD = something(carried.GD, draw_gradients(t, carried.D))
+        initialization = carried.GD === nothing ? size(carried.D, 2) : 0
+        E = PreWarmupHMC.online_entries(t; chains = n, settings, family)
+        # `draws_start`, in its two steps so the fit's numbers are reported: the chart from the draws, then the chains
+        # started at the draws in that chart, or cold from them when it does not hold them (`carried_start`).
+        fit = PreWarmupHMC.draws_chart(E, carried.D, GD)
+        s = PreWarmupHMC.carried_start(E, fit.X0, fit.control, carried.log_step)
+        source = Int(s.phase) == 2 && Bool(s.learned) ? :draws : :cold_fallback
+        fitted = (; n_draws = size(carried.D, 2), used = Int(fit.used), numbers = copy(fit.numbers),
+                  control = copy(fit.control))
+        source === :cold_fallback && @warn "completion_warmup_mcmc(...; adaptation = :chart, draws): " *
+            (iszero(fit.control[1]) ?
+             "the $(fitted.n_draws) draws gave no chart ($(fitted.used) had a finite position and gradient)" :
+             "the chart fitted from the $(fitted.n_draws) draws does not hold the chains' starts") *
+            "; the chains start cold from the draws and learn a chart in warm-up (completion.chart.source = " *
+            ":cold_fallback)"
+    end
     X = [Vector{Float64}[] for _ in 1:n]
     div = [Bool[] for _ in 1:n]
     steps = [Int[] for _ in 1:n]
@@ -143,8 +218,10 @@ function chart_completion(rngs::AbstractVector, t::Target; init = missing, min_c
         base = (; chain_index = i, status = s.counted[i] ? :completed : :stuck, n_samples = length(X[i]),
                 n_retained_samples = used, kept_draws = length(X[i]), stepsize = Float64(s.step[i]),
                 divergent_fraction = isempty(div[i]) ? nothing : count(div[i]) / length(div[i]),
-                # the route counts its gradients for the run, not by chain, except the first stage's lane
-                gradient_calls = nothing, initialization_gradient_calls = Int(stage.gradients_by_lane[i]),
+                # the route counts its gradients for the run, not by chain, except the first stage's lane (none
+                # from draws: their gradients are the chart's, not a chain's)
+                gradient_calls = nothing,
+                initialization_gradient_calls = stage === nothing ? 0 : Int(stage.gradients_by_lane[i]),
                 sampling_gradient_calls = sampling, total_evaluation_counter = nothing,
                 sampling_evaluation_counter = sampling)
         s.counted[i] ? base : merge(base, (; stuck_reason = left_out_reason(s, i)))
@@ -156,7 +233,7 @@ function chart_completion(rngs::AbstractVector, t::Target; init = missing, min_c
                   quorum_met ? (isempty(left) ? :all_completed : :evidence) : :quorum_unmet
     sampling_gradients = sum(costs.all; init = 0)
     retained_gradients = sum(costs.retained; init = 0)
-    lockstep = Int(stage.gradients) + online_lockstep + result_gradients
+    lockstep = initialization + online_lockstep + result_gradients
     completion = (; policy = :chart_route, adaptation = :chart, min_completed = floor,
         n_requested = n, n_started = n, n_completed = length(counted), n_failed = 0, n_stuck = length(left),
         n_omitted = length(left), requested_chain_indices = collect(1:n), started_chain_indices = collect(1:n),
@@ -166,16 +243,21 @@ function chart_completion(rngs::AbstractVector, t::Target; init = missing, min_c
         # WarmupHMC's `gradient_calls` and `attempt_gradient_calls` count actual gradient requests, which the route
         # does not count (above): `nothing`. The route's total is `lockstep_gradient_calls`.
         gradient_calls = nothing, attempt_gradient_calls = nothing, lockstep_gradient_calls = lockstep,
-        initialization_gradient_calls = Int(stage.gradients), online_lockstep_gradient_calls = online_lockstep,
+        initialization_gradient_calls = initialization, online_lockstep_gradient_calls = online_lockstep,
         result_gradient_calls = result_gradients, sampling_gradient_calls = sampling_gradients,
         retained_sampling_gradient_calls = retained_gradients,
         total_evaluation_counter = nothing, sampling_evaluation_counter = sampling_gradients,
         ess_bulk = Float64(s.ess_bulk), ess_tail = Float64(s.ess_tail), rhat = Float64(s.rhat), cut,
         stopped = Bool(s.stopped), status = Int(s.status),
-        chart = (; family, control = copy(s.control), next_control = copy(s.next_control), learned = Bool(s.learned)),
-        first_stage = (; gradients = Int(stage.gradients), below = stage.below, level = stage.level,
+        # where the chart came from: learned in warm-up after the first stage (`:learned`), fitted from `draws` and
+        # held by the starts (`:draws`, only the step sizes adapted), or fitted from `draws` and not holding them, so
+        # learned in warm-up from the draws' starts (`:cold_fallback`); `draws` holds that fit, `nothing` without it
+        chart = (; family, control = copy(s.control), next_control = copy(s.next_control), learned = Bool(s.learned),
+                 source, draws = fitted),
+        first_stage = stage === nothing ? nothing :
+                      (; gradients = Int(stage.gradients), below = stage.below, level = stage.level,
                        timed = stage.timed, status = stage.status),
-        seeds = (; first_stage = first_seeds, warmup = warmup_seeds), settings,
+        seeds = (; first_stage = stage === nothing ? nothing : first_seeds, warmup = warmup_seeds), settings,
         selection_warning = "")
     outcome = (; results, completion)
     quorum_met || throw(WarmupHMC.CompletionQuorumError(outcome))

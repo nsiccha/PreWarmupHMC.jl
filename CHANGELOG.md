@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.13
+## 0.1.14
 
 - Coupled cells can declare `centre_features`, named scalar or effect-shaped model quantities for a nonlinear
   chart centre. Their coefficients are learned locally per cell. Values and first-order derivatives come from
@@ -10,6 +10,29 @@
   the current chart on that segment. Shared position and gradient changes reset the learning clock, using
   independent chains to estimate uncertainty. Retained sampling continues to use one frozen chart. The entry
   state gains `learning_reference`; regenerate emitted entries and start a new state after upgrading.
+
+## 0.1.13
+
+- **WarmupHMC's quorum sampler starts from a fit's draws.** `WarmupHMC.completion_warmup_mcmc(rngs, t::Target;
+  adaptation = :chart, draws = (; D, GD, log_step))` fits the chart from the draws `D` (a `d × M` matrix, one draw a
+  column in the target's coordinates, `M` at most the learning window's rows) and the gradients `GD` at them
+  (`draws_chart`), starts the chains at draws resampled evenly from them (`carried_start`) and runs only the pooled
+  step-size stream to the same end, with the same counting, `cut` and `(; results, completion)` as a cold call. No
+  first stage runs and the chart is not re-learned. `GD` may be left out: the route then evaluates the target's
+  gradient at each draw (`completion.initialization_gradient_calls`, one a draw; a draw whose log density is not
+  finite is left out of the fit). `log_step` is a number or one a chain (NaN by default: each chain's step size is
+  searched in the fitted chart). The route weighs every draw equally, so `draws` takes no `logw`.
+  - `completion.chart.source` says where the chart came from: `:learned` (a cold call: learned in warm-up after the
+    first stage), `:draws` (fitted from the draws and holding the starts) or `:cold_fallback` (the draws gave no chart,
+    or the fitted chart does not hold the starts: the chains start cold from the draws and learn a chart in warm-up,
+    as `draws_start` does, with a warning). `completion.chart.draws` holds the fit (`n_draws`, `used`, the refit's
+    seven trace `numbers` and its `control`), `nothing` for a cold call.
+  - With `draws`, `completion.first_stage` and `completion.seeds.first_stage` are `nothing` and each chain's
+    `initialization_gradient_calls` is 0. Each RNG still gives its two seeds in the same order, so a chain's warm-up
+    seed is the one a cold call with the same RNGs gives it.
+  - `init` or `first_stage` beside `draws`, a `logw` or other key in `draws`, draws of another dimension, more draws
+    than the window's rows, gradients of another shape and a `log_step` of another length are refused before any
+    RNG is read.
 
 ## 0.1.12
 
