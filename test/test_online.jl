@@ -865,6 +865,26 @@ end
             # more draws than the window's rows, or draws of another model's dimension, are refused before the entry
             @test_throws ArgumentError Base.invokelatest(P_ONLINE.draws_chart, E, zeros(d, rows + 1), zeros(d, rows + 1))
             @test_throws DimensionMismatch Base.invokelatest(P_ONLINE.draws_chart, E, zeros(d + 1, 8), zeros(d + 1, 8))
+            # Each entry is compiled and prepared on its first use (0.1.20), so entries that only score charts on draws
+            # hold only what `draws_chart` and `frame_draws` read: fresh entries hold no entry, and the two calls build
+            # `draws` and `frame` alone, with the numbers of entries that have run. The step is compiled for the cold
+            # start's layout without running it, and the empty reports are the cold start's.
+            El = Base.invokelatest(P_ONLINE.online_entries, t; chains = 4, settings)
+            built(k, part = :compiled) = Base.invokelatest(EXT_N.entry_built, El, k, part)
+            @test !any(built, EXT_N.ENTRY_KINDS) && !built(:state0, :value) && !built(:groups, :value)
+            @test isequal(Base.invokelatest(P_ONLINE.draws_chart, El, Dk, GDk), fitk)
+            @test isequal(Base.invokelatest(P_ONLINE.frame_draws, El, fitk.control, Dk),
+                          Base.invokelatest(P_ONLINE.frame_draws, E, fitk.control, Dk))
+            @test filter(built, EXT_N.ENTRY_KINDS) == (:draws, :frame) && built(:draws, :prepared) &&
+                  built(:frame, :prepared) && !built(:state0, :value)
+            layout(x) = x isa AbstractArray ? (typeof(x), size(x)) : typeof(x)
+            plan = getfield(El, :plan)
+            @test keys(El.state0) == EXT_N.ONLINE_STATE && map(layout, El.state0) == map(layout, EXT_N.plan_state(plan))
+            @test keys(EXT_N.online_state_exemplar(d, 4, plan.J, plan.p, plan.N, plan.F, plan.L, plan.K)) ==
+                  EXT_N.ONLINE_STATE
+            s_l = Base.invokelatest(P_ONLINE.online_start, El, x0)
+            @test isequal(El.reports0, NamedTuple{EXT_N.ONLINE_REPORTS}(map(k -> s_l[k], EXT_N.ONLINE_REPORTS)))
+            @test isequal(s_l, Base.invokelatest(P_ONLINE.online_start, E, x0))
             # Draws in a chart's frame (`frame`): the effects chart's own map, `model_to_frame` (src/online/chart.jl),
             # draw by draw. More draws than the window's rows are mapped a window at a time.
             Je, pe = length(t.effects), length(t.shared)

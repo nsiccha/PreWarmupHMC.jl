@@ -61,6 +61,9 @@ function precompile_workload()
         X0 = [0.1 * (i + 2k) / chains for i in 1:dimension(t), k in 1:chains]
         s = PreWarmupHMC.online_start(E, X0)
         PreWarmupHMC.online_step(E, collect(1:chains), s; stop = true)
+        # each entry is compiled and prepared on its first use (0.1.20): also those a run from draws and the daily
+        # update use, and `frame` compiled, as building the entries did before
+        foreach(k -> getproperty(E, k), (:carried_prepared, :draws_prepared, :weigh_prepared, :result_prepared, :frame))
     end
     nothing
 end

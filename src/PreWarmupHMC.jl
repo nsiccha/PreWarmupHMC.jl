@@ -147,12 +147,25 @@ emit to C++ (`cpp_source(entries.step; bindings)`, `cpp_source(entries.start; bi
 `cpp_source(entries.carried; bindings =
 (; bindings.vg_model, bindings.frame_rows, bindings.sits))`, `cpp_source(entries.draws; bindings = (; bindings.refit))`,
 `cpp_source(entries.frame; bindings = (; bindings.frame_rows, bindings.sits))`).
-The result holds the compiled `start`, `carried`, `draws` and `step`, their prepared native forms, the constant inputs
-(`inputs`, `start_inputs`, `carried_inputs`, `draws_inputs`), the report buffers (`reports0`) and the empty state
-(`state0`). Run it with [`online_start`](@ref), [`carried_start`](@ref) or [`draws_start`](@ref) and
-[`online_step`](@ref). It also holds `frame`, the entry that maps draws into a chart's frame ([`frame_draws`](@ref)),
-with its constant inputs `frame_inputs`; it is prepared natively on its first call. See the package extension. It
-exists once ReactiveKernelMethods and ReactiveKernels are loaded.
+The result gives the compiled `start`, `carried`, `draws` and `step`, their prepared native forms (`start_prepared`
+and the like), the constant inputs (`inputs`, `start_inputs`, `carried_inputs`, `draws_inputs`), the report buffers
+(`reports0`) and the empty state (`state0`). Run it with [`online_start`](@ref), [`carried_start`](@ref) or
+[`draws_start`](@ref) and [`online_step`](@ref). It also gives `frame`, the entry that maps draws into a chart's frame
+([`frame_draws`](@ref)), with its constant inputs `frame_inputs`, and the daily update's `weigh` and `result`
+([`daily_weigh`](@ref), [`daily_result`](@ref)). Each entry is compiled, and prepared, on its first use (a call, or a
+read of its field), once, and then kept: building the result compiles none of them, so it holds only the entries its
+calls use. See the package extension. It exists once ReactiveKernelMethods and ReactiveKernels are loaded.
+
+Memory: an entry holds its arrays several times over, so what the result holds grows with the entries used, the
+window (`rows`) and the store (`chains` × `settings.capacity`). Measured with 64-bit floats on Gaussian targets of 220
+and 420 coordinates, the few-directions chart, 16 chains and `capacity = 1000`, per coordinate: building holds about
+50 kB plus 0.16 kB a row (the chart's refit, prepared for the window); fitting and scoring charts from draws
+([`draws_chart`](@ref) and [`frame_draws`](@ref), which use the `draws` and `frame` entries) about 50 kB plus 0.64 kB a
+row, building included; a run from a cold start ([`online_start`](@ref) and [`online_step`](@ref)) about 1.9 MB plus
+0.22 kB a row more, of which about 125 bytes a chain and kept draw. So with the default window of 16,000 rows (when
+`settings.window` is 0) scoring holds about 10 MB a coordinate and a cold run about 8 MB. A smaller `rows` (at least
+the family's `min_rows`) or `settings.window` reduces the window's part in proportion, fewer chains or a smaller
+`capacity` the store's.
 
 With `groups = true` the result also holds, in `groups`, three entries that run the chains in groups:
 [`online_group`](@ref) steps any subset of the chains from one barrier to the next, [`online_absorb`](@ref) copies a

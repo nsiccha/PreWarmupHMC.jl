@@ -155,50 +155,66 @@ end
     OnlineEntries
 
 The resumable entries for one target, number of chains and settings (see online_entries.jl): `start` (cold start),
-`carried` (carried-chart start), `draws` (a chart fitted from carried draws, for `carried`) and `step`, compiled with
-`bindings` and prepared natively (`start_prepared`, `carried_prepared`, `draws_prepared`, `step_prepared`); `inputs` are the step entry's inputs that stay the same on every call but the
-seeds, `state0` a state of the right shapes. With the model's `layout`, `entry_inputs` is the entry that gives a
+`carried` (carried-chart start), `draws` (a chart fitted from carried draws, for `carried`), `step`, `frame` (draws in
+a chart's frame, `frame_draws`) and the daily update's `weigh` and `result`, compiled with `bindings` and prepared
+natively (`start_prepared`, `carried_prepared`, ...), each with its constant inputs (`start_inputs`, ...); `inputs`
+are the step entry's inputs that stay the same on every call but the seeds, `state0` the cold start's state of the
+right shapes and `reports0` the empty reports. With the model's `layout`, `entry_inputs` is the entry that gives a
 dataset's inputs from its runtime data (online_inputs.jl), compiled with `entry_inputs_bindings` and prepared natively
-(`entry_inputs_prepared`, by ReactiveKernels for data of any size); `nothing` without one. `frame` maps draws into a
-chart's frame (`frame_draws`), with its constant inputs `frame_inputs`; `frame_prepared` holds its native form once
-the first call has prepared it.
+(`entry_inputs_prepared`, by ReactiveKernels for data of any size); `nothing` without one. With `groups = true`,
+`groups` holds the group, absorb and coordinate entries; `nothing` without.
+
+Each entry is compiled when it is first read and prepared when it is first run (or its prepared form first read), and
+then kept, so entries hold only what their calls need: a compiled entry keeps an example of every value it computes
+and a prepared one its own buffers for them, both as large as the chains' store and the learning window for some
+(`ENTRY_KINDS` names the parts; `online_entries`' docstring gives the memory). With `prepare = false` (for emission
+only) the prepared forms are `nothing`, but for `frame`'s, which `frame_draws` prepares as always.
 """
-struct OnlineEntries{S,K,DR,T,SP,KP,DP,TP,B}
-    start::S
-    carried::K
-    draws::DR
-    step::T
-    start_prepared::SP
-    carried_prepared::KP
-    draws_prepared::DP
-    step_prepared::TP
-    bindings::B
-    start_inputs::NamedTuple
-    carried_inputs::NamedTuple
-    draws_inputs::NamedTuple
-    weigh::Any
-    weigh_prepared::Any
-    weigh_inputs::NamedTuple
-    result::Any
-    result_prepared::Any
-    result_inputs::NamedTuple
+struct OnlineEntries
+    bindings::Any
     inputs::NamedTuple
-    reports0::NamedTuple
-    state0::NamedTuple
     chains::Int
     rows::Int
     entry_inputs::Any
     entry_inputs_prepared::Any
     entry_inputs_bindings::Any
-    # with `groups = true`: the group, absorb and coordinate entries, prepared natively, and an
-    # exemplar of what a group leaves for the barrier; `nothing` without
-    groups::Any
-    # draws in a chart's frame (`frame_draws`): the entry, its constant inputs, and its native form, prepared on the
-    # first call so that entries never asked for it do not pay for its preparation
-    frame::Any
-    frame_inputs::NamedTuple
-    frame_prepared::Base.RefValue{Any}
+    # what every entry is compiled from (`online_entries`' sizes, settings and records), and the parts built so far by
+    # `(kind, part)`: `:inputs`, `:compiled` or `:prepared` of an entry kind, `:value` of `state0`, `reports0` and
+    # `groups`
+    plan::NamedTuple
+    built::Dict{Tuple{Symbol,Symbol},Any}
+    lock::ReentrantLock
 end
+
+# The entries' lazily built parts by the property that reads them: `(kind, part)`.
+const ENTRY_KINDS = (:start, :carried, :draws, :frame, :weigh, :result, :step)
+const ENTRY_PARTS = merge(
+    NamedTuple{ENTRY_KINDS}(map(k -> (k, :compiled), ENTRY_KINDS)),
+    NamedTuple{map(k -> Symbol(k, :_prepared), ENTRY_KINDS)}(map(k -> (k, :prepared), ENTRY_KINDS)),
+    NamedTuple{map(k -> Symbol(k, :_inputs), filter(!=(:step), ENTRY_KINDS))}(
+        map(k -> (k, :inputs), filter(!=(:step), ENTRY_KINDS))),
+    (; state0 = (:state0, :value), reports0 = (:reports0, :value), groups = (:groups, :value)))
+
+function Base.getproperty(E::OnlineEntries, name::Symbol)
+    part = get(ENTRY_PARTS, name, nothing)
+    part === nothing ? getfield(E, name) : entry_part(E, part...)
+end
+Base.propertynames(::OnlineEntries, private::Bool = false) =
+    (filter(n -> private || !(n in (:plan, :built, :lock)), fieldnames(OnlineEntries))..., keys(ENTRY_PARTS)...)
+
+# One part of the entries, built on its first read under the entries' (reentrant) lock: a part may read another.
+function entry_part(E::OnlineEntries, kind::Symbol, part::Symbol)
+    built = getfield(E, :built)
+    lock(getfield(E, :lock)) do
+        haskey(built, (kind, part)) && return built[(kind, part)]
+        value = build_entry_part(E, kind, Val(part))
+        built[(kind, part)] = value
+    end
+end
+
+# Whether an entry kind has been compiled (a compiled entry is kept, its prepared form too once made).
+entry_built(E::OnlineEntries, kind::Symbol, part::Symbol = :compiled) =
+    lock(() -> haskey(getfield(E, :built), (kind, part)), getfield(E, :lock))
 
 # An exemplar of the state (`ONLINE_STATE`): its layout and cold-start defaults, for `d` coordinates, `C` chains,
 # `J` effects, `p` shared values, a window of `N` rows, `F` flat segments, a chart's control of `L` numbers and a
@@ -240,40 +256,51 @@ weigh_hints(d, N) =
 # The weighing entry alone, for `d` model coordinates and up to `N` carried draws (as `online_entries` builds it, and for
 # a host that weighs without the sampler's entries): `(; weigh, weigh_prepared, weigh_inputs, rows)`, which
 # `daily_weigh` takes in place of the entries.
-function weigh_entry(d::Integer, N::Integer, ess_target::Real; prepare::Bool = true)
+function weigh_inputs_of(d::Integer, N::Integer, ess_target::Real)
     daily = PreWarmupHMC.DailySettings()
-    weigh_inputs = (; X = zeros(d, N), lw0 = zeros(N), lp0 = zeros(N), lp1 = zeros(N), ncarried = N, ess_prev = 0.0,
-                    u = 0.5, ess_target = Float64(ess_target), k_gate = daily.k_gate, gate_share = daily.gate_share,
-                    prune = daily.prune, chart_rows = daily.chart_rows)
+    (; X = zeros(d, N), lw0 = zeros(N), lp0 = zeros(N), lp1 = zeros(N), ncarried = N, ess_prev = 0.0, u = 0.5,
+     ess_target = Float64(ess_target), k_gate = daily.k_gate, gate_share = daily.gate_share, prune = daily.prune,
+     chart_rows = daily.chart_rows)
+end
+function weigh_entry(d::Integer, N::Integer, ess_target::Real; prepare::Bool = true)
+    weigh_inputs = weigh_inputs_of(d, N, ess_target)
     weigh = compile_state_transition(online_weigh_phase, online_daily_weigh!, weigh_inputs; hints = weigh_hints(d, N),
                                      outputs = DAILY_WEIGH_OUTPUTS)
     (; weigh, weigh_prepared = prepare ? prepare_julia(weigh) : nothing, weigh_inputs, rows = Int(N))
 end
 
-function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc)
+# The exemplars of every local value one entry computes, for compiling it: `kind` is an entry kind (`:start`,
+# `:carried`, `:draws`, `:frame`, `:result`, `:step`) or `:groups` for the group, absorb and coordinate entries'. Only
+# that kind's are made, since some are as large as the window or the chains' store.
+function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol)
+    kind in (:start, :carried, :draws, :frame, :result, :step, :groups) || throw(ArgumentError("no entry $kind"))
     v = zeros(d)
     tapes(k, depth) = (zeros(d, k), fill(false, depth, k), zeros((1 << depth) - 1, k), zeros(depth, k))
     seg(k) = (zeros(d, k), zeros(d, k), zeros(k), zeros(k), zeros(Int, k), zeros(Int, k), fill(false, k))
     refitted = (zeros(L), zeros(7))
     nC, bC, bn = n * C, fill(false, C), fill(false, n * C)
     frame(k) = (zeros(k, d), zeros(k), zeros(k, d))
-    start = merge(online_state_exemplar(d, C, J, p, N, F, L, K), online_reports_exemplar(d, B),
-                  (; starts = zeros(d, C), C = 0, dim = 0, fc, x0c = v, at = (0.0, v), chains_checked = 0))
-    carried = merge(start,
-                    (; carried_control = zeros(L), carried_log_step = zeros(C), valid = false, cfc = fc,
-                       XT = zeros(C, d), csits = false, GXT = zeros(C, d), cinto = frame(C),
-                       cand_R = zeros(d, C), cand_F = zeros(C), cand_G = zeros(d, C)))
+    start() = merge(online_state_exemplar(d, C, J, p, N, F, L, K), online_reports_exemplar(d, B),
+                    (; starts = zeros(d, C), C = 0, dim = 0, fc, x0c = v, at = (0.0, v), chains_checked = 0))
+    kind === :start && return start()
+    kind === :carried && return merge(start(),
+                                      (; carried_control = zeros(L), carried_log_step = zeros(C), valid = false,
+                                         cfc = fc, XT = zeros(C, d), csits = false, GXT = zeros(C, d),
+                                         cinto = frame(C), cand_R = zeros(d, C), cand_F = zeros(C),
+                                         cand_G = zeros(d, C)))
     # a chart from carried draws: the window's `N` rows as the exemplar's number of draws
-    draws = (; D = zeros(d, N), GD = zeros(d, N), logw = zeros(N), ndraws = 0, w = zeros(N), used = 0, X0 = zeros(d, C),
-             control = zeros(L), numbers = zeros(7), previous = fc, DX = zeros(N, d), DG = zeros(N, d), fit = refitted)
+    kind === :draws && return (; D = zeros(d, N), GD = zeros(d, N), logw = zeros(N), ndraws = 0, w = zeros(N),
+                                 used = 0, X0 = zeros(d, C), control = zeros(L), numbers = zeros(7), previous = fc,
+                                 DX = zeros(N, d), DG = zeros(N, d), fit = refitted)
     # draws in a chart's frame: the window's `N` rows
-    frame_map = (; D = zeros(d, N), control = zeros(L), fc, DT = zeros(N, d), holds = false, R = zeros(d, N),
-                 zero_gradients = zeros(N, d), zero_lp = zeros(N), into = frame(N))
+    kind === :frame && return (; D = zeros(d, N), control = zeros(L), fc, DT = zeros(N, d), holds = false,
+                                 R = zeros(d, N), zero_gradients = zeros(N, d), zero_lp = zeros(N), into = frame(N))
     # the day's result (online_daily.jl): the window's `N` columns, the step's store of `K` draws a chain
-    result = (; X = zeros(d, N), lw = zeros(N), lpc = zeros(N), ncarried = 0, ess_c = 0.0, KS = zeros(d, K * C),
-              kstride = 0, counted = fill(false, C), cut = 0, ess_f = 0.0, carried = 0,
-              got = (zeros(d, N), zeros(N), zeros(N), 0, 0, 0, 0.0), X_next = zeros(d, N), lw_next = zeros(N),
-              lp_next = zeros(N), n_next = 0, fresh = 0, fresh_wanted = 0, ess_next = 0.0)
+    kind === :result && return (; X = zeros(d, N), lw = zeros(N), lpc = zeros(N), ncarried = 0, ess_c = 0.0,
+                                  KS = zeros(d, K * C), kstride = 0, counted = fill(false, C), cut = 0, ess_f = 0.0,
+                                  carried = 0, got = (zeros(d, N), zeros(N), zeros(N), 0, 0, 0, 0.0),
+                                  X_next = zeros(d, N), lw_next = zeros(N), lp_next = zeros(N), n_next = 0, fresh = 0,
+                                  fresh_wanted = 0, ess_next = 0.0)
     step = (; inverse_mass = v, adaptation = online_fixed_adaptation(1.0),
         # search!
         dim = 0, C = 0, charted = false, fc, single_count = 0, no_depth = 0, longest = 0, e = 0.0, seed_c = Int64(0),
@@ -331,8 +358,9 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc)
         chains_checked = 0)
     # each point takes the hints of its locals: a name it holds as a parameter takes its input's layout
     hints_for(params) = NamedTuple(k => v for (k, v) in pairs(step) if !(k in params))
-    (; start, carried, draws, frame = frame_map, result, step = hints_for(STEP_PARAMS), group = hints_for(GROUP_PARAMS),
-     coord = hints_for(COORD_PARAMS), absorb = (; chains_checked = 0, one = 0, n = 0, W = 0))
+    kind === :step ? hints_for(STEP_PARAMS) :
+    (; group = hints_for(GROUP_PARAMS), coord = hints_for(COORD_PARAMS),
+       absorb = (; chains_checked = 0, one = 0, n = 0, W = 0))
 end
 
 # An exemplar of what a group leaves for the barrier (`GROUP_OUT`), for `d` coordinates, `C` chains, segments of `n`
@@ -388,45 +416,6 @@ function PreWarmupHMC.online_entries(t::Target; chains::Integer, settings::Onlin
     # the kept draws of a call: up to one a chain in every round of a batch, since the stream yields only at its barriers
     buffer = C * Int(settings.rounds_per_batch)
     fc = online_frame_control(default_control, effects, shared, form, data)
-    hints = entry_hints(d, C, J, p, N, F, L, Int(settings.segment), Int(max_depth), buffer, K, fc)
-    start_inputs = (; X0 = zeros(d, C), rows = N, default_control, effects, shared, form, flat_segments = F,
-                    trace_length = length(ONLINE_TRACE_FIELDS), buffer, capacity = K, data)
-    start = compile_state_transition(online_start_phase, online_start!, start_inputs;
-                                     bindings = (; vg_model = bindings.vg_model), hints = hints.start,
-                                     outputs = (ONLINE_STATE..., ONLINE_REPORTS...))
-    if prepare
-        start_prepared = prepare_with_data(start)
-        start0 = transition!(start_prepared; X0 = zeros(d, C), data)
-        state0, reports0 = outputs_of(start0, ONLINE_STATE), outputs_of(start0, ONLINE_REPORTS)
-    else
-        start_prepared = nothing
-        state0 = online_state_exemplar(d, C, J, p, N, F, L, K)
-        reports0 = online_reports_exemplar(d, buffer)
-    end
-    carried_inputs = (; X0 = zeros(d, C), control = zeros(L), log_step = zeros(C), rows = N, default_control, effects,
-                      shared, form, flat_segments = F, trace_length = length(ONLINE_TRACE_FIELDS), buffer, capacity = K,
-                      data)
-    carried_bindings = (; vg_model = bindings.vg_model, frame_rows = bindings.frame_rows, sits = bindings.sits)
-    carried = compile_state_transition(online_carried_phase, online_carried_start!, carried_inputs;
-                                       bindings = carried_bindings, hints = hints.carried,
-                                       outputs = (ONLINE_STATE..., ONLINE_REPORTS...))
-    carried_prepared = prepare ? prepare_with_data(carried) : nothing
-    draws_inputs = (; D = zeros(d, N), GD = zeros(d, N), logw = zeros(N), ndraws = N, chains = C, default_control,
-                    effects, shared, form, sized.min_rows, levels = Int(settings.levels), data)
-    draws = compile_state_transition(online_draws_phase, online_draws_fit!, draws_inputs;
-                                     bindings = (; refit = bindings.refit), hints = hints.draws,
-                                     outputs = (:control, :X0, :numbers, :used))
-    draws_prepared = prepare ? prepare_with_data(draws) : nothing
-    frame_inputs = (; D = zeros(d, N), control = zeros(L), effects, shared, form, data)
-    frame = compile_state_transition(online_frame_phase, online_frame_map!, frame_inputs;
-                                     bindings = (; frame_rows = bindings.frame_rows, sits = bindings.sits),
-                                     hints = hints.frame, outputs = (:R, :holds))
-    (; weigh, weigh_prepared, weigh_inputs) = weigh_entry(d, N, settings.ess; prepare)
-    result_inputs = (; X = zeros(d, N), lw = fill(-Inf, N), lpc = zeros(N), ncarried = 0, ess_c = 0.0,
-                     KS = zeros(d, K * C), kstride = 1, counted = fill(false, C), cut = 0, ess_f = 0.0)
-    result = compile_state_transition(online_result_phase, online_daily_result!, result_inputs; hints = hints.result,
-                                      outputs = DAILY_RESULT_OUTPUTS)
-    result_prepared = prepare ? prepare_julia(result) : nothing
     inputs = (; n_seg = Int(settings.segment), max_depth = Int(max_depth), effects, shared, form, default_control,
               sized.band, sized.bulk_band,
               learn_bulk = settings.learn === :bulk, keep = Float64(settings.keep),
@@ -439,13 +428,6 @@ function PreWarmupHMC.online_entries(t::Target; chains::Integer, settings::Onlin
               rounds_per_batch = Int(settings.rounds_per_batch), buffer, sized.log_first_step,
               ess_carried = 0.0, mean_c = zeros(d), sd_c = ones(d), agree = PreWarmupHMC.DailySettings().agree,
               stop = false, data)
-    step_inputs = merge((; seeds = collect(Int64, 1:C)), inputs, state0, reports0)
-    step = compile_state_transition(online_step_point, :step!, step_inputs; bindings,
-                                    hints = hints.step,
-                                    outputs = (ONLINE_STATE..., ONLINE_REPORTS...))
-    step_prepared = prepare ? prepare_with_data(step) : nothing
-    grouped = groups ? online_group_entries(step_inputs, state0, bindings, hints, d, C, Int(settings.segment),
-                                            Int(settings.rounds_per_batch); prepare) : nothing
     entry_inputs, entry_inputs_bindings, entry_inputs_prepared = nothing, nothing, nothing
     if layout !== nothing
         entry_inputs, entry_inputs_bindings = online_inputs_entry(layout, family, settings, data)
@@ -457,10 +439,94 @@ function PreWarmupHMC.online_entries(t::Target; chains::Integer, settings::Onlin
                 "inputs are $sized"))
         end
     end
-    OnlineEntries(start, carried, draws, step, start_prepared, carried_prepared, draws_prepared, step_prepared, bindings,
-                  start_inputs, carried_inputs, draws_inputs, weigh, weigh_prepared, weigh_inputs, result,
-                  result_prepared, result_inputs, inputs, reports0, state0, C, N, entry_inputs, entry_inputs_prepared,
-                  entry_inputs_bindings, grouped, frame, frame_inputs, Ref{Any}(nothing))
+    # Every entry is compiled and prepared from this on its first use (`build_entry_part`), so entries hold only what
+    # their calls need.
+    plan = (; d, C, J, p, N, F, L, K, buffer, n_seg = Int(settings.segment), max_depth = Int(max_depth),
+            rounds_per_batch = Int(settings.rounds_per_batch), levels = Int(settings.levels),
+            ess = Float64(settings.ess), effects, shared, form, default_control, min_rows = sized.min_rows, fc, data,
+            prepare, groups)
+    OnlineEntries(bindings, inputs, C, N, entry_inputs, entry_inputs_prepared, entry_inputs_bindings, plan,
+                  Dict{Tuple{Symbol,Symbol},Any}(), ReentrantLock())
+end
+
+# The exemplars of the values one entry computes (`entry_hints`), for the entries' sizes: made for its compilation and
+# dropped after it, since a compiled entry keeps its own examples.
+plan_hints(q, kind) = entry_hints(q.d, q.C, q.J, q.p, q.N, q.F, q.L, q.n_seg, q.max_depth, q.buffer, q.K, q.fc, kind)
+
+# The state of the right shapes, in the order of `ONLINE_STATE`, without running the cold start: what the step and group
+# entries are compiled for. The cold start returns a state of exactly this layout.
+plan_state(q) = (s = online_state_exemplar(q.d, q.C, q.J, q.p, q.N, q.F, q.L, q.K);
+                 NamedTuple{ONLINE_STATE}(map(k -> s[k], ONLINE_STATE)))
+
+# An entry's constant inputs.
+function build_entry_part(E::OnlineEntries, kind::Symbol, ::Val{:inputs})
+    q = getfield(E, :plan)
+    (; d, C, N, L, K, F, buffer, effects, shared, form, default_control, data) = q
+    kind === :start ? (; X0 = zeros(d, C), rows = N, default_control, effects, shared, form, flat_segments = F,
+                        trace_length = length(ONLINE_TRACE_FIELDS), buffer, capacity = K, data) :
+    kind === :carried ? (; X0 = zeros(d, C), control = zeros(L), log_step = zeros(C), rows = N, default_control,
+                          effects, shared, form, flat_segments = F, trace_length = length(ONLINE_TRACE_FIELDS), buffer,
+                          capacity = K, data) :
+    kind === :draws ? (; D = zeros(d, N), GD = zeros(d, N), logw = zeros(N), ndraws = N, chains = C, default_control,
+                        effects, shared, form, q.min_rows, levels = q.levels, data) :
+    kind === :frame ? (; D = zeros(d, N), control = zeros(L), effects, shared, form, data) :
+    kind === :weigh ? weigh_inputs_of(d, N, q.ess) :
+    kind === :result ? (; X = zeros(d, N), lw = fill(-Inf, N), lpc = zeros(N), ncarried = 0, ess_c = 0.0,
+                         KS = zeros(d, K * C), kstride = 1, counted = fill(false, C), cut = 0, ess_f = 0.0) :
+    kind === :step ? merge((; seeds = collect(Int64, 1:C)), getfield(E, :inputs), plan_state(q),
+                           online_reports_exemplar(d, buffer)) :
+    throw(ArgumentError("no entry $kind"))
+end
+
+# An entry compiled with the entries' bindings.
+function build_entry_part(E::OnlineEntries, kind::Symbol, ::Val{:compiled})
+    q, b = getfield(E, :plan), getfield(E, :bindings)
+    hints = kind === :weigh ? weigh_hints(q.d, q.N) : plan_hints(q, kind)
+    inputs = entry_part(E, kind, :inputs)
+    state = (ONLINE_STATE..., ONLINE_REPORTS...)
+    kind === :start ? compile_state_transition(online_start_phase, online_start!, inputs;
+                                               bindings = (; vg_model = b.vg_model), hints,
+                                               outputs = state) :
+    kind === :carried ? compile_state_transition(online_carried_phase, online_carried_start!, inputs;
+                                                 bindings = (; vg_model = b.vg_model, frame_rows = b.frame_rows,
+                                                             sits = b.sits),
+                                                 hints, outputs = state) :
+    kind === :draws ? compile_state_transition(online_draws_phase, online_draws_fit!, inputs;
+                                               bindings = (; refit = b.refit), hints,
+                                               outputs = (:control, :X0, :numbers, :used)) :
+    kind === :frame ? compile_state_transition(online_frame_phase, online_frame_map!, inputs;
+                                               bindings = (; frame_rows = b.frame_rows, sits = b.sits),
+                                               hints, outputs = (:R, :holds)) :
+    kind === :weigh ? compile_state_transition(online_weigh_phase, online_daily_weigh!, inputs;
+                                               hints, outputs = DAILY_WEIGH_OUTPUTS) :
+    kind === :result ? compile_state_transition(online_result_phase, online_daily_result!, inputs;
+                                                hints, outputs = DAILY_RESULT_OUTPUTS) :
+    kind === :step ? compile_state_transition(online_step_point, :step!, inputs; bindings = b, hints,
+                                              outputs = state) :
+    throw(ArgumentError("no entry $kind"))
+end
+
+# An entry prepared natively; `nothing` for entries built with `prepare = false`, but for `frame`, which `frame_draws`
+# prepares whenever it is called.
+function build_entry_part(E::OnlineEntries, kind::Symbol, ::Val{:prepared})
+    getfield(E, :plan).prepare || kind === :frame || return nothing
+    entry = entry_part(E, kind, :compiled)
+    kind in (:weigh, :result) ? prepare_julia(entry) : prepare_with_data(entry)
+end
+
+# The cold start's state at the origin: run on the prepared start entry, or its layout with `prepare = false`; the
+# empty reports, the numbers the cold start returns in them, made without it.
+function build_entry_part(E::OnlineEntries, kind::Symbol, ::Val{:value})
+    q = getfield(E, :plan)
+    kind === :reports0 && return online_reports_exemplar(q.d, q.buffer)
+    if kind === :state0
+        q.prepare || return plan_state(q)
+        return outputs_of(transition!(entry_part(E, :start, :prepared); X0 = zeros(q.d, q.C), q.data), ONLINE_STATE)
+    end
+    kind === :groups || throw(ArgumentError("no part $kind"))
+    q.groups || return nothing
+    online_group_entries(entry_part(E, :step, :inputs), plan_state(q), getfield(E, :bindings), plan_hints(q, :groups),
+                         q.d, q.C, q.n_seg, q.rounds_per_batch; q.prepare)
 end
 
 # The group, absorb and coordinate entries, from the step's inputs and its start state's layout.
@@ -650,8 +716,7 @@ function PreWarmupHMC.frame_draws(E::OnlineEntries, control::AbstractVector, D::
     size(D, 1) == d || throw(DimensionMismatch("the draws have $(size(D, 1)) coordinates, the model $d"))
     M = size(D, 2)
     M > 0 || throw(ArgumentError("no draws to map"))
-    prepared = E.frame_prepared[]
-    prepared === nothing && (prepared = E.frame_prepared[] = prepare_with_data(E.frame))
+    prepared = E.frame_prepared
     c = collect(Float64, control)
     R, holds = fill(NaN, d, M), true
     # the window's shape, a batch at a time: the batch's draws first, then copies of its last

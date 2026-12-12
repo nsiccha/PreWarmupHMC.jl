@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.20
+
+- **`online_entries` compiles and prepares each entry on its first use**, so the result holds only what its calls
+  use. It compiled and natively prepared `start`, `carried`, `draws`, `step`, `weigh` and `result` (and compiled
+  `frame`) and ran the start, whatever the caller went on to call, and an entry holds its arrays several times over,
+  the chains' store and the window among them. So fitting and scoring charts from draws (`draws_chart`, `frame_draws`)
+  held every entry a run needs. Now an entry, its prepared form and its inputs, and `state0`, `reports0` and `groups`,
+  are made when a call or a read of the field first needs them, once (under a lock), and then kept; the fields read as
+  before. On Gaussian targets with 16 chains and `capacity = 1000`, `draws_chart` and `frame_draws` then hold 78 MiB
+  instead of 595 MiB at 220 coordinates and 500 rows, 145 MiB instead of 698 MiB at 1,000 rows, and 148 MiB instead
+  of 1,120 MiB at 420 coordinates and 500 rows. A cold run (`online_start`, `online_step`) holds 442 MiB instead of
+  554 MiB at 220 coordinates and 500 rows.
+- **`online_entries`' docstring gives the memory per coordinate**: building about 50 kB plus 0.16 kB a row of the
+  window, scoring about 50 kB plus 0.64 kB a row, a cold run about 1.9 MB plus 0.22 kB a row more (about 125 bytes a
+  chain and kept draw), so about 10 MB and 8 MB a coordinate with the default 16,000-row window.
+
 ## 0.1.19
 
 - **`draws_condition` is `Inf` when the draws' covariance is singular**, instead of throwing or returning a large

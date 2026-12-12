@@ -173,7 +173,9 @@ draws `R` and two condition numbers (`PreWarmupHMC.draws_condition`: the square 
 eigenvalue of the draws' covariance, 1 when they are round): `condition` in the chart's frame and `diagonal_condition`
 for a diagonal metric on the same draws. Both are `Inf` when there are no more draws than coordinates, since the
 covariance is then singular; `PreWarmupHMC.draws_condition(R[rows, :])` scores fewer coordinates at a time, such as one
-cell's.
+cell's. The entries compile and prepare each of their parts on its first use, so scoring holds only the two entries it
+uses: per coordinate about 50 kB plus 0.64 kB a row of the window (`rows`, 16,000 by default), against about 1.9 MB
+plus 0.22 kB a row more for a run (`PreWarmupHMC.online_entries`' docstring has the measurements).
 
 ## With WarmupHMC
 
