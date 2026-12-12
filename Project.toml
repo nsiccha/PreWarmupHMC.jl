@@ -1,6 +1,6 @@
 name = "PreWarmupHMC"
 uuid = "43c545f7-d0b4-41fe-bd80-6887ff200c43"
-version = "0.1.23"
+version = "0.1.24"
 
 [deps]
 ADTypes = "47edcb42-4c32-4615-8424-f2b9edc5f35b"
@@ -16,11 +16,12 @@ Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
 
 [weakdeps]
 ReactiveKernelMethods = "5337a054-8c84-4baa-b1c0-323172177eff"
+Treebars = "e1e568c4-3a56-40a4-95fa-9b9c6c16fccb"
 WarmupHMC = "60658175-6863-4866-a322-ab51a11c0cfe"
 
 [extensions]
 PreWarmupHMCReactiveKernelMethodsExt = ["ReactiveKernelMethods", "ReactiveKernels"]
-PreWarmupHMCWarmupHMCExt = ["WarmupHMC", "ReactiveKernelMethods", "ReactiveKernels"]
+PreWarmupHMCWarmupHMCExt = ["WarmupHMC", "ReactiveKernelMethods", "ReactiveKernels", "Treebars"]
 
 [compat]
 ADTypes = "1"
@@ -32,6 +33,7 @@ Preferences = "1"
 ReactiveKernelMethods = "0.1.55"
 ReactiveKernels = "0.1.656"
 ReactiveKernelsPPL = "0.1.380"
+Treebars = "0.1"
 WarmupHMC = "0.3.36"
 julia = "1.10"
 

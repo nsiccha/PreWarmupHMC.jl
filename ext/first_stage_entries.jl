@@ -881,9 +881,12 @@ end
 first_below(lp, level, left, stop, hi) =
     findall(i -> left[i] > 0.5 || !isfinite(lp[i]) || (stop[i] < 0 && !(hi[i] >= level)), eachindex(lp))
 
-function PreWarmupHMC.prewarmup(t::Target, pool::AbstractMatrix; chains::Integer = 16, seeds = 1:chains,
-                                seconds::Real = 600, max_steps::Integer = 1000, states::Integer = 4096,
-                                rounds::Integer = 64, data::NamedTuple = NamedTuple(), entries = nothing)
+PreWarmupHMC.prewarmup(t::Target, pool::AbstractMatrix; kwargs...) = run_prewarmup(nothing, t, pool; kwargs...)
+
+# The chart completion driver can observe the existing first_stage_run loop without exposing its state to callers.
+function run_prewarmup(each, t::Target, pool::AbstractMatrix; chains::Integer = 16, seeds = 1:chains,
+                       seconds::Real = 600, max_steps::Integer = 1000, states::Integer = 4096,
+                       rounds::Integer = 64, data::NamedTuple = NamedTuple(), entries = nothing)
     d, n = dimension(t), Int(chains)
     size(pool, 1) == d || throw(ArgumentError("the pool's points have $(size(pool, 1)) coordinates, the model $d"))
     size(pool, 2) >= n || throw(ArgumentError("$n chains start from the pool's first $n points; it has $(size(pool, 2))"))
@@ -895,7 +898,7 @@ function PreWarmupHMC.prewarmup(t::Target, pool::AbstractMatrix; chains::Integer
         entries
     E.dim == d && E.lanes == n && E.pool >= size(spare, 2) ||
         throw(ArgumentError("the entries were made for $(E.lanes) lanes of dimension $(E.dim) and a pool of $(E.pool)"))
-    took = @elapsed r = first_stage_run(E, X0; seeds = collect(Int64, seeds), pool = spare, rounds, seconds, data)
+    took = @elapsed r = first_stage_run(E, X0; seeds = collect(Int64, seeds), pool = spare, rounds, seconds, data, each)
     s = r.state
     lp = first_walker_lps(s.W, d)
     (; x = r.x, gradients = Int(sum(s.computed)), gradients_by_lane = Int.(s.computed), new_starts = Int(sum(s.attempts)),

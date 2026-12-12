@@ -3,6 +3,9 @@
 # name, and its draws against the route called directly with the same seeds; and eight schools started from a fit's
 # draws (`draws`), with the chart fitted from them and only the step sizes adapted, or cold when it does not hold.
 using Random
+if Base.find_package("WarmupHMC") !== nothing && Base.find_package("ReactiveKernelMethods") !== nothing
+    import Treebars
+end
 
 # The fields of a counted chain's result: those WarmupHMC's completion results and the chart route both have.
 const CHART_RESULT_FIELDS = (:posterior_position, :posterior_gradient, :posterior_log_density, :ess, :stepsize,
@@ -11,7 +14,7 @@ const CHART_RESULT_FIELDS = (:posterior_position, :posterior_gradient, :posterio
 
 # The route called directly: the seeds drawn from each RNG as the method draws them (the first stage's, then the
 # warm-up's), the first stage, then the entries until they finish. Returns the last state, each chain's kept draws and
-# the last look's row.
+# every fresh look with the number still warming at that step.
 function chart_route_directly(rngs, t, pool; settings)
     n = length(rngs)
     first_seeds = [Int64(rand(rng, UInt32)) for rng in rngs]
@@ -20,14 +23,14 @@ function chart_route_directly(rngs, t, pool; settings)
     E = PreWarmupHMC.online_entries(t; chains = n, settings)
     s = PreWarmupHMC.online_start(E, stage.x)
     X = [Vector{Float64}[] for _ in 1:n]
-    row = Float64[]
+    looks = []
     while true
         s, r = PreWarmupHMC.online_step(E, warmup_seeds, s)
         for k in 1:r.kept_count
             push!(X[r.kept_chain[k]], r.kept_X[:, k])
         end
-        isnan(r.look_row[1]) || (row = copy(r.look_row))
-        r.finished && return s, X, row
+        isnan(r.look_row[1]) || push!(looks, (copy(r.look_row), count(>(0.5), s.warming)))
+        r.finished && return s, X, looks
     end
 end
 
@@ -89,7 +92,17 @@ end
         pool8 = randn(Xoshiro(5), d8, 2n8)
 
         @testset "eight schools: the result, and the same draws as the route called directly" begin
-            out = complete([Xoshiro(100 + i) for i in 1:n8], t8; adaptation = :chart, init = pool8)
+            rngs = [Xoshiro(100 + i) for i in 1:n8]
+            reference = copy.(rngs)
+            events, live = [], String[]
+            root = Treebars.initialize_progress!(:state; description = "host")
+            function observe(event)
+                push!(events, event)
+                push!(live, Treebars.render_text(root))
+                true    # observing never requests a stop
+            end
+            out = complete(rngs, t8; adaptation = :chart, init = pool8, progress = root,
+                           description = "Schools", on_progress = observe)
             c = out.completion
             @test c.adaptation === :chart && c.quorum_met && c.stop_reason in (:all_completed, :evidence)
             @test c.n_requested == n8 && length(c.chains) == n8 && c.completed_chain_indices == map(r -> r.chain_index, out.results)
@@ -118,7 +131,27 @@ end
                 @test ch.status === (ch.chain_index in c.completed_chain_indices ? :completed : :stuck)
                 ch.status === :stuck && @test ch.stuck_reason in (:not_finite, :warming, :lagging)
             end
-            s, X, row = direct([Xoshiro(100 + i) for i in 1:n8], t8, pool8; settings = c.settings)
+            s, X, looks = direct(reference, t8, pool8; settings = c.settings)
+            @test rngs == reference
+            @test [e.phase for e in events if e.look === nothing] ==
+                  [:first_stage, :building_entries, :starting, :learning, :stream, :results]
+            @test occursin("Finding starting points", first(live)) && occursin("Schools", first(live))
+            @test occursin("Building sampling entries", live[2]) && occursin("first stage", live[2])
+            @test occursin("Preparing results", last(live))
+            @test occursin("last check", live[end - 1]) && occursin("bulk", live[end - 1])
+            @test Treebars.is_finished(only(root.children))
+            @test length(only(root.children).children) <= 12
+            Treebars.finalize_progress!(root)
+            checks = filter(e -> e.look !== nothing, events)
+            @test !isempty(checks) && length(checks) == length(looks)
+            for (event, (values, warming)) in zip(checks, looks)
+                l = event.look
+                @test event.phase === :stream && l.n_warming == warming
+                @test isequal([l.cut, l.n_counted, l.online_lockstep_gradient_calls, l.ess_bulk, l.ess_tail,
+                               l.rhat, l.rhat_all, l.z_agree], values)
+            end
+            @test events[end - 1].look.cut == c.cut
+            row = last(looks)[1]
             @test findall(s.counted) == c.completed_chain_indices && s.cut == c.cut
             @test c.online_lockstep_gradient_calls == Int(row[3])    # as the look that ended the run counted them
             @test all(r -> r.posterior_position == reduce(hcat, X[r.chain_index][1:s.cut]), out.results)
@@ -130,7 +163,10 @@ end
         @testset "eight schools from a fit's draws: the chart fitted from them, only the step sizes adapted" begin
             cold = cold8[].completion
             D, GD = fit_draws(cold8[])
-            out = complete([Xoshiro(100 + i) for i in 1:n8], t8; adaptation = :chart, draws = (; D, GD))
+            phases = Symbol[]
+            out = complete([Xoshiro(100 + i) for i in 1:n8], t8; adaptation = :chart, draws = (; D, GD),
+                           on_progress = e -> e.look === nothing && push!(phases, e.phase))
+            @test phases == [:preparing_draws, :building_entries, :starting, :stream, :results]
             c = out.completion
             @test c.adaptation === :chart && c.quorum_met && c.stop_reason in (:all_completed, :evidence)
             @test c.ess_bulk >= c.settings.ess && c.ess_tail >= c.settings.ess && c.rhat < c.settings.rhat
@@ -177,8 +213,11 @@ end
         @testset "draws that give no chart: the chains start cold from them, and the completion says so" begin
             D, _ = fit_draws(cold8[])
             draws = (; D, GD = fill(NaN, size(D)), log_step = 0.0)    # no draw has a finite gradient
+            phases = Symbol[]
             out = @test_logs (:warn, r":cold_fallback") match_mode = :any complete(
-                [Xoshiro(300 + i) for i in 1:n8], t8; adaptation = :chart, draws)
+                [Xoshiro(300 + i) for i in 1:n8], t8; adaptation = :chart, draws,
+                on_progress = e -> e.look === nothing && push!(phases, e.phase))
+            @test phases == [:preparing_draws, :building_entries, :starting, :learning, :stream, :results]
             c = out.completion
             @test c.chart.source === :cold_fallback && c.chart.draws.used == 0 && c.chart.draws.control[1] == 0
             @test c.quorum_met && c.chart.learned            # the warm-up learned a chart from the draws' starts
@@ -187,13 +226,18 @@ end
 
         @testset "keywords the route cannot honour are refused by name, before any chain starts" begin
             rngs = [Xoshiro(i) for i in 1:4]
+            # refused: callback controls a windowed run. Chart observation is read-only (decision 1emej1c).
             e = refusal(() -> complete(rngs, t8; adaptation = :chart, init = pool8, n_draws = 100, checkpoint_dir = "x",
-                                       scale_centering = true, progress = nothing, max_admitted_log_mass_gap = 10,
+                                       scale_centering = true, callback = nothing, max_admitted_log_mass_gap = 10,
                                        nonlinear_adapt = true))
             @test e isa ArgumentError
-            for k in ("n_draws", "checkpoint_dir", "scale_centering", "progress", "max_admitted_log_mass_gap",
+            for k in ("n_draws", "checkpoint_dir", "scale_centering", "callback", "max_admitted_log_mass_gap",
                       "nonlinear_adapt")
                 @test occursin("`$k`", e.msg)
+            end
+            # refused: a one-event observer, Treebars parent and string title are required when set (1emej1c).
+            for kw in ((; on_progress = () -> true), (; progress = 42), (; description = 42))
+                @test refusal(() -> complete(rngs, t8; adaptation = :chart, init = pool8, kw...)) isa ArgumentError
             end
             @test rngs[1] == Xoshiro(1)                               # refused before a seed was drawn
             e = refusal(() -> complete(rngs, t8; adaptation = :chart))
@@ -227,6 +271,35 @@ end
             @test e isa ArgumentError && occursin("`grace_seconds` was removed", e.msg)
         end
 
+        @testset "a fresh check with an undefined R-hat, then steps without checks" begin
+            ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCWarmupHMCExt)
+            events = []
+            root = Treebars.initialize_progress!(:state)
+            p = ext.ChartProgress(root, event -> push!(events, event))
+            state = (; rounds = 40, warming = [0.0, 0.0, 1.0], kept = [10, 8, 0])
+            row = [8.0, 2, 300, 5, 6, NaN, NaN, NaN]
+            ext.report_step!(p, false, state, (; look_row = row))
+            labels = length(root.children)
+            fill!(row, NaN)
+            for _ in 1:50
+                ext.report_step!(p, false, state, (; look_row = row))
+            end
+            look = only(events).look
+            @test look.cut == 8 && look.n_warming == 1 && isnan(look.rhat)
+            @test length(root.children) == labels && occursin("8 draws per chain", Treebars.render_text(root))
+            Treebars.finalize_progress!(root)
+        end
+
+        @testset "the observer's exception fails only the sampler node" begin
+            root = Treebars.initialize_progress!(:state)
+            failure = ErrorException("host failed")
+            e = refusal(() -> complete([Xoshiro(i) for i in 1:n8], t8; adaptation = :chart, init = pool8,
+                                       progress = root, on_progress = _ -> throw(failure)))
+            @test e === failure
+            @test Treebars.is_failed(only(root.children)) && Treebars.is_running(root)
+            Treebars.finalize_progress!(root)
+        end
+
         @testset "the sampling cost of a chain left out with kept draws" begin
             ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCWarmupHMCExt)
             # four slots: counted with three kept draws, left out with two, counted with one, left out with none
@@ -250,8 +323,17 @@ end
             @test e isa WarmupHMC.CompletionQuorumError && e.outcome.completion.stop_reason === :quorum_unmet
             @test e.outcome.completion.n_completed == n - 1 && e.outcome.completion.min_completed == n
             # a host that stops the run before its evidence gets no fit: the quorum is unmet whatever the count
+            events = []
+            polls = Ref(0)
+            function stop()
+                polls[] += 1
+                @test last(events).phase === :learning
+                true
+            end
             e = refusal(() -> complete([Xoshiro(200 + i) for i in 1:n], t; adaptation = :chart, init = pool,
-                                       stop_requested = () -> true))
+                                       stop_requested = stop, on_progress = event -> push!(events, event)))
+            @test polls[] == 1 && all(e -> e.look === nothing, events)
+            @test last(events).phase === :results
             @test e isa WarmupHMC.CompletionQuorumError && e.outcome.completion.stop_reason === :stopped
             @test isempty(e.outcome.results)
         end

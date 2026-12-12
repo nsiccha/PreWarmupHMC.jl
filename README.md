@@ -214,6 +214,46 @@ No first stage runs: the chart is fitted from the draws, the chains start at dra
 only their step sizes adapt. When the draws give no chart, or the chart does not hold the starts, the chains start
 cold from the draws and learn a chart in warm-up, with a warning.
 
+### Watching chart completion (0.1.24)
+
+Pass a [Treebars](https://github.com/nsiccha/Treebars.jl) parent to see the current phase and latest numbers.
+For a host that needs every check, pass `on_progress` with or without a display. Both are off by default.
+
+```julia
+using Treebars
+
+last_check = Ref{Any}(nothing)
+function observe(event)
+    if event.look === nothing
+        @info "Sampler phase" phase = event.phase
+    else
+        last_check[] = event.look
+    end
+end
+outcome = with_progress(:state; description = "Fit") do parent
+    WarmupHMC.completion_warmup_mcmc(rngs, target; adaptation = :chart, init = x0,
+        progress = parent, description = "Chains", on_progress = observe)
+end
+```
+
+The sampler updates one child of `parent` in place. The title defaults to `"MCMC"`. Use `Treebars.render_text(parent)`
+to inspect a live state tree. The observer receives immutable named tuples synchronously.
+
+- A phase starts with `event.look === nothing`. In order, `event.phase` is `:first_stage` (or `:preparing_draws`
+  with saved draws), `:building_entries`, `:starting`, `:learning`, `:stream`, then `:results`. A successful start from a
+  fitted chart skips learning. An early stop can skip sampling. Each phase names the work in progress. Julia can
+  spend minutes compiling a function on its first call, even after `:building_entries`. The counters for a phase
+  update when calls return.
+- Each new diagnostic check during `:stream` supplies `event.look`, including a check on the final step. Read `cut`
+  draws per counted chain, `n_counted`, `n_warming`, `ess_bulk`, `ess_tail` and `rhat`. The cost
+  `online_lockstep_gradient_calls` covers chart learning and sampling, excluding initialization and result
+  evaluation. The remaining fields follow `online_step`'s `look_row`. `rhat_all` measures agreement across chains
+  with enough draws, and `z_agree` measures agreement with carried estimates. An unevaluated diagnostic is `NaN`.
+
+The sampler ignores observer return values and propagates observer errors. Keep observers quick. To request an
+early stop, use `stop_requested = () -> ...`, polled before each online step after setup. A Treebars interrupt
+can feed that predicate explicitly. The windowed sampler's `callback` doesn't apply here.
+
 ## Emitted code
 
 The entries are ReactiveKernelMethods methods, so their sources come from ReactiveKernelMethods: with the model's

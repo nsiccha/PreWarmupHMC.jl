@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.24
+
+- **Live progress for `completion_warmup_mcmc(..., adaptation = :chart)`.** Pass a Treebars parent as
+  `progress` and optionally a `description` to watch setup, learning, sampling and results. The sampler
+  updates one child in place. With or without a display, `on_progress` receives every phase start and
+  each new diagnostic check, including the last. Both are opt-in. `stop_requested()` remains the stop hook.
+
 ## 0.1.23
 
 - **A coupled cell's `centre_features` may read another cell's effects.** Before, `Target` and `online_rkppl_model`

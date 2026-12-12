@@ -8,6 +8,7 @@ module PreWarmupHMCWarmupHMCExt
 
 using PreWarmupHMC: PreWarmupHMC, Target, default_family, default_settings, window_size
 using WarmupHMC: WarmupHMC
+using Treebars: ProgressNode, with_progress, update_progress!
 
 function WarmupHMC.completion_warmup_mcmc(rngs::AbstractVector, t::Target; adaptation = nothing, kwargs...)
     adaptation === :chart ||
@@ -26,13 +27,11 @@ const REFUSED = Dict{Symbol,String}(
     :overwrite => "the chart route writes no checkpoints",
     :scale_centering => "the chart route learns its own frame (the chart); scale centering belongs to the windowed " *
                         "adaptation",
-    :callback => "the chart route has no warm-up windows to call back at; pass `stop_requested` to end it",
+    :callback => "the chart route has no warm-up windows; use `on_progress` to observe it or `stop_requested` to end it",
     :stuck_stepsize_ratio => "the chart route counts chains by its own rule (at least half the median number of " *
                              "kept draws, and 8, with every chain's draws agreeing)",
     :max_admitted_divergent_fraction => "the chart route counts chains by its own rule, not by their divergences",
     :max_admitted_log_mass_gap => "the chart route counts chains by its own rule, not by a mass comparison",
-    :progress => "the chart route does not draw a progress tree yet",
-    :description => "it names the progress tree, which the chart route does not draw yet",
 )
 
 function refuse(kwargs)
@@ -125,9 +124,72 @@ function slot_costs(steps, counted, cut)
     (; all, retained)
 end
 
-function chart_completion(rngs::AbstractVector, t::Target; init = missing, draws = nothing, min_completed = nothing,
-                          settings = nothing, family = nothing, first_stage::NamedTuple = (;),
-                          stop_requested = nothing, kwargs...)
+# One node per run. Keep the observer out of the specialization of the sampling loop. Only the immutable
+# snapshots cross this boundary, and the observer's return value has no bearing on the stopping rule.
+struct ChartProgress{N}
+    node::N
+    observer::Any
+end
+
+function phase!(p, phase, message)
+    update_progress!(p.node, message)
+    p.observer === nothing || p.observer((; phase, look = nothing))
+    nothing
+end
+
+function first_stage_updates(node)
+    node === nothing && return nothing
+    calls = 0
+    function each(s)
+        calls += 1
+        update_progress!(node, nothing; first_stage = "call $calls, $(Int(sum(s.computed))) gradients")
+    end
+end
+
+# online_look_row is new only on a check. Read the cut (always present then), not a diagnostic that may be NaN.
+# The final step can carry a check too. Its counted set is the look's, even before the run has finished.
+function report_step!(p, learning, s, r)
+    row = r.look_row
+    if learning
+        p.node === nothing || update_progress!(p.node, nothing; learning = "$(Int(s.transitions)) transitions")
+        s.phase == 2 && phase!(p, :stream, "Sampling")
+        return
+    end
+    p.node === nothing && isnan(row[1]) && return
+    warming = count(>(0.5), s.warming)
+    if p.node !== nothing
+        update_progress!(p.node, nothing; stream = "round $(Int(s.rounds)), $(Int(sum(s.kept))) draws kept",
+                         warming = "$warming of $(length(s.warming)) chains")
+    end
+    isnan(row[1]) && return
+    look = (; cut = Int(row[1]), n_counted = Int(row[2]), n_warming = warming,
+            online_lockstep_gradient_calls = Int(row[3]), ess_bulk = row[4], ess_tail = row[5],
+            rhat = row[6], rhat_all = row[7], z_agree = row[8])
+    if p.node !== nothing
+        all_chains = isnan(look.rhat_all) ? "" : ", all $(round(look.rhat_all; sigdigits = 5))"
+        update_progress!(p.node, nothing;
+            last_check = "$(look.cut) draws per chain, $(look.n_counted) chains counted",
+            online_lockstep_gradients = look.online_lockstep_gradient_calls,
+            ESS = "bulk $(round(look.ess_bulk; sigdigits = 4)), tail $(round(look.ess_tail; sigdigits = 4))",
+            R_hat = "counted $(round(look.rhat; sigdigits = 5))$all_chains")
+    end
+    p.observer === nothing || p.observer((; phase = :stream, look))
+    nothing
+end
+
+function chart_completion(rngs, t; progress = nothing, description = "MCMC", on_progress = nothing, kwargs...)
+    progress === nothing || progress isa ProgressNode || throw(ArgumentError("progress must be a Treebars node or nothing"))
+    description isa AbstractString || throw(ArgumentError("description must be a string"))
+    on_progress === nothing || applicable(on_progress, (; phase = :first_stage, look = nothing)) ||
+        throw(ArgumentError("on_progress must accept one event with fields phase and look"))
+    with_progress(progress; description) do node
+        run_chart(ChartProgress(node, on_progress), rngs, t; kwargs...)
+    end
+end
+
+function run_chart(p, rngs::AbstractVector, t::Target; init = missing, draws = nothing, min_completed = nothing,
+                   settings = nothing, family = nothing, first_stage::NamedTuple = (;),
+                   stop_requested = nothing, kwargs...)
     refuse(kwargs)
     n, d = length(rngs), length(t.names)
     Base.require_one_based_indexing(rngs)
@@ -150,15 +212,25 @@ function chart_completion(rngs::AbstractVector, t::Target; init = missing, draws
     first_seeds = [Int64(rand(rng, UInt32)) for rng in rngs]
     warmup_seeds = [Int64(rand(rng, UInt32)) for rng in rngs]
     began = time_ns()
+    ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
     if carried === nothing
-        stage = PreWarmupHMC.prewarmup(t, pool; chains = n, seeds = first_seeds, first_stage...)
-        E = PreWarmupHMC.online_entries(t; chains = n, settings, family)
-        s = PreWarmupHMC.online_start(E, stage.x)
-        source, fitted, initialization = :learned, nothing, Int(stage.gradients)
+        phase!(p, :first_stage, "Finding starting points")
+        stage = ext.run_prewarmup(first_stage_updates(p.node), t, pool; chains = n, seeds = first_seeds, first_stage...)
+        initialization = Int(stage.gradients)
     else
+        phase!(p, :preparing_draws, "Preparing saved draws")
         stage = nothing
         GD, initialization = carried_gradients(t, carried)
-        E = PreWarmupHMC.online_entries(t; chains = n, settings, family)
+        update_progress!(p.node, nothing; saved_draws = size(carried.D, 2))
+    end
+    phase!(p, :building_entries, "Building sampling entries")
+    E = PreWarmupHMC.online_entries(t; chains = n, settings, family)
+    if carried === nothing
+        phase!(p, :starting, "Starting chains")
+        s = PreWarmupHMC.online_start(E, stage.x)
+        source, fitted = :learned, nothing
+    else
+        phase!(p, :starting, "Fitting the chart and starting chains from saved draws")
         # `draws_start`, in its two steps so the fit's numbers are reported: the chart from the draws, then the chains
         # started at the draws in that chart, or cold from them when it does not hold them (`carried_start`).
         fit = PreWarmupHMC.draws_chart(E, carried.D, GD)
@@ -176,9 +248,14 @@ function chart_completion(rngs::AbstractVector, t::Target; init = missing, draws
     X = [Vector{Float64}[] for _ in 1:n]
     div = [Bool[] for _ in 1:n]
     steps = [Int[] for _ in 1:n]
+    s.phase < 2 ? phase!(p, :learning, "Learning the chart") : phase!(p, :stream, "Sampling")
     while true
         stop = stop_requested !== nothing && stop_requested() === true
+        learning = s.phase < 2
         s, r = PreWarmupHMC.online_step(E, warmup_seeds, s; stop)
+        if p.node !== nothing || p.observer !== nothing
+            report_step!(p, learning, s, r)
+        end
         for k in 1:r.kept_count
             c = r.kept_chain[k]
             push!(X[c], r.kept_X[:, k])
@@ -187,7 +264,7 @@ function chart_completion(rngs::AbstractVector, t::Target; init = missing, draws
         end
         r.finished && break
     end
-    ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
+    phase!(p, :results, "Preparing results")
     # The online run's gradients in lockstep, as the method counts its cost: `chains` a round of the stream and the
     # longest step-size search for every chain. The entries compute a chain's whole trajectory when it starts, so a
     # trajectory in flight at the end or at a learning barrier costs requests the lockstep count does not hold, and a
@@ -199,7 +276,7 @@ function chart_completion(rngs::AbstractVector, t::Target; init = missing, draws
     costs = slot_costs(steps, s.counted, cut)
     # A counted chain's draws are its first `cut` kept draws, those the end's evidence read. The route reports no log
     # density or gradient at a kept draw; they are evaluated here, one gradient a draw (`result_gradient_calls`).
-    results = map(counted) do i
+    results = map(enumerate(counted)) do (index, i)
         P = reduce(hcat, X[i][1:cut]; init = zeros(d, 0))
         G, g = zeros(d, cut), zeros(d)
         lp = map(1:cut) do j
@@ -208,6 +285,7 @@ function chart_completion(rngs::AbstractVector, t::Target; init = missing, draws
             v
         end
         ess = [Float64(ext.online_coordinate_diagnostics(P[k, :], 1, cut)[1]) for k in 1:d]
+        p.node === nothing || update_progress!(p.node, nothing; results = "$index of $(length(counted)) chains")
         sampling = costs.retained[i]
         (; posterior_position = P, posterior_gradient = G, posterior_log_density = lp, ess,
          stepsize = Float64(s.step[i]), n_divergent_samples = count(div[i][1:cut]),
@@ -264,6 +342,7 @@ function chart_completion(rngs::AbstractVector, t::Target; init = missing, draws
         seeds = (; first_stage = stage === nothing ? nothing : first_seeds, warmup = warmup_seeds), settings,
         selection_warning = "")
     outcome = (; results, completion)
+    update_progress!(p.node, string(stop_reason); result_gradients, online_lockstep_gradients = online_lockstep)
     quorum_met || throw(WarmupHMC.CompletionQuorumError(outcome))
     outcome
 end

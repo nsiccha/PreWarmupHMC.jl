@@ -2,7 +2,7 @@
 
 julia_version = "1.10.12"
 manifest_format = "2.0"
-project_hash = "362508036755434bc1e1a3ec3a58f4acfc2769d1"
+project_hash = "ada611eb683247c87f1cef1802757c71fc51a680"
 
 [[deps.ADTypes]]
 deps = ["PrecompileTools"]
@@ -1018,12 +1018,12 @@ version = "0.2.4"
 deps = ["ADTypes", "DifferentiationInterface", "Enzyme", "LineSearches", "LinearAlgebra", "PrecompileTools", "Preferences", "ReactiveKernels", "ReactiveKernelsPPL", "Statistics"]
 path = "../.."
 uuid = "43c545f7-d0b4-41fe-bd80-6887ff200c43"
-version = "0.1.23"
-weakdeps = ["ReactiveKernelMethods", "WarmupHMC"]
+version = "0.1.24"
+weakdeps = ["ReactiveKernelMethods", "Treebars", "WarmupHMC"]
 
     [deps.PreWarmupHMC.extensions]
     PreWarmupHMCReactiveKernelMethodsExt = ["ReactiveKernelMethods", "ReactiveKernels"]
-    PreWarmupHMCWarmupHMCExt = ["WarmupHMC", "ReactiveKernelMethods", "ReactiveKernels"]
+    PreWarmupHMCWarmupHMCExt = ["WarmupHMC", "ReactiveKernelMethods", "ReactiveKernels", "Treebars"]
 
 [[deps.PreallocationTools]]
 deps = ["Adapt", "ArrayInterface", "PrecompileTools", "SciMLPublic"]
