@@ -115,6 +115,26 @@ carried_gradients(t::Target, carried) =
 # warm-up, or it kept too few draws to count.
 left_out_reason(s, i) = !isfinite(s.F[i]) ? :not_finite : s.warming[i] != 0 ? :warming : :lagging
 
+const NO_CHECKS = (; n = 0, first_ess = nothing, waiting_for_rhat = 0, waiting_for_rhat_all = 0)
+
+# Only the cut identifies a fresh check. Between checks progress and R-hat retain their last values.
+# This driver uses the standard end rule, including for starts from saved draws. Once the counted chains
+# pass, use the entry's verdict for all chains: the row alone does not say whether every draw was finite.
+function record_check(checks, s, r, settings)
+    isnan(r.look_row[1]) && return checks
+    (; n, first_ess, waiting_for_rhat, waiting_for_rhat_all) = checks
+    n += 1
+    if r.progress == 1   # the smaller of bulk and tail ESS has reached the target
+        first_ess === nothing && (first_ess = n)
+        if !(s.rhat < settings.rhat)
+            waiting_for_rhat += 1
+        elseif !r.finished || s.stopped
+            waiting_for_rhat_all += 1
+        end
+    end
+    (; n, first_ess, waiting_for_rhat, waiting_for_rhat_all)
+end
+
 # The leapfrog steps (one target gradient each) behind each chain's kept draws: `all` over every kept draw of the
 # chain, counted or not, and `retained` over the first `cut` of a counted chain, those its result returns (0 for a
 # chain that does not count). `steps[i]` holds chain i's kept draws' steps in order, `counted[i]` whether it counts.
@@ -245,6 +265,7 @@ function run_chart(p, rngs::AbstractVector, t::Target; init = missing, draws = n
             "; the chains start cold from the draws and learn a chart in warm-up (completion.chart.source = " *
             ":cold_fallback)"
     end
+    checks = NO_CHECKS
     X = [Vector{Float64}[] for _ in 1:n]
     div = [Bool[] for _ in 1:n]
     steps = [Int[] for _ in 1:n]
@@ -262,6 +283,7 @@ function run_chart(p, rngs::AbstractVector, t::Target; init = missing, draws = n
             push!(div[c], r.kept_div[k] != 0)
             push!(steps[c], Int(r.kept_steps[k]))
         end
+        checks = record_check(checks, s, r, settings)
         r.finished && break
     end
     phase!(p, :results, "Preparing results")
@@ -340,7 +362,7 @@ function run_chart(p, rngs::AbstractVector, t::Target; init = missing, draws = n
                       (; gradients = Int(stage.gradients), below = stage.below, level = stage.level,
                        timed = stage.timed, status = stage.status),
         seeds = (; first_stage = stage === nothing ? nothing : first_seeds, warmup = warmup_seeds), settings,
-        selection_warning = "")
+        selection_warning = "", checks)
     outcome = (; results, completion)
     update_progress!(p.node, string(stop_reason); result_gradients, online_lockstep_gradients = online_lockstep)
     quorum_met || throw(WarmupHMC.CompletionQuorumError(outcome))

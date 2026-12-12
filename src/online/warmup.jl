@@ -44,9 +44,14 @@ in the bulk, draws made before that are no longer learned from. The newest segme
 holds as many as the latest `keep` of the learning part can be (whole segments), and `:evidence` holds 16,000.
 `levels` zooms of the search for each effect's `rho`.
 
-The resumable entries ([`online_entries`](@ref)) end the stream on evidence instead of on `draws`: once the smallest
-bulk ESS and the smallest tail ESS over every coordinate of the chains that count are at least `ess` and the largest
-rank-normalized R-hat is below `rhat`, looked at every `look` kept draws of the median chain. They hold at most
+The resumable entries ([`online_entries`](@ref)) check the stream at batch boundaries every `look` kept draws of the
+median chain. The standard rule requires the minimum bulk and tail effective sample sizes (ESS) across coordinates
+of the counted chains to reach `ess`. The maximum rank-normalized R-hat must also fall below `rhat` for those chains,
+then for all chains with at least eight kept draws. Lowering `ess` alone may save no draws. For a smoke test only,
+`default_settings(t; chains = 4, ess = 40.0, rhat = 1.05)` accepts weaker agreement than the default 1.01.
+Neither setting limits elapsed time. See [`online_step`](@ref) for stopping early.
+
+The entries hold at most
 `capacity` kept draws a chain for these looks (an even number, at least 16): when a chain's store is full, every chain
 keeps every other stored draw, and from then on every second kept draw is stored (later every fourth, and so on). Up to
 then the looks read every kept draw. `draws` is not read by the entries; this warm-up (`online_warmup`) still ends on

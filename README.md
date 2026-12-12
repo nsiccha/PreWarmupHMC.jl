@@ -203,6 +203,26 @@ gradient requests, is `nothing`. `min_completed` sets how many chains
 must count, and `settings`, `family` and `first_stage` pass through to the route. WarmupHMC's own keywords that the
 route cannot honour, such as `n_draws` or `checkpoint_dir`, are refused by name.
 
+### What kept the chains running?
+
+The sampler checks the smallest bulk and tail effective sample sizes (ESS) across coordinates. Even when both
+reach `settings.ess`, the largest R-hat must fall below `settings.rhat` for the counted chains and then for all
+chains with at least eight kept draws. A lagging chain can delay completion. Lowering `ess` alone may save no draws.
+
+Read `completion.checks` to see which test delayed the run. `n` counts diagnostic checks, including the final one.
+`first_ess` is the first check number (starting at 1) that met both ESS targets, or `nothing` if none did.
+Of the checks meeting both targets, `waiting_for_rhat` counts those that failed the counted chains' R-hat test
+and `waiting_for_rhat_all` counts those that passed it but failed the second test. ESS can fall again, so later
+checks can miss both counts.
+
+For a smoke test with four RNGs, pass `settings = PreWarmupHMC.default_settings(target; chains = 4, ess = 40.0, rhat = 1.05)`.
+This accepts weaker agreement than the default 1.01. Keep the inference criteria for real fits. To limit sampling
+time, pass a `stop_requested` predicate. The sampler polls it before each online step after setup. If stopped
+before meeting the evidence, it throws `WarmupHMC.CompletionQuorumError`. Inspect `err.outcome.completion.checks`
+for diagnostics. Before the first check all counts are zero. Any partial draws belong to an incomplete run.
+
+### Starting from saved draws
+
 To start from an existing fit instead, pass its draws (one a column) and, if you have them, the gradients at them:
 
 ```julia

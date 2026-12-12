@@ -36,21 +36,32 @@ end
 
 # The route from carried draws called directly: the warm-up seeds as the method draws them (after the first stage's,
 # which it draws but does not use), `draws_start`, then the entries until they finish. Returns the state after the
-# start, the last state and each chain's kept draws.
-function draws_route_directly(rngs, t, D, GD; settings)
+# start, the last state, each chain's kept draws, the diagnostic rows and the total number of steps.
+function draws_route_directly(rngs, t, D, GD; settings, stop_after_check = false)
     n = length(rngs)
     foreach(rng -> rand(rng, UInt32), rngs)
     warmup_seeds = [Int64(rand(rng, UInt32)) for rng in rngs]
     E = PreWarmupHMC.online_entries(t; chains = n, settings)
     s0 = PreWarmupHMC.draws_start(E, D, GD)
     s, X = s0, [Vector{Float64}[] for _ in 1:n]
+    rows, calls = Vector{Float64}[], 0
     while true
-        s, r = PreWarmupHMC.online_step(E, warmup_seeds, s)
+        calls += 1
+        s, r = PreWarmupHMC.online_step(E, warmup_seeds, s; stop = stop_after_check && !isempty(rows))
+        isnan(r.look_row[1]) || push!(rows, copy(r.look_row))
         for k in 1:r.kept_count
             push!(X[r.kept_chain[k]], r.kept_X[:, k])
         end
-        r.finished && return s0, s, X
+        r.finished && return s0, s, X, rows, calls
     end
+end
+
+# Independent tally from the raw diagnostics of these finite draws, including the final check.
+function expected_checks(rows, settings)
+    enough(row) = row[4] >= settings.ess && row[5] >= settings.ess
+    (; n = length(rows), first_ess = findfirst(enough, rows),
+       waiting_for_rhat = count(row -> enough(row) && !(row[6] < settings.rhat), rows),
+       waiting_for_rhat_all = count(row -> enough(row) && row[6] < settings.rhat && !(row[7] < settings.rhat), rows))
 end
 
 refusal(f) = try
@@ -183,7 +194,9 @@ end
             for r in out.results
                 @test propertynames(r) == CHART_RESULT_FIELDS && size(r.posterior_position) == (d8, c.cut)
             end
-            s0, s, X = direct_draws([Xoshiro(100 + i) for i in 1:n8], t8, D, GD; settings = c.settings)
+            s0, s, X, rows, _ = direct_draws([Xoshiro(100 + i) for i in 1:n8], t8, D, GD; settings = c.settings)
+            @test c.checks == expected_checks(rows, c.settings)
+            @test 1 <= c.checks.first_ess <= c.checks.n
             @test Int(s0.phase) == 2 && s0.control == c.chart.control
             @test findall(s.counted) == c.completed_chain_indices && s.cut == c.cut
             @test all(r -> r.posterior_position == reduce(hcat, X[r.chain_index][1:s.cut]), out.results)
@@ -192,7 +205,47 @@ end
             @test out2.completion.initialization_gradient_calls == size(D, 2)
             @test out2.completion.lockstep_gradient_calls == size(D, 2) + c.lockstep_gradient_calls
             @test out2.completion.chart.control == c.chart.control
+            @test out2.completion.checks == c.checks
             @test map(r -> r.posterior_position, out2.results) == map(r -> r.posterior_position, out.results)
+        end
+
+        @testset "a forced final check is included even when it reads the same draws" begin
+            D, GD = fit_draws(cold8[])
+            settings = PreWarmupHMC.default_settings(t8; chains = n8)
+            rngs = [Xoshiro(100 + i) for i in 1:n8]
+            _, s, X, rows, calls = direct_draws(copy.(rngs), t8, D, GD; settings, stop_after_check = true)
+            @test s.stopped && length(rows) == 2 && isequal(first(rows), last(rows))
+            polls = Ref(0)
+            e = refusal(() -> complete(rngs, t8; adaptation = :chart, draws = (; D, GD), settings,
+                                       stop_requested = () -> (polls[] += 1) == calls))
+            @test e isa WarmupHMC.CompletionQuorumError
+            c = e.outcome.completion
+            @test c.stop_reason === :stopped && !c.quorum_met && c.checks == expected_checks(rows, settings)
+            @test c.n_samples > 0 && c.cut == s.cut
+            @test all(r -> r.posterior_position == reduce(hcat, X[r.chain_index][1:s.cut]), e.outcome.results)
+        end
+
+        @testset "only fresh checks meeting both ESS targets count towards an R-hat wait" begin
+            ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCWarmupHMCExt)
+            settings = PreWarmupHMC.default_settings(t8; chains = 4, ess = 40.0, rhat = 1.05)
+            function check(prev, bulk, tail, rhat, rhat_all = NaN; finished = false, stopped = false)
+                row = [50.0, 3, 500, bulk, tail, rhat, rhat_all, NaN]
+                r = (; look_row = row, progress = min(1.0, min(bulk, tail) / settings.ess), finished)
+                ext.record_check(prev, (; rhat, stopped), r, settings)
+            end
+            @test check(ext.NO_CHECKS, 45, 50, 1.01, 1.03; finished = true) ==
+                  (; n = 1, first_ess = 1, waiting_for_rhat = 0, waiting_for_rhat_all = 0)
+            start = check(ext.NO_CHECKS, 40, 39, 1.06)
+            @test start == (; n = 1, first_ess = nothing, waiting_for_rhat = 0, waiting_for_rhat_all = 0)
+            met = check(start, 40, 40, 1.05)  # ESS is inclusive, R-hat is strict
+            @test met == (; n = 2, first_ess = 2, waiting_for_rhat = 1, waiting_for_rhat_all = 0)
+            @test ext.record_check(met, (; rhat = 1.05), (; look_row = fill(NaN, 8), progress = 1.0), settings) == met
+            fell = check(met, 39, 50, 1.07)
+            lagging = check(fell, 45, 50, 1.01, 1.05)
+            @test lagging == (; n = 4, first_ess = 2, waiting_for_rhat = 1, waiting_for_rhat_all = 1)
+            @test check(lagging, 45, 50, 1.01, 1.03; finished = true) == merge(lagging, (; n = 5))
+            @test check(lagging, 45, 50, 1.01; finished = true, stopped = true).waiting_for_rhat_all == 2
+            @test check(lagging, 45, 50, NaN).waiting_for_rhat == 2
         end
 
         @testset "the draws' gradients: the caller's cost no evaluation; missing ones, one a draw" begin
@@ -322,6 +375,8 @@ end
                                        min_completed = n))
             @test e isa WarmupHMC.CompletionQuorumError && e.outcome.completion.stop_reason === :quorum_unmet
             @test e.outcome.completion.n_completed == n - 1 && e.outcome.completion.min_completed == n
+            @test e.outcome.completion.checks == out.completion.checks
+            @test 1 <= out.completion.checks.first_ess <= out.completion.checks.n
             # a host that stops the run before its evidence gets no fit: the quorum is unmet whatever the count
             events = []
             polls = Ref(0)
@@ -336,6 +391,8 @@ end
             @test last(events).phase === :results
             @test e isa WarmupHMC.CompletionQuorumError && e.outcome.completion.stop_reason === :stopped
             @test isempty(e.outcome.results)
+            @test e.outcome.completion.checks ==
+                  (; n = 0, first_ess = nothing, waiting_for_rhat = 0, waiting_for_rhat_all = 0)
         end
     end
 end

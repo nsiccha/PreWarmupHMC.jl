@@ -118,8 +118,9 @@ stream directly or falling back to cold learning), and `step` (from a state to t
 segment, then a batch of the stream). No number of transitions or draws is preset: learning ends on its evidence
 (`settings.cap` ends learning that the evidence has not ended; then `learned` stays false), and the stream ends once
 the smallest bulk ESS and the smallest tail ESS over every coordinate of the chains that count reach `settings.ess`
-and the largest rank-normalized R-hat is below `settings.rhat`, looked at every `settings.look` kept draws of the
-median chain. The looks read at most
+and the largest rank-normalized R-hat is below `settings.rhat` both for those chains and for all chains with at
+least eight kept draws. Checks occur at batch boundaries after each `settings.look` kept draws of the median chain.
+Either R-hat test can keep the stream running after both ESS targets pass. The looks read at most
 `settings.capacity` kept draws a chain, thinned evenly once a chain has more ([`OnlineSettings`](@ref)).
 `settings.draws` is not read.
 

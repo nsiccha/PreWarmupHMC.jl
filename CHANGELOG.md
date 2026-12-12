@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.25
+
+- **Chart completion reports when effective sample size was sufficient.** `completion.checks` records the number
+  of diagnostic checks, the first check to meet both ESS targets and how often the counted-chain or all-chain
+  R-hat test still delayed completion. The summary also accompanies a quorum error. The stopping rule, defaults
+  and draws are unchanged.
+
 ## 0.1.24
 
 - **Live progress for `completion_warmup_mcmc(..., adaptation = :chart)`.** Pass a Treebars parent as
