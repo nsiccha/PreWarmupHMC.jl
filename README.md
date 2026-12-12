@@ -129,9 +129,14 @@ cells = (effects = (location = 0.0, log_scale = :effect_log_scale, target = 0.0,
                     coupled = true, centre_features = (:curve, :interaction)),)
 ```
 
-Each feature is scalar or has its cell's effect-vector shape. It may read data and shared parameters, but no
-transformed effect. The sampler learns its coefficient; the model graph supplies the value and derivative.
-Declare products explicitly as model quantities. Omitting `centre_features` keeps the linear centre.
+Each feature is scalar or has its cell's effect-vector shape. It may read data, shared parameters and other cells'
+effects, but not its own cell's. The sampler learns its coefficient; the model graph supplies the value and
+derivative. Declare products explicitly as model quantities. Omitting `centre_features` keeps the linear centre.
+
+The few-directions chart maps cells in dependency order. If a feature of cell B reads effects of cell A, the
+chart maps A first and uses its model values to compute B's centre. Declaration order is irrelevant. Cells
+whose effects no feature reads share the last level. Each level fits its own directions. The sampler rejects
+cycles and names the cells and features involved.
 
 Both the resumable entries and `online_warmup` with `ending = :evidence` fit chart candidates without the
 newest segment, then compare them on that segment. They check changes in shared positions and gradients,

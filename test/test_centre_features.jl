@@ -245,3 +245,216 @@ end
     @test pulled2[t.shared] ≈ [5 * 1.4 + 3.0]
     @test iszero(pulled2[t.effects])
 end
+
+# A cell's centre features may read another cell's effects: the few chart then charts the read cell first, in levels
+# (src/target.jl `centre_levels`, ext/few_levels.jl).
+@testset "centre features that read another cell's effects chart that cell first" begin
+    ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
+    data = (; u = [0.3, -0.2], v = [0.1, 0.5, -0.4], y = [0.2, -0.1, 0.4, 0.0])
+    binding = LEVEL_CENTRE_MODEL(; k = 2, m = 3, n = 4) | data
+    plan = binding isa ReactiveKernelsPPL.StructuralPlan ? binding : bind_data(binding)
+    built = build_kernel(plan)
+    plain = (; location = 0.0, log_scale = 0.0, target = 0.0)
+    coupled = merge(plain, (; coupled = true))
+    reading(features) = merge(coupled, (; centre_features = features))
+    two = (; a = plain, b = reading((:lift_b,)))
+    three = (; a = plain, b = reading((:lift_b,)), z = reading((:lift_z,)))
+    t2, t3 = Target(built, plan; cells = two), Target(built, plan; cells = three)
+    # A read cell comes before the cell reading it; cells no feature reads share the last level.
+    @test t2.centres.levels == [[1, 2], [3, 4, 5]]
+    @test t3.centres.levels == [[1, 2], [3, 4, 5], [6, 7, 8, 9]]
+    @test Target(built, plan; cells = (; b = two.b, a = two.a)).centres.levels == [[4, 5], [1, 2, 3]]
+    @test Target(built, plan; cells = (; a = plain, b = two.b, z = coupled)).centres.levels ==
+          [[1, 2], [3, 4, 5, 6, 7, 8, 9]]
+    @test PreWarmupHMC.centre_level_count(t3) == 3
+    @test PreWarmupHMC.default_family(t3) == PreWarmupHMC.FewChartFamily(8, 1, 3)
+    # Branches can share a dependency. Map the consumer after its deepest dependency, alongside unrelated cells.
+    levels = PreWarmupHMC.centre_levels([:z, :b, :c, :a, :free], [(:fz,), (:fb,), (:fc,), (), ()],
+                                        [[2, 4, 3], [4], [4], Int[], Int[]])
+    @test levels == [3, 2, 2, 1, 3]
+    @test PreWarmupHMC.centre_level_positions(levels, [1:2, 3:3, 4:5, 6:7, 8:8]) == [[6, 7], [3, 4, 5], [1, 2, 8]]
+    # Refused with the cells and features named: a feature reading its own cell's effects (the chart of those effects
+    # cannot move their centre with themselves), and cells whose features read each other.
+    refused(cells) = try
+        Target(built, plan; cells)
+        nothing
+    catch err
+        err
+    end
+    own = refused((; a = plain, b = reading((:own_b,))))
+    @test own isa ArgumentError && occursin("cell b", own.msg) && occursin("own_b", own.msg)
+    cycle = refused((; a = reading((:lift_a,)), b = reading((:lift_b,))))
+    @test cycle isa ArgumentError && occursin("cycle", cycle.msg) && occursin("lift_a", cycle.msg) &&
+          occursin("lift_b", cycle.msg)
+    @test_throws ArgumentError PreWarmupHMC.online_rkppl_model(built, plan; cells = (; a = plain, b = reading((:own_b,))))
+
+    # A chart in levels: each level's directions in their own block of columns.
+    function level_chart(t, Kb, rng)
+        J, p, L = length(t.effects), length(t.shared), PreWarmupHMC.centre_level_count(t)
+        UF = zeros(J, L * Kb)
+        for (l, idx) in enumerate(t.centres.levels)
+            k = min(Kb, length(idx))
+            UF[idx, (l - 1) * Kb .+ (1:k)] .= 0.4 .* randn(rng, length(idx), k)
+        end
+        ext.FewChart(fill(0.3, J), UF, randn(rng, J), 0.2randn(rng, J, p), zeros(p), Matrix{Float64}(I, p, p),
+                     randn(rng, J, 1))
+    end
+    # A fit makes the level kernels on first use, while its own function runs, and that function's world is the one it
+    # started in: the refit may call only functions that existed then (a function defined by the kernels' generation
+    # is too new for it). This makes the kernels and refits in one call, as a fit does.
+    function refit_in_one_world(t, family, fc, X, GX)
+        empty!(ext.FEW_LEVEL_KERNELS)
+        bindings = ext.online_chart_bindings(t, family; rows = size(X, 1),
+                                             settings = PreWarmupHMC.OnlineSettings(chains = 4))
+        bindings.refit(X, GX, ones(size(X, 1)), 4, fc)
+    end
+    for t in (t2, t3)
+        L = PreWarmupHMC.centre_level_count(t)
+        J, p, d, Kb = length(t.effects), length(t.shared), length(t.names), 2
+        rng = Xoshiro(150 + L)
+        chart = level_chart(t, Kb, rng)
+        methods = ext.few_methods(t; directions = Kb, rows = 32)
+        r = 0.3randn(rng, d)
+        mapped = ext.few_frame(methods, chart, r)
+        # Back from the model point, which holds every level, the features are read there: a frame map that read a
+        # level's features anywhere else would not come back.
+        @test ext.few_inverse(methods, chart, mapped.x) ≈ r atol = 2e-12
+        h = 1e-6
+        gfd, jac = zeros(d), zeros(d, d)
+        for i in 1:d
+            up, down = copy(r), copy(r)
+            up[i] += h
+            down[i] -= h
+            a, b = ext.few_frame(methods, chart, up), ext.few_frame(methods, chart, down)
+            gfd[i] = (a.f - b.f) / (2h)
+            jac[:, i] .= (a.x - b.x) / (2h)
+        end
+        @test mapped.g ≈ gfd rtol = 2e-6 atol = 2e-7
+        @test mapped.f - mapped.lp ≈ logabsdet(jac)[1] atol = 2e-8
+
+        family = PreWarmupHMC.configured_family(t, PreWarmupHMC.FewChartFamily(Kb))
+        @test family.levels == L
+        control = ext.few_control_pack_features(ext.online_default_control(t, family), chart.dl, chart.UF, chart.e,
+                                                chart.B, chart.m, chart.Lp, chart.DF)
+        @test ext.few_control_valid_levels(control, J, p, 1, L)
+        framed = ext.online_frame_function(t, family)(control, r)
+        @test framed[1] ≈ mapped.f && framed[2] ≈ mapped.g && framed[3] ≈ mapped.x
+        fc = ext.online_frame_control(control, t.effects, t.shared, t.form, (;))
+        bindings = ext.online_chart_bindings(t, family; rows = 32, settings = PreWarmupHMC.OnlineSettings(chains = 4))
+        rows, grads = permutedims(mapped.x), permutedims(mapped.gx)
+        into = bindings.frame_rows(rows, grads, [mapped.lp], fc)
+        @test vec(into[1]) ≈ r atol = 2e-12
+        @test only(into[2]) ≈ mapped.f
+        @test vec(into[3]) ≈ mapped.g atol = 2e-12
+        back = bindings.model_rows(into[1], into[3], into[2], fc)
+        @test back[1] ≈ rows atol = 2e-12
+        @test back[2] ≈ grads atol = 2e-12
+        @test only(back[3]) ≈ mapped.lp
+        @test bindings.model_points(permutedims(r), fc) ≈ rows atol = 2e-12
+        @test bindings.sits(rows, fc)
+
+        # The refit fits each level on its own effects: no direction mixes two levels.
+        N = 32
+        X = 0.5 .* randn(rng, N, d)
+        GX = similar(X)
+        for b in 1:N
+            g = zeros(d)
+            t.density(g, X[b, :])
+            GX[b, :] .= g
+        end
+        refitted, numbers = bindings.refit(X, GX, ones(N), 4, fc)
+        @test refit_in_one_world(t, family, fc, X, GX)[1] ≈ refitted
+        @test ext.few_control_valid_levels(refitted, J, p, 1, L)
+        fitted = ext.few_record_features(refitted, t.effects, t.shared, t.form, (;), 1)
+        for (l, idx) in enumerate(t.centres.levels), l2 in 1:L
+            l2 == l || @test iszero(fitted.UF[idx, (l2 - 1) * Kb .+ (1:Kb)])
+        end
+        # `a` declares no features: its slot is padding without spread, whose coefficient is 0, not rounding noise
+        # divided by the floored scale (which differed between native and JAX by up to 14).
+        @test iszero(fitted.DF[t.centres.levels[1], :])
+        @test !iszero(fitted.DF[t.centres.levels[2], :])
+        @test all(isfinite, numbers[6:7])
+        @test bindings.sits(X, ext.online_frame_control(refitted, t.effects, t.shared, t.form, (;)))
+    end
+
+    # Exact conditional Gaussians level by level: the gradients fix each level's precision, natural term and feature
+    # coefficient, as with one level (above), the second level's feature reading the first level's effects.
+    rng = Xoshiro(160)
+    N, J = 256, 5
+    Z, Th = randn(rng, N, J), randn(rng, N, 1)
+    FF = zeros(N, J)
+    FF[:, 3:5] .= Th .* sum(Z[:, 1:2]; dims = 2)
+    lambda = [2.0, 2.0, 3.0, 3.0, 3.0]
+    natural = collect(range(-0.2, 0.4; length = J))
+    G = -(1 .+ permutedims(lambda)) .* Z .+ permutedims(natural) .- permutedims(lambda) .* FF
+    fit = ext.few_level_start(Z, Th, FF, 4)
+    fit = ext.few_level_fit_put(fit, Z, G, ones(N, J), Th, FF, ones(N), 2, [1, 2], 0)
+    fit = ext.few_level_fit_put(fit, Z, G, ones(N, J), Th, FF, ones(N), 2, [3, 4, 5], 2)
+    @test Diagonal(fit[1]) + fit[2] * fit[2]' ≈ Diagonal(lambda) rtol = 2e-6 atol = 2e-6
+    @test fit[3] ≈ natural atol = 2e-6
+    @test fit[6][3:5] ≈ fill(-3.0, 3) atol = 2e-6
+    @test iszero(fit[2][1:2, 3:4]) && iszero(fit[2][3:5, 1:2])
+
+    # A change in the units of a feature can put its standard deviation below the scale floor.
+    # Its slope still matters, both in the original regression and when a level is packed beside padding.
+    tiny = 1e-13 .* FF
+    basis = ext.few_basis_fit(Th, tiny, FF, ones(N))
+    @test 1e-13 .* basis[3, 3:5] ≈ ones(3) atol = 2e-6
+    scaled = ext.few_level_start(Z, Th, tiny, 4)
+    scaled = ext.few_level_fit_put(scaled, Z, G, ones(N, J), Th, tiny, ones(N), 2, [1, 2], 0)
+    scaled = ext.few_level_fit_put(scaled, Z, G, ones(N, J), Th, tiny, ones(N), 2, [3, 4, 5], 2)
+    @test iszero(scaled[6][1:2, :])
+    @test 1e-13 .* scaled[6][3:5, 1] ≈ fit[6][3:5, 1] atol = 2e-6
+
+    # The model graph's kernels: the same levels under any runtime layout, and the chart's methods on them give what
+    # the target's functions give.
+    model = PreWarmupHMC.online_rkppl_model(built, plan; cells = three)
+    @test model.centre_levels == 3
+    @test Base.invokelatest(model.chart_levels.prepared, model.data) == Tuple(t3.centres.levels)
+    @test PreWarmupHMC.default_family(model) == PreWarmupHMC.FewChartFamily(8, 1, 3)
+    @test ext.model_chart_levels(model) == t3.centres.levels
+    binding2 = LEVEL_CENTRE_MODEL(; k = 3, m = 1, n = 2) | (; u = [0.1, 0.2, 0.3], v = [0.4], y = [0.0, 0.1])
+    plan2 = binding2 isa ReactiveKernelsPPL.StructuralPlan ? binding2 : bind_data(binding2)
+    model2 = PreWarmupHMC.online_rkppl_model(build_kernel(plan2), plan2; cells = three)
+    @test Base.invokelatest(model.chart_levels.prepared, model2.data) == ([1, 2, 3], [4], [5, 6])
+    # Entries size the chart before preparing any transition. Its control must fit the levels on each dataset.
+    settings = PreWarmupHMC.OnlineSettings(chains = 4)
+    @test isequal(PreWarmupHMC.online_entry_inputs(model, settings),
+                  PreWarmupHMC.online_entry_inputs(t3, settings; data = model.data))
+    @test isequal(PreWarmupHMC.online_entry_inputs(model, settings; data = model2.data),
+                  PreWarmupHMC.online_entry_inputs(ext.layout_only_target(model2), settings; data = model2.data))
+    Base.invokelatest() do
+        t, Kb, rows = t3, 2, 16
+        J, p, d = length(t.effects), length(t.shared), length(t.names)
+        rng = Xoshiro(170)
+        chart = level_chart(t, Kb, rng)
+        native = ext.few_methods(t; directions = Kb, rows)
+        closed = ext.few_methods(t; directions = Kb, rows, data = model.data, bindings = model)
+        fixed = (; effects = t.effects, shared = t.shared, form = t.form, data = model.data)
+        numbers = (; dl = chart.dl, UF = chart.UF, e = chart.e, B = chart.B, DF = chart.DF, cm = chart.m, cL = chart.Lp)
+        function evaluate(method, bindings, inputs)
+            k = ReactiveKernels.prepare(ReactiveKernelMethods.resolved_kernel(method; bindings); want = :result)
+            Base.invokelatest(k, (getproperty(inputs, n) for n in method.program.inputs)...)
+        end
+        r = 0.3randn(rng, d)
+        got = evaluate(closed.frame, (; model.prior, model.density, model.pullback, model.features,
+                                       model.feature_pullback), (; r, numbers..., fixed...))
+        want = ext.few_frame(native, chart, r)
+        @test got.f ≈ want.f && got.g ≈ want.g && got.x ≈ want.x && got.gx ≈ want.gx
+        X = 0.5 .* randn(rng, rows, d)
+        GX = similar(X)
+        for b in 1:rows
+            g = zeros(d)
+            t.density(g, X[b, :])
+            GX[b, :] .= g
+        end
+        got = evaluate(closed.refit, (; model.prior_rows, model.pullback_rows, model.feature_rows,
+                                       model.feature_pullback_rows, model.chart_levels),
+                       (; X, GX, w = ones(rows), oUF = zeros(J, 3Kb), fixed...))
+        want, ec = ext.few_refit(native, X, GX, ones(rows), zeros(0, 0))
+        precision(c) = Diagonal(c.dl) + c.UF * c.UF'
+        @test precision(got) ≈ precision(want) rtol = 1e-8
+        @test got.e ≈ want.e && got.B ≈ want.B && got.DF ≈ want.DF && got.m ≈ want.m && got.Lp ≈ want.Lp
+        @test got.ec ≈ ec
+    end
+end

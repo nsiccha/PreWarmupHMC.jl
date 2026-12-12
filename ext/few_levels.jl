@@ -1,0 +1,369 @@
+# The few-directions chart in levels: where a cell's centre features read another cell's effects (`centre_levels`,
+# src/target.jl), the read cell is charted first, and the reading cell's centre follows that cell's effects as they are
+# mapped. Each level has its own chart of the effects given the shared values and the levels before it: its directions
+# are a block of the columns of `UF` (`Kb` = min(directions, J) columns a level, the unused ones zero), fitted on that
+# level's effects alone (`few_level_fit_put`). Nothing couples two levels' effects but the features, so no matrix
+# of every effect against every other is formed.
+#
+# With `UF` block-diagonal across the levels, `A'A`, its Cholesky factor `Lg` and so the whole map of few_chart.jl are
+# block-diagonal too: given the features, the joint map is every level's own map at once, and its log volume the sum of
+# theirs (the Jacobian of the levels' map is block-triangular, its off-diagonal blocks being the features' reads). The
+# same arithmetic therefore serves; what changes is where the features are read:
+#
+#   - from frame to model the features of level l read the effects of levels before l, which are mapped first: L
+#     passes, the k-th reading the features at the point the (k-1)-th mapped (the first at the chart position `q`, as
+#     with one level), each pass mapping every level and fixing one more;
+#   - from model to frame the features are read at the model point `x` itself, which holds every level: one pass;
+#   - the model's gradient `gx` sends a cotangent to the location of every level, and the features carry the part of
+#     level l to the effects of the levels before it. The effects' total cotangent `xbar` solves
+#     `xbar = gx + E(xbar)`, `E` the effects' part of the features' pullback of the location's cotangent, whose
+#     powers vanish after L - 1 steps (it only ever moves cotangent to an earlier level): L passes of the cotangents,
+#     each adding to `gx` the effects' part of the previous pass's pullback. The last pass gives the chart's gradient,
+#     and its pullback's shared part the features' share of the shared values' gradient. The shared part of the
+#     earlier passes and the effects' part of the last one are not used (`online_chart_gradient` reads the shared
+#     part only).
+#   - From frame gradient to model gradient (`model_rows`) the chart's gradient gives `xbar` in closed form at once, and
+#     the model's gradient in the effects is `xbar` less `E(xbar)`: one pass.
+#
+# A target with one level keeps the kernels of few_chart.jl and few_family.jl; those of L levels are generated here,
+# each once (`few_level_kernels`).
+
+# `gx` with the effects' entries of `fp` added (a feature pullback's part that goes to earlier levels).
+@traceable function few_effects_added(gx, fp, effects)
+    out = copy(gx)
+    for j in 1:length(effects)
+        i = effects[j]
+        out[i] = gx[i] + fp[i]
+    end
+    out
+end
+
+# Per row: `GX` with the effects' entries of `FP` added.
+@traceable function few_effects_added_rows(GX, FP, effects)
+    out = copy(GX)
+    for b in 1:size(GX, 1)
+        for j in 1:length(effects)
+            i = effects[j]
+            out[b, i] = GX[b, i] + FP[b, i]
+        end
+    end
+    out
+end
+
+# Per row: `GXE` with the effects' entries of `FP` taken away.
+@traceable function few_effects_less_rows(GXE, FP, effects)
+    out = copy(GXE)
+    for b in 1:size(GXE, 1)
+        for j in 1:length(effects)
+            i = effects[j]
+            out[b, i] = GXE[b, i] - FP[b, i]
+        end
+    end
+    out
+end
+
+# The model point of chart position `q` with the features `F` held (one pass from frame to model).
+@traceable function few_point_at(q, mu, s, fe, theta, form, dl, UF, e, B, DF, F, effects)
+    parts = few_parts(s, theta, dl, UF, few_feature_location(e, DF, F), B)
+    way = few_to_model(q, mu, fe, form, parts[8], parts[3], parts[4], parts[5], effects)
+    way[1]
+end
+
+# The columns `idx` of `M`.
+@traceable function few_level_columns(M, idx)
+    N = size(M, 1)
+    n = length(idx)
+    out = zeros(N, n)
+    for b in 1:N
+        for jj in 1:n
+            out[b, jj] = M[b, idx[jj]]
+        end
+    end
+    out
+end
+
+# The feature columns of the effects `idx` in rows `F` (a row's features of J effects: feature k of effect j in column
+# (k - 1) J + j), in the same layout for those effects.
+@traceable function few_level_feature_columns(F, idx, J)
+    N = size(F, 1)
+    n = length(idx)
+    nf = div(size(F, 2), J)
+    out = zeros(N, n * nf)
+    for b in 1:N
+        for k in 1:nf
+            for jj in 1:n
+                out[b, (k - 1) * n + jj] = F[b, (k - 1) * J + idx[jj]]
+            end
+        end
+    end
+    out
+end
+
+# The chart's numbers `acc` (dl, UF, e, B, ec, DF of every effect) with a level's fit `fit` (the same of its effects
+# `idx`) written in: its directions in the columns after `offset`, its spread `ec` after the levels' before.
+@traceable function few_level_put(acc, fit, idx, offset, features)
+    dl = copy(acc[1])
+    UF = copy(acc[2])
+    e = copy(acc[3])
+    B = copy(acc[4])
+    DF = copy(acc[6])
+    n = length(idx)
+    p = size(B, 2)
+    nf = size(DF, 2)
+    K = size(fit[2], 2)
+    for jj in 1:n
+        j = idx[jj]
+        dl[j] = fit[1][jj]
+        e[j] = fit[3][jj]
+        for k in 1:K
+            UF[j, offset + k] = fit[2][jj, k]
+        end
+        for k in 1:p
+            B[j, k] = fit[4][jj, k]
+        end
+        for k in 1:nf
+            # Unused slots contain only zeros. Discard roundoff in their slopes when packing a level.
+            # A small nonzero feature can carry a large slope, so the scale floor is no test for padding.
+            used = false
+            for b in 1:size(features, 1)
+                used = used | (features[b, (k - 1) * n + jj] != 0.0)
+            end
+            DF[j, k] = ifelse(used, fit[6][jj, k], 0.0)
+        end
+    end
+    m = length(acc[5])
+    ec = zeros(m + K)
+    for k in 1:m
+        ec[k] = acc[5][k]
+    end
+    for k in 1:K
+        ec[m + k] = fit[5][k]
+    end
+    (dl, UF, e, B, ec, DF)
+end
+
+# ---------------------------------------------------------------- the generated functions and kernels
+
+const FEW_LEVEL_KERNELS = Dict{Int,Any}()
+
+# `few_effects_fit_features` level by level: the refit's kernel starts with `few_level_start` and adds one level a
+# call (`few_level_fit_put`), each level's effects `idx` (positions among the effects) getting min(Kb, n) directions
+# from their own range finder (`few_omega(n, ...)`, the same fixed key), in their block of Kb columns of `UF` from
+# `offset` on, which has L Kb. These are written here, not generated with the kernels: a fit makes the kernels on
+# first use, while its own function runs, and a function defined then is too new for that function to call.
+@traceable function few_level_start(Z, T, F, KL)
+    J = size(Z, 2)
+    nf = div(size(F, 2), J)
+    (zeros(J), zeros(J, KL), zeros(J), zeros(J, size(T, 2)), zeros(0), zeros(J, nf))
+end
+
+@traceable function few_level_fit_put(acc, Z, G, S, T, F, w, Kb, idx, offset)
+    J = size(Z, 2)
+    n = length(idx)
+    K = min(Kb, n)
+    features = few_level_feature_columns(F, idx, J)
+    fit = few_effects_fit_features(few_level_columns(Z, idx), few_level_columns(G, idx), few_level_columns(S, idx), T,
+                                   features, w, few_omega(n, min(K + 8, n)), K)
+    few_level_put(acc, fit, idx, offset, features)
+end
+
+# The statements of L - 1 passes from frame to model, from chart positions `Q` (rows) with the prior's `pr`: each reads
+# the features at the point the last one mapped (`Q` first) and maps every row. Returns the statements and the name of
+# the point the last pass mapped, at which the final features are read.
+function few_level_forward_rows(L, Q, pr, tag)
+    body, at = Any[], Q
+    for k in 1:L-1
+        FV, XK = Symbol(:FV_, tag, k), Symbol(:X_, tag, k)
+        push!(body, :($FV = feature_rows($at, data)),
+              :($XK = few_model_points_rows($Q, $pr[1], $pr[2], $FV, dl, UF, e, B, DF, effects, shared, form)))
+        at = XK
+    end
+    body, at
+end
+
+function few_level_kernel(name, args, body)
+    Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $name($(args...)) = begin
+        $(body...)
+    end))
+    getfield(@__MODULE__, name)
+end
+
+function few_level_frame_kernel(L)
+    b = Any[:(q = online_unwhiten(r, cm, cL, shared)), :(theta = online_theta(q, shared)), :(pr = prior(q, data)),
+            :(mu = pr[1]), :(ls = pr[2]), :(sf = few_scales(ls, form)), :(s = sf[1]), :(fe = sf[2])]
+    at = :q
+    for k in 1:L-1
+        Fk, xk = Symbol(:F_, k), Symbol(:x_, k)
+        push!(b, :($Fk = features($at, data)),
+              :($xk = few_point_at(q, mu, s, fe, theta, form, dl, UF, e, B, DF, $Fk, effects)))
+        at = xk
+    end
+    push!(b, :(F = features($at, data)), :(ef = few_feature_location(e, DF, F)),
+          :(parts = few_parts(s, theta, dl, UF, ef, B)), :(c = parts[1]), :(dg = parts[2]), :(h = parts[3]),
+          :(A = parts[4]), :(Lg = parts[5]), :(w = parts[6]), :(beta = parts[7]), :(a = parts[8]),
+          :(way = few_to_model(q, mu, fe, form, a, h, A, Lg, effects)), :(x = way[1]),
+          :(model = density(x, data)), :(lp = model[1]), :(gx = model[2]),
+          :(volume = few_log_volume(ls, form, dg, Lg, cL)), :(f = lp + volume))
+    cotangents(g) = :(few_cotangents($g, mu, s, fe, form, dl, UF, B, c, dg, h, A, Lg, w, beta, a, way[2], way[3],
+                                     way[4], way[5], way[6], way[7], effects))
+    g = :gx
+    for k in 1:L-1
+        cot, CF, fp, gk = Symbol(:cot_, k), Symbol(:CF_, k), Symbol(:fp_, k), Symbol(:gx_, k)
+        push!(b, :($cot = $(cotangents(g))), :($CF = few_feature_cotangents($cot[5], DF)),
+              :($fp = feature_pullback(x, $CF, data)), :($gk = few_effects_added(gx, $fp, effects)))
+        g = gk
+    end
+    push!(b, :(cot = $(cotangents(g))), :(pulled = pullback(q, cot[2], cot[3], 0.0, data)),
+          :(CF = few_feature_cotangents(cot[5], DF)), :(feature_pulled = feature_pullback(x, CF, data)),
+          :(gq = online_chart_gradient(gx, cot[1], pulled .+ feature_pulled, cot[4], effects, shared)),
+          :(g = online_frame_gradient(gq, cL, shared)))
+    few_level_kernel(gensym(:few_frame_point_levels),
+                     (:r, :dl, :UF, :e, :B, :DF, :cm, :cL, :effects, :shared, :form, :data, :prior, :density, :pullback,
+                      :features, :feature_pullback), b)
+end
+
+function few_level_refit_kernel(L)
+    b = Any[:(pr = prior_rows(X, data)), :(MU = pr[1]), :(LS = pr[2]),
+            :(packed = few_pack(X, GX, MU, LS, effects, shared, form)), :(T = packed[4]), :(F = feature_rows(X, data)),
+            :(lv = chart_levels(data)), :(Kb = div(size(oUF, 2), $L)),
+            :(acc_0 = few_level_start(packed[1], T, F, size(oUF, 2)))]
+    for l in 1:L
+        into = l == L ? :fit : Symbol(:acc_, l)
+        push!(b, :($into = few_level_fit_put($(Symbol(:acc_, l - 1)), packed[1], packed[2], packed[3], T, F, w, Kb,
+                                             lv[$l], $(l - 1) * Kb)))
+    end
+    push!(b, :(dl = fit[1]), :(UF = fit[2]), :(e = fit[3]), :(B = fit[4]), :(ec = fit[5]), :(DF = fit[6]))
+    rows(g) = :(few_rows_cotangents(X, $g, MU, LS, T, F, dl, UF, e, B, DF, effects, shared, form))
+    g = :GX
+    for k in 1:L-1
+        rk, fk, gk = Symbol(:rows_, k), Symbol(:fpr_, k), Symbol(:GX_, k)
+        push!(b, :($rk = $(rows(g))), :($fk = feature_pullback_rows(X, $rk[5], data)),
+              :($gk = few_effects_added_rows(GX, $fk, effects)))
+        g = gk
+    end
+    push!(b, :(rows = $(rows(g))), :(pulled = pullback_rows(X, rows[1], rows[2], rows[4], data)),
+          :(feature_pulled = feature_pullback_rows(X, rows[5], data)),
+          :(Gt = few_shared_gradient(GX, pulled .+ feature_pulled, rows[3], shared)),
+          :(gauss = few_gaussian(T, Gt, w)), :(m = gauss[1]), :(Lp = gauss[2]))
+    few_level_kernel(gensym(:few_refit_point_levels),
+                     (:X, :GX, :w, :oUF, :effects, :shared, :form, :data, :prior_rows, :pullback_rows, :feature_rows,
+                      :feature_pullback_rows, :chart_levels), b)
+end
+
+function few_level_model_rows_kernel(L)
+    forward, at = few_level_forward_rows(L, :Q, :pr, :m)
+    b = Any[:(Q = online_unwhiten_rows(RR, cm, cL, shared)), :(pr = prior_rows(Q, data)),
+            :(GQ = online_chart_gradient_rows(GR, cL, shared)), forward...,
+            :(feature_values = feature_rows($at, data)),
+            :(parts = few_model_rows_parts(Q, GQ, pr[1], pr[2], feature_values, dl, UF, e, B, DF, cL, effects, shared,
+                                           form)),
+            :(X = parts[1]), :(pulled = pullback_rows(Q, parts[3], parts[4], parts[6], data)),
+            :(feature_pulled = feature_pullback_rows(X, parts[8], data)),
+            :(GXE = few_effects_less_rows(parts[2], feature_pulled, effects)),
+            :(GX = few_model_gradient_rows(GQ, GXE, pulled .+ feature_pulled, parts[5], effects, shared)),
+            :(LP = FR .- parts[7])]
+    few_level_kernel(gensym(:few_model_rows_point_levels),
+                     (:RR, :GR, :FR, :dl, :UF, :e, :B, :DF, :cm, :cL, :effects, :shared, :form, :data, :prior_rows,
+                      :pullback_rows, :feature_rows, :feature_pullback_rows), b)
+end
+
+function few_level_frame_rows_kernel(L)
+    parts(g) = :(few_frame_rows_parts(X, $g, pr[1], pr[2], feature_values, dl, UF, e, B, DF, cm, cL, effects, shared,
+                                      form))
+    b = Any[:(pr = prior_rows(X, data)), :(feature_values = feature_rows(X, data))]
+    g = :GX
+    for k in 1:L-1
+        pk, fk, gk = Symbol(:parts_, k), Symbol(:fpr_, k), Symbol(:GX_, k)
+        push!(b, :($pk = $(parts(g))), :($fk = feature_pullback_rows(X, $pk[8], data)),
+              :($gk = few_effects_added_rows(GX, $fk, effects)))
+        g = gk
+    end
+    push!(b, :(parts = $(parts(g))), :(R = parts[1]), :(pulled = pullback_rows(X, parts[3], parts[4], parts[6], data)),
+          :(feature_pulled = feature_pullback_rows(X, parts[8], data)),
+          :(G = few_frame_gradient_rows(parts[2], pulled .+ feature_pulled, parts[5], cL, shared)),
+          :(F = LP .+ parts[7]))
+    few_level_kernel(gensym(:few_frame_rows_point_levels),
+                     (:X, :GX, :LP, :dl, :UF, :e, :B, :DF, :cm, :cL, :effects, :shared, :form, :data, :prior_rows,
+                      :pullback_rows, :feature_rows, :feature_pullback_rows), b)
+end
+
+function few_level_model_points_kernel(L)
+    forward, at = few_level_forward_rows(L, :Q, :pr, :p)
+    b = Any[:(Q = online_unwhiten_rows(RR, cm, cL, shared)), :(pr = prior_rows(Q, data)), forward...,
+            :(feature_values = feature_rows($at, data)),
+            :(X = few_model_points_rows(Q, pr[1], pr[2], feature_values, dl, UF, e, B, DF, effects, shared, form))]
+    few_level_kernel(gensym(:few_model_points_point_levels),
+                     (:RR, :dl, :UF, :e, :B, :DF, :cm, :cL, :effects, :shared, :form, :data, :prior_rows,
+                      :feature_rows), b)
+end
+
+function few_level_sits_kernel(L)
+    forward, at = few_level_forward_rows(L, :Q, :pr2, :s)
+    b = Any[:(pr = prior_rows(X, data)), :(feature_values = feature_rows(X, data)),
+            :(into = few_frame_positions_rows(X, pr[1], pr[2], feature_values, dl, UF, e, B, DF, cm, cL, effects,
+                                              shared, form)),
+            :(R = into[1]), :(Q = online_unwhiten_rows(R, cm, cL, shared)), :(pr2 = prior_rows(Q, data)), forward...,
+            :(feature_values2 = feature_rows($at, data)),
+            :(BACK = few_model_points_rows(Q, pr2[1], pr2[2], feature_values2, dl, UF, e, B, DF, effects, shared,
+                                           form)),
+            :(sits = few_round_trip(X, R, BACK, into[2], 1e-5))]
+    few_level_kernel(gensym(:few_sits_point_levels),
+                     (:X, :dl, :UF, :e, :B, :DF, :cm, :cL, :effects, :shared, :form, :data, :prior_rows, :feature_rows), b)
+end
+
+# The kernels of the chart in L levels (L >= 2), generated once for each L.
+function few_level_kernels(L::Int)
+    L >= 2 || throw(ArgumentError("one level keeps the kernels of few_chart.jl and few_family.jl"))
+    get!(FEW_LEVEL_KERNELS, L) do
+        (; frame = few_level_frame_kernel(L), refit = few_level_refit_kernel(L),
+           model_rows = few_level_model_rows_kernel(L), frame_rows = few_level_frame_rows_kernel(L),
+           model_points = few_level_model_points_kernel(L), sits = few_level_sits_kernel(L))
+    end
+end
+
+# The kernels' exemplars of the passes' values (`hints`), beyond the one-level kernels'.
+function few_level_frame_hints(L, J, K, p, d, nf)
+    v, e = zeros(d), zeros(J)
+    extra = Pair{Symbol,Any}[]
+    for k in 1:L-1
+        push!(extra, Symbol(:F_, k) => few_feature_values_hint(J, nf), Symbol(:x_, k) => v,
+              Symbol(:cot_, k) => (e, e, e, zeros(p), e), Symbol(:CF_, k) => zeros(J, nf), Symbol(:fp_, k) => v,
+              Symbol(:gx_, k) => v)
+    end
+    merge(few_frame_hints(J, K, p, d, nf), (; s = e, fe = e, extra...))
+end
+
+function few_level_refit_hints(L, N, J, K, p, d, nf, levels)
+    NJ, Nd = zeros(N, J), zeros(N, d)
+    Kb = div(K, L)
+    ec = zeros(sum(l -> min(Kb, length(l)), levels; init = 0))
+    base = few_refit_hints(N, J, K, p, d, nf)
+    extra = Pair{Symbol,Any}[]
+    for l in 0:L-1
+        m = sum(i -> min(Kb, length(levels[i])), 1:l; init = 0)
+        push!(extra, Symbol(:acc_, l) => (zeros(J), zeros(J, K), zeros(J), zeros(J, p), zeros(m), zeros(J, nf)))
+    end
+    for k in 1:L-1
+        push!(extra, Symbol(:rows_, k) => base.rows, Symbol(:fpr_, k) => Nd, Symbol(:GX_, k) => Nd)
+    end
+    merge(base, (; lv = Tuple(collect(Int, l) for l in levels), Kb = 0,
+                   fit = (zeros(J), zeros(J, K), zeros(J), zeros(J, p), ec, zeros(J, nf)), extra...))
+end
+
+function few_level_map_hints(L, kind, base, N, d, J, nf)
+    M = zeros(N, d)
+    extra = Pair{Symbol,Any}[]
+    tag = kind === :model_rows ? :m : kind === :model_points ? :p : kind === :sits ? :s : nothing
+    if tag !== nothing
+        for k in 1:L-1
+            push!(extra, Symbol(:FV_, tag, k) => zeros(N, J * nf), Symbol(:X_, tag, k) => M)
+        end
+    end
+    kind === :model_rows && push!(extra, :GXE => M)
+    if kind === :frame_rows
+        for k in 1:L-1
+            push!(extra, Symbol(:parts_, k) => base.parts, Symbol(:fpr_, k) => M, Symbol(:GX_, k) => M)
+        end
+    end
+    merge(base, (; extra...))
+end

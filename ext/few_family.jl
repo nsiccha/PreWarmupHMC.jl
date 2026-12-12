@@ -39,11 +39,19 @@ function few_feature_kernels(t, model, has_data)
         all(r -> hasproperty(model, r), roles) || throw(ArgumentError(
             "a model with centre features must provide their value and pullback kernels"))
     end
-    NamedTuple{roles}(Tuple(hasproperty(model, role) ? adapt_data_kernel(getproperty(model, role), h, has_data, role) :
+    kernels = NamedTuple{roles}(Tuple(hasproperty(model, role) ?
+        adapt_data_kernel(getproperty(model, role), h, has_data, role) :
         PureKernel(k; have = h, want = :out) for (role, h, k) in zip(roles, have, defaults)))
+    # a chart in levels also reads where each level's effects are (`centre_levels`, few_levels.jl)
+    PreWarmupHMC.centre_level_count(t) == 1 && return kernels
+    hasproperty(model, :chart_levels) || throw(ArgumentError(
+        "a model whose centre features read other cells' effects must provide its `chart_levels` kernel"))
+    merge(kernels, (; chart_levels = model.chart_levels))
 end
 
+# The directions of a level of the chart, and the columns of `UF` (every level's).
 few_family_directions(t::Target, family::FewChartFamily) = min(Int(family.directions), length(t.effects))
+few_family_width(t::Target, family::FewChartFamily) = family.levels * few_family_directions(t, family)
 few_control_length(J, K, p) = 1 + 2 * J + J * K + J * p + p + p * p
 few_control_length(J, K, p, F) = few_control_length(J, K, p) + (F == 0 ? 0 : 2 + J * F)
 
@@ -191,11 +199,12 @@ function few_record_for_width(F)
     end
 end
 
-@traceable function few_control_valid_features(control, J, p, F)
+# A usable chart in L levels: as `few_control_valid_features`, with up to L J columns in `UF`, a block a level.
+@traceable function few_control_valid_levels(control, J, p, F, L)
     H = F == 0 ? 0 : 2
     K = div(length(control) - 1 - H - 2*J - J*p - J*F - p - p*p, J)
     ok = isfinite(control[1]) & (control[1] != 0.0)
-    ok = ok & (K >= 0) & (K <= J) &
+    ok = ok & (K >= 0) & (K <= L * J) & (div(K, L) * L == K) &
          (length(control) == 1 + H + 2*J + J*K + J*p + J*F + p + p*p)
     if F > 0
         ok = ok & (control[2] == -1.0) & (control[3] == F)
@@ -212,6 +221,8 @@ end
     end
     ok
 end
+
+@traceable few_control_valid_features(control, J, p, F) = few_control_valid_levels(control, J, p, F, 1)
 
 # The range finder's random matrix for J effects and n columns: standard normals from a fixed counter-based key.
 @traceable function few_omega(J, n)
@@ -495,6 +506,25 @@ function few_map_method(t::Target, bindings, kind::Symbol, N::Int, K::Int, data:
     priorbind = (; prior_rows = bindings.prior_rows, feature_rows = bindings.feature_rows)
     make(kernel, inputs, b, hints) = compile_state_transition(kernel, online_evaluate!, inputs; bindings = b, hints,
                                                               outputs = MAPS_OUTPUTS[kind])
+    L = PreWarmupHMC.centre_level_count(t)
+    if L > 1
+        # the same inputs, bindings and exemplars, with the kernels of L passes (few_levels.jl)
+        kernels = few_level_kernels(L)
+        level(inputs, b, hints) = make(getproperty(kernels, kind), inputs, b,
+                                       few_level_map_hints(L, kind, hints, N, d, J, nf))
+        return kind === :model_rows ? level((; RR = M, GR = M, FR = v, chart..., effects, shared, form, data),
+                                            rowbind, (; Q = M, pr, GQ = M, parts, X = M, pulled = M, feature_values,
+                                                        feature_pulled, GX = M, LP = v)) :
+               kind === :frame_rows ? level((; X = M, GX = M, LP = v, chart..., effects, shared, form, data),
+                                            rowbind, (; pr, parts, R = M, pulled = M, feature_values, feature_pulled,
+                                                        G = M, F = v)) :
+               kind === :sits ? level((; X = M, chart..., effects, shared, form, data), priorbind,
+                                      (; pr, into = (M, v), R = M, Q = M, pr2 = pr, feature_values,
+                                         feature_values2 = feature_values, BACK = M, sits = false)) :
+               kind === :model_points ? level((; RR = M, chart..., effects, shared, form, data), priorbind,
+                                              (; Q = M, pr, feature_values, X = M)) :
+               throw(ArgumentError("no map $kind"))
+    end
     kind === :model_rows ? make(few_model_rows_point, (; RR = M, GR = M, FR = v, chart..., effects, shared, form, data),
                                 rowbind, (; Q = M, pr, GQ = M, parts, X = M, pulled = M, feature_values, feature_pulled,
                                             GX = M, LP = v)) :
@@ -510,26 +540,31 @@ end
 
 # ---------------------------------------------------------------- the family, natively
 
-# The few chart's rule (online_family.jl), with K = min(directions, J): its control all zero but `Lp = I`, and a refit
-# once the draws held are at least twice the regressors, 1 + p + K.
-@traceable function few_chart_feature_sizes(J, p, directions, F)
-    K = min(directions, J)
+# In L levels (few_levels.jl): L min(directions, J) columns in `UF`, a block a level, and a refit once the draws held are
+# at least twice a level's regressors.
+@traceable function few_chart_level_sizes(J, p, directions, F, L)
+    Kb = min(directions, J)
+    K = L * Kb
     H = F == 0 ? 0 : 2
     control = online_identity_control(1 + H + 2 * J + J * K + J * p + J * F + p, p)
     if F > 0
         control[2] = -1.0
         control[3] = 1.0 * F
     end
-    (control, 2 * (1 + p + F + K))
+    (control, 2 * (1 + p + F + Kb))
 end
+@traceable few_chart_feature_sizes(J, p, directions, F) = few_chart_level_sizes(J, p, directions, F, 1)
 @traceable few_chart_sizes(J, p, directions) = few_chart_feature_sizes(J, p, directions, 0)
-online_chart_rule(family::FewChartFamily) = (few_chart_feature_sizes, (family.directions, family.centre_width))
+online_chart_rule(family::FewChartFamily) = family.levels == 1 ?
+    (few_chart_feature_sizes, (family.directions, family.centre_width)) :
+    (few_chart_level_sizes, (family.directions, family.centre_width, family.levels))
 
 few_chart_of(control, J, K, p) = FewChart(few_control_unpack(control, J, K, p)...)
 
 function online_frame_function(t::Target, family::FewChartFamily)
-    J, p, d, K = length(t.effects), length(t.shared), dimension(t), few_family_directions(t, family)
-    m = few_methods(t; directions = K, rows = 2 * (1 + p + PreWarmupHMC.centre_width(t) + K))
+    J, p, d, Kb = length(t.effects), length(t.shared), dimension(t), few_family_directions(t, family)
+    K = few_family_width(t, family)
+    m = few_methods(t; directions = Kb, rows = 2 * (1 + p + PreWarmupHMC.centre_width(t) + Kb))
     function frame(control, r)
         if control[1] == 0
             g = zeros(d)
@@ -543,10 +578,11 @@ end
 
 function online_chart_bindings(t::Target, family::FewChartFamily; rows::Integer, settings::OnlineSettings,
                                data::NamedTuple = NamedTuple(), bindings = online_bindings(t))
-    J, p, K = length(t.effects), length(t.shared), few_family_directions(t, family)
+    J, p, Kb = length(t.effects), length(t.shared), few_family_directions(t, family)
+    K, L = few_family_width(t, family), family.levels
     nf = PreWarmupHMC.centre_width(t)
-    methods = few_methods(t; directions = K, rows, data)
-    omega = few_omega(J, min(K + 8, J))
+    methods = few_methods(t; directions = Kb, rows, data)
+    omega = L == 1 ? few_omega(J, min(K + 8, J)) : nothing
     prepared = Dict{Tuple{Symbol,Int},Any}()
     map_of(kind, N) = get!(() -> prepare_with_data(few_map_method(t, bindings, kind, Int(N), K, data)), prepared,
                            (kind, Int(N)))
@@ -556,13 +592,16 @@ function online_chart_bindings(t::Target, family::FewChartFamily; rows::Integer,
                                           MAPS_OUTPUTS.model_rows)
     frame_rows(X, GX, LP, fc) = tuple_of(transition!(map_of(:frame_rows, size(X, 1)); X, GX, LP, chart(fc)...),
                                          MAPS_OUTPUTS.frame_rows)
-    sits(X, fc) = few_control_valid_features(fc.control, J, p, nf) &&
+    valid(control) = L == 1 ? few_control_valid_features(control, J, p, nf) :
+                              few_control_valid_levels(control, J, p, nf, L)
+    sits(X, fc) = valid(fc.control) &&
                   outputs_of(transition!(map_of(:sits, size(X, 1)); X, chart(fc)...), MAPS_OUTPUTS.sits)
     model_points(RR, fc) = outputs_of(transition!(map_of(:model_points, size(RR, 1)); RR, chart(fc)...),
                                       MAPS_OUTPUTS.model_points)
     # `levels` is the effects chart's setting: the few chart's refit has no zoom search to read it
     function refit(X, GX, w, levels, fc)
-        out = transition!(methods.refit_prepared; X, GX, w, omega, data = fc.data)
+        out = L == 1 ? transition!(methods.refit_prepared; X, GX, w, omega, data = fc.data) :
+                       transition!(methods.refit_prepared; X, GX, w, data = fc.data)
         (few_control_pack_features(fc.control, out.dl, out.UF, out.e, out.B, out.m, out.Lp, out.DF), few_refit_trace(out.ec))
     end
     (; model_rows, frame_rows, sits, model_points, refit)
@@ -575,12 +614,13 @@ end
 # (`few_omega`, the same numbers as natively).
 function online_closed_chart_bindings(t::Target, family::FewChartFamily, model; rows::Integer, settings::OnlineSettings,
                                       data::NamedTuple = NamedTuple())
-    J, K = length(t.effects), few_family_directions(t, family)
+    J, Kb = length(t.effects), few_family_directions(t, family)
+    K, L = few_family_width(t, family), family.levels
     nf = PreWarmupHMC.centre_width(t)
     record = few_record_for_width(nf)
     effects, shared, form = collect(Int, t.effects), collect(Int, t.shared), collect(Float64, t.form)
     native = online_bindings(t)
-    methods = few_methods(t; directions = K, rows, data, prepare = false)
+    methods = few_methods(t; directions = Kb, rows, data, prepare = false)
     frame_bindings = (; prior = model.prior, density = model.density, pullback = model.pullback,
                        features = model.features, feature_pullback = model.feature_pullback)
     row_bindings = (; prior_rows = model.prior_rows, pullback_rows = model.pullback_rows,
@@ -588,9 +628,11 @@ function online_closed_chart_bindings(t::Target, family::FewChartFamily, model; 
     prior_binding = (; prior_rows = model.prior_rows, feature_rows = model.feature_rows)
     method(kind) = few_map_method(t, native, kind, Int(rows), K, data)
     n = min(K + 8, J)
-    refit = chart_closed(methods.refit, row_bindings, (:X, :GX, :w, :levels), FEW_REFIT_OUTPUTS; record,
+    # in levels the refit reads where each level's effects are, and draws each level's random matrix itself
+    refit_bindings = L == 1 ? row_bindings : merge(row_bindings, (; chart_levels = model.chart_levels))
+    refit = chart_closed(methods.refit, refit_bindings, (:X, :GX, :w, :levels), FEW_REFIT_OUTPUTS; record,
                          ignore = (:levels,), rename = (; oUF = :UF),
-                         lets = (:omega => :(few_omega(length(fc.effects), $n)),),
+                         lets = L == 1 ? (:omega => :(few_omega(length(fc.effects), $n)),) : (),
                          finish = (:out_control => :(few_control_pack_features(fc.control, res.dl, res.UF, res.e, res.B, res.m,
                                                                       res.Lp, res.DF)),
                                    :out_numbers => :(few_refit_trace(res.ec))))
@@ -602,7 +644,9 @@ function online_closed_chart_bindings(t::Target, family::FewChartFamily, model; 
        frame_rows = chart_closed(method(:frame_rows), row_bindings, (:X, :GX, :LP), MAPS_OUTPUTS.frame_rows;
                                  record),
        sits = chart_closed(method(:sits), prior_binding, (:X,), MAPS_OUTPUTS.sits; record,
-                           valid = :(few_control_valid_features(fc.control, length(fc.effects), length(fc.shared), $nf))),
+                           valid = L == 1 ?
+                               :(few_control_valid_features(fc.control, length(fc.effects), length(fc.shared), $nf)) :
+                               :(few_control_valid_levels(fc.control, length(fc.effects), length(fc.shared), $nf, $L))),
        model_points = chart_closed(method(:model_points), prior_binding, (:RR,), MAPS_OUTPUTS.model_points;
                                    record),
        refit)

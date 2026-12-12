@@ -379,8 +379,14 @@ function layout_only_target(model::NamedTuple)
     Target(model.names, model.effects, model.form, uncalled, uncalled, uncalled;
            coupled = get(model, :coupled, falses(length(model.effects))),
            centres = PreWarmupHMC.centre_width(model) == 0 ? nothing :
-               (; width = PreWarmupHMC.centre_width(model), values! = uncalled, pullback! = uncalled))
+               (; width = PreWarmupHMC.centre_width(model), levels = model_chart_levels(model), values! = uncalled,
+                  pullback! = uncalled))
 end
+
+# The positions of each level's effects (`centre_levels`) under the model's exemplar data: one level of every effect
+# unless the model's `chart_levels` kernel says otherwise.
+model_chart_levels(model::NamedTuple) = PreWarmupHMC.centre_level_count(model) == 1 ? [collect(1:length(model.effects))] :
+    collect(Vector{Int}, Base.invokelatest(model.chart_levels.prepared, get(model, :data, NamedTuple())))
 
 function PreWarmupHMC.online_entries(t::Target; chains::Integer, settings::OnlineSettings = PreWarmupHMC.default_settings(t; chains),
                                      max_depth::Integer = settings.max_depth, rows::Integer = window_size(settings),

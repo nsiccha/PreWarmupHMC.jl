@@ -944,8 +944,11 @@ function online_bindings(t::Target)
         end
         out
     end
+    # where each level's effects are (`centre_levels`; few_levels.jl), a target's own: copies, as a kernel's value
+    levels = PreWarmupHMC.centre_level_count(t) == 1 ? [collect(1:J)] : t.centres.levels
+    chart_levels(data) = Tuple(collect(Int, l) for l in levels)
     (; density, prior, pullback, prior_rows, pullback_rows, features, feature_rows,
-       feature_pullback, feature_pullback_rows)
+       feature_pullback, feature_pullback_rows, chart_levels)
 end
 
 """

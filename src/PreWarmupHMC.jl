@@ -516,8 +516,11 @@ it picks the entries' default chart family ([`default_family`](@ref)).
 The record holds `density`, `prior`, `pullback`, their row bindings `prior_rows` and `pullback_rows`, and the
 nonlinear-centre bindings `features`, `feature_pullback`, `feature_rows`, `feature_pullback_rows`, with
 `centre_width` feature slots per cell. It also holds `data`, `data_names`, `derived_names`, `names`, `effects`,
-`shared`, `form`, `coupled` and `layout`. Centre features and their derivatives come from named model quantities;
-structural validation rejects any feature that reads a transformed effect.
+`shared`, `form`, `coupled` and `layout`. Centre features and their derivatives come from named model quantities.
+Where a feature reads another cell's effects the chart comes in levels ([`PreWarmupHMC.centre_levels`](@ref)): the
+record then also holds `centre_levels`, their number, and `chart_levels`, a pure kernel `data -> levels` giving each
+level's effects (positions among `effects`, a vector a level) under the runtime data. Structural validation rejects a
+feature that reads its own cell's effects and features whose cells read each other in a cycle.
 
 The runtime `data` record matches `ReactiveKernelsPPL`'s C++ boundary (raw caller-named data followed by `:data`
 derived values); neither dataset values nor runtime cell lengths are baked into the emitted C++/WASM source.

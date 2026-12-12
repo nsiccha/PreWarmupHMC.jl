@@ -70,6 +70,14 @@ model values. Controls for this form have a feature marker and width before `dl`
 after `B`; controls without features retain the layout above. Carry controls only between runs of the same model
 and feature declaration. `FewChartFamily(directions)` takes the feature layout from the target automatically.
 
+Where a cell's centre features read another cell's effects, the chart comes in `levels`, which it also takes from
+the target ([`PreWarmupHMC.centre_levels`](@ref)): every cell whose effects a feature reads in a level before the
+cells reading it, and every cell no feature reads in the last. Each level has its own `directions` directions (at
+most its number of effects), fitted on its own effects given the shared values and the levels before it, in its own
+block of `UF`'s columns: `UF` has `levels` times `min(directions, J)` columns, those a level does not use zero. The
+features carry each level's effects into the centres of the levels after it, so no direction couples two levels and
+no matrix of every effect against every other is formed. From frame to model a point then takes one pass a level.
+
 The default for a target with a coupled cell ([`default_family`](@ref)), and only there. Where each effect has its
 own data it is not better than [`EffectChartFamily`](@ref): on pilots (16 chains from prior draws, 8 December 2026)
 it took 148 gradients per effective draw with 8 directions, against 63 for the effects chart; with 4 directions one
@@ -78,9 +86,12 @@ chain stayed apart in `sigma_b`, the scale of the eight effects `b`, and the run
 struct FewChartFamily <: ChartFamily
     directions::Int
     centre_width::Int
+    levels::Int
 end
-FewChartFamily(directions::Integer = 8) = FewChartFamily(Int(directions), 0)
-configured_family(t, family::FewChartFamily) = FewChartFamily(family.directions, centre_width(t))
+FewChartFamily(directions::Integer = 8) = FewChartFamily(Int(directions), 0, 1)
+FewChartFamily(directions::Integer, centre_width::Integer) = FewChartFamily(Int(directions), Int(centre_width), 1)
+configured_family(t, family::FewChartFamily) =
+    FewChartFamily(family.directions, centre_width(t), centre_level_count(t))
 configured_family(t, family::ChartFamily) = centre_width(t) == 0 ? family :
     throw(ArgumentError("centre features require FewChartFamily"))
 

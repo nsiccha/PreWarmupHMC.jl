@@ -25,11 +25,13 @@ Cells are not coupled by default.
 
 A coupled cell can declare `centre_features = (:feature_a, :feature_b)`, named scalar or effect-shaped vector
 model values that describe nonlinear changes in its conditional centre. The few-directions chart fits their
-coefficients as well as a linear term in the shared coordinates. Features may read shared parameters and data,
-but no transformed effect; structural dependency validation includes reads whose derivative is zero at the
-validation point. Features and their first-order pullback are evaluated from the model graph. Products or other
-nonlinear combinations must be named explicitly. Coefficients and feature slots are local to the declaring cell.
-An empty tuple (the default) keeps the original linear family.
+coefficients as well as a linear term in the shared coordinates. Features may read shared parameters, data and other
+cells' effects, but not their own cell's. A cell whose effects a feature reads is then charted before the cell that
+reads it: the chart comes in levels ([`FewChartFamily`](@ref)), and cells whose features read each other in a cycle
+are refused. Structural dependency validation includes reads whose derivative is zero at the validation point.
+Features and their first-order pullback are evaluated from the model graph. Products or other nonlinear combinations
+must be named explicitly. Coefficients and feature slots are local to the declaring cell. An empty tuple (the
+default) keeps the original linear family.
 
 `noise_log_scale` names a scalar model value: the logarithm of the scale of the observation noise, where the model
 has one such scale as a parameter (`noise_log_scale = :sigma_ls` with `sigma_ls = log(sigma)` in the model). The
@@ -83,6 +85,11 @@ end
 dimension(t::Target) = length(t.names)
 centre_width(t::Target) = t.centres === nothing ? 0 : t.centres.width
 centre_width(model::NamedTuple) = get(model, :centre_width, 0)
+# The number of levels of the few-directions chart (`centre_levels`): more than one when a cell's centre features read
+# another cell's effects.
+centre_level_count(t::Target) =
+    t.centres === nothing || !hasproperty(t.centres, :levels) ? 1 : length(t.centres.levels)
+centre_level_count(model::NamedTuple) = get(model, :centre_levels, 1)
 
 # `n` targets of the same model that `n` tasks may use at the same time, the first being `t` itself. Call it from one
 # task: a replicate is prepared, and its gradient compiled, here and not in the tasks.
@@ -119,6 +126,76 @@ function cell_centre_features(site, cell)
     features
 end
 
+# The cells whose effects a cell's centre features read (`owners`: a coordinate's cell), from the model graph's
+# structural reads (`partition_footprint`): these include both arms of a branch and reads whose derivative vanishes at
+# the exemplar, which a numerical gradient probe would miss. `:whole` where the graph does not say which coordinates.
+function centre_feature_reads(built, plan, features::Tuple, owners::AbstractDict)
+    isempty(features) && return Int[]
+    q = ReactiveKernelsPPL.prepare_query(built, plan, features)
+    fp = ReactiveKernels.partition_footprint(q, zeros(built.layout.total)).unconstrained
+    fp === :whole && return :whole
+    sort!(unique(Int[owners[i] for i in fp if haskey(owners, i)]))
+end
+
+"""
+    centre_levels(sites, features, reads) -> Vector{Int}
+
+The level of each cell's chart, when centre features read other cells' effects (`reads[c]`: the cells whose effects
+the features `features[c]` of cell `sites[c]` read). A cell whose effects some feature reads is charted after every
+cell its own features read, so its level is one more than theirs (1 if they read none). Every cell no feature reads
+is charted together in the last level, one after the deepest read cell; with no such reads every cell is in level 1.
+
+Refused, naming the cells and their features: a feature that reads its own cell's effects (the chart of a cell's
+effects cannot move its centre with those same effects), features whose reads form a cycle, and features whose reads
+the model graph does not resolve to coordinates.
+"""
+function centre_levels(sites, features, reads)
+    n = length(sites)
+    for c in 1:n
+        reads[c] === :whole && throw(ArgumentError(
+            "cell $(sites[c]): the model graph does not say which coordinates its centre features " *
+            "$(features[c]) read, so the cells charted before it cannot be told; a centre feature may read shared " *
+            "parameters, data and other cells' effects"))
+        c in reads[c] && throw(ArgumentError(
+            "cell $(sites[c]): its centre features $(features[c]) read its own effects; a centre feature may read " *
+            "shared parameters, data and other cells' effects (those cells are then charted before it)"))
+    end
+    read = falses(n)
+    foreach(r -> read[r] .= true, reads)
+    depth, state = zeros(Int, n), zeros(Int, n)            # state: 0 not seen, 1 on the path, 2 done
+    path = Int[]
+    function visit(c)
+        state[c] == 2 && return depth[c]
+        if state[c] == 1
+            cycle = [path[findfirst(==(c), path):end]; c]
+            throw(ArgumentError("the centre features of cells " * join(sites[cycle], " → ") *
+                " read each other's effects in a cycle (" *
+                join(("$(sites[a]) $(features[a]) reads $(sites[b])" for (a, b) in zip(cycle, cycle[2:end])), ", ") *
+                "); every cell's centre has to be charted after the cells it reads"))
+        end
+        state[c] = 1
+        push!(path, c)
+        depth[c] = 1 + maximum(visit, reads[c]; init = 0)
+        pop!(path)
+        state[c] = 2
+        depth[c]
+    end
+    foreach(visit, 1:n)
+    deepest = maximum((depth[c] for c in 1:n if read[c]); init = 0)
+    [read[c] ? depth[c] : deepest + 1 for c in 1:n]
+end
+
+# Group the cells in declaration order. The runtime layout needs the cell indices, the native one their effects.
+function centre_level_members(levels)
+    members = [Int[] for _ in 1:maximum(levels; init = 1)]
+    for (c, l) in enumerate(levels)
+        push!(members[l], c)
+    end
+    members
+end
+centre_level_positions(levels, blocks) =
+    [Int[j for c in group for j in blocks[c]] for group in centre_level_members(levels)]
+
 function target_centres(built, plan, cells, blocks, effects, backend)
     features = [cell_centre_features(site, cell) for (site, cell) in pairs(cells)]
     width = maximum(length, features; init = 0)
@@ -128,13 +205,9 @@ function target_centres(built, plan, cells, blocks, effects, backend)
     selection = Tuple(wanted)
     q = R.prepare_query(built, plan, selection)
     u0 = zeros(built.layout.total)
-    # Structural support includes both branch arms and reads whose derivative
-    # happens to vanish at the exemplar. A numerical gradient probe is not a
-    # dependency check.
-    fp = ReactiveKernels.partition_footprint(q, u0).unconstrained
-    reads = fp === :whole ? effects : intersect(effects, fp)
-    isempty(reads) || throw(ArgumentError("centre features must depend only on shared parameters; " *
-        "they read transformed effect coordinates $(reads)"))
+    owners = Dict(effects[j] => c for (c, block) in enumerate(blocks) for j in block)
+    reads = [centre_feature_reads(built, plan, fs, owners) for fs in features]
+    levels = centre_level_positions(centre_levels(collect(keys(cells)), features, reads), blocks)
     values_at(x) = (v = Base.invokelatest(q, x); length(wanted) == 1 ? (v,) : v)
     exemplar = values_at(u0)
     slots = [Int[findfirst(==(f), wanted) for f in fs] for fs in features]
@@ -162,7 +235,7 @@ function target_centres(built, plan, cells, blocks, effects, backend)
     pb = R.prepare_query_ad(R.prepare_ad_pullback, built, plan, selection, backend,
                             seeds(zeros(length(effects), width)), u0)
     pullback! = (out, x, c) -> (out .= R.ad_pullback(pb, seeds(c), x); nothing)
-    (; width, values!, pullback!)
+    (; width, levels, values!, pullback!)
 end
 
 # One endpoint of a cell: a constant, or the position of a named model value among the queried ones.

@@ -543,6 +543,8 @@ include("online_rkppl.jl")
 include("few_chart.jl")
 # The few-directions chart as a chart family the entries learn.
 include("few_family.jl")
+# The few-directions chart in levels, where centre features read other cells' effects.
+include("few_levels.jl")
 # The entry that gives a dataset's inputs from its runtime data (a family's rule, the model's layout).
 include("online_inputs.jl")
 # The first stage: L-BFGS lanes to the pooled MALA level, then every step a draw.

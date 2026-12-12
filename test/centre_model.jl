@@ -7,3 +7,20 @@ const CENTRE_MODEL = @rkppl begin
     y .~ Normal.(prediction, noise)
     forbidden = sum(z .* z)
 end
+
+# Public synthetic model whose centre features read other cells' effects: `b`'s centre moves with the sum of `a`'s
+# effects and `z`'s with the sum of `b`'s, so the few chart charts `a`, then `b`, then `z` (`centre_levels`).
+# `own_b` reads `b` itself and `lift_a` reads `b` for `a`: the two refusals.
+const LEVEL_CENTRE_MODEL = @rkppl begin
+    theta ~ Normal(0, 1)
+    a[1:k] .~ Normal.(0, 1)
+    b[1:m] .~ Normal.(0, 1)
+    z[1:n] .~ Normal.(0, 1)
+    lift_b = theta * sum(a)
+    lift_z = theta * sum(b) + theta * theta
+    own_b = theta * sum(b)
+    lift_a = theta * sum(b)
+    u .~ Normal.(a, 0.5)
+    v .~ Normal.(b .+ lift_b, 0.5)
+    y .~ Normal.(z .+ lift_z, 0.3)
+end

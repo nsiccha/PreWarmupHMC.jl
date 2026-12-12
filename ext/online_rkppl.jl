@@ -536,13 +536,15 @@ function _rkppl_centres(built, bp, records, effects, size_ports, has_data, rec_n
     arg_syms = [Symbol(:_f_, i) for i in eachindex(wants)]
     args = Dict(w => a for (w, a) in zip(wants, arg_syms))
     scalars = Dict{Symbol,Bool}()
+    levels = fill(1, length(records))
     if width > 0
         query = R.prepare_query(built, bp, Tuple(names))
         u0 = zeros(built.layout.total)
-        fp = ReactiveKernels.partition_footprint(query, u0).unconstrained
-        reads = fp === :whole ? effects : intersect(effects, fp)
-        isempty(reads) || throw(ArgumentError("centre features must depend only on shared parameters; " *
-            "they read transformed effect coordinates $(reads)"))
+        # which cells' effects each cell's features read, and so the chart's levels (src/target.jl)
+        owners = Dict(i => c for (c, rec) in enumerate(records) for i in rec.owned)
+        reads = [PreWarmupHMC.centre_feature_reads(built, bp, rec.centre_features, owners) for rec in records]
+        levels = PreWarmupHMC.centre_levels([rec.site for rec in records], [rec.centre_features for rec in records],
+                                            reads)
         raw = Base.invokelatest(query, u0)
         vals = length(names) == 1 ? (raw,) : raw
         by_name = Dict(zip(names, vals))
@@ -657,8 +659,63 @@ function _rkppl_centres(built, bp, records, effects, size_ports, has_data, rec_n
     Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $pb_rows_name(X, C, data) = begin
         out = $pb_rows_fn(X, C, data)
     end))
-    (; centre_width = width, features,
+    chart = (; centre_width = width, features,
        feature_pullback = PureKernel(getfield(@__MODULE__, pb_name); have = (:q, :C, :data), want = :out),
        feature_rows = PureKernel(getfield(@__MODULE__, rows_name); have = (:X, :data), want = :out),
        feature_pullback_rows = PureKernel(getfield(@__MODULE__, pb_rows_name); have = (:X, :C, :data), want = :out))
+    maximum(levels) == 1 && return chart
+    kernel, fn = _rkppl_chart_levels(built, bp, records, levels, size_ports, has_data, rec_name)
+    got = Base.invokelatest(fn, R.entry_data(bp))
+    blocks = accumulate((r, rec) -> last(r) .+ (1:rec.count), records; init = 0:0)
+    expected = Tuple(PreWarmupHMC.centre_level_positions(levels, blocks))
+    got == expected || error("online_rkppl_model: the chart's levels it derived from ReactiveKernelsPPL's layout give " *
+                             "$got on the exemplar's data, not the cells' $expected; please report this")
+    merge(chart, (; centre_levels = maximum(levels), chart_levels = kernel))
+end
+
+# The positions of each level's effects among the effects (`centre_levels`, src/target.jl), under the runtime data: a
+# pure kernel `data -> levels`, a tuple with one vector a level, and its @traceable function. The cells' lengths come
+# from the layout's runtime ports, as in the prior and the features.
+function _rkppl_chart_levels(built, bp, records, levels, size_ports, has_data, rec_name)
+    R = ReactiveKernelsPPL
+    L = maximum(levels)
+    ports = Tuple(size_ports)
+    args = Dict(w => Symbol(:_s_, i) for (i, w) in enumerate(ports))
+    body = Any[]
+    if !isempty(ports)
+        cut = has_data ? R.entry_kernel(built, bp; want = ports, record = rec_name) :
+              ReactiveKernels.extract(built.spec; have = (:unconstrained,), want = ports)
+        cut_sym = gensym(:online_rkppl_levels_cut)
+        Core.eval(@__MODULE__, :(const $cut_sym = $cut))
+        push!(body, :(u = zeros(0)))
+        call = has_data ? :($cut_sym(u, data)) : :($cut_sym(u))
+        lhs = length(ports) == 1 ? args[only(ports)] : Expr(:tuple, (args[w] for w in ports)...)
+        push!(body, :($lhs = $call))
+    end
+    lens = [Symbol(:_length_, i) for i in eachindex(records)]
+    offsets = [Symbol(:_offset_, i) for i in eachindex(records)]
+    for (i, rec) in enumerate(records)
+        push!(body, :($(lens[i]) = $(_rkppl_length_expr(rec.pieces, args))),
+              :($(offsets[i]) = $(i == 1 ? 0 : :($(offsets[i-1]) + $(lens[i-1])))))
+    end
+    outs = [Symbol(:_level_, l) for l in 1:L]
+    for (l, members) in enumerate(PreWarmupHMC.centre_level_members(levels))
+        n = length(members) == 1 ? lens[only(members)] : Expr(:call, :+, lens[members]...)
+        push!(body, :($(outs[l]) = fill(0, $n)), :(k = 0))
+        for i in members
+            push!(body, :(for j in 1:$(lens[i])
+                k = k + 1
+                $(outs[l])[k] = $(offsets[i]) + j
+            end))
+        end
+    end
+    push!(body, Expr(:tuple, outs...))
+    fn, kname = gensym(:online_rkppl_levels_fn), gensym(:online_rkppl_levels)
+    Core.eval(@__MODULE__, :(ReactiveKernels.@traceable function $fn(data)
+        $(body...)
+    end))
+    Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $kname(data) = begin
+        levels = $fn(data)
+    end))
+    PureKernel(getfield(@__MODULE__, kname); have = (:data,), want = :levels), getfield(@__MODULE__, fn)
 end

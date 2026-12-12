@@ -1104,6 +1104,7 @@ struct FewMethods{F,V,R,PF,PV,PR,D}
     d::Int
     rows::Int
     data::D
+    levels::Int
 end
 
 """
@@ -1125,6 +1126,8 @@ FewChart(dl, UF, e, B, m, Lp) = FewChart(dl, UF, e, B, m, Lp, zeros(length(e), 0
 
 function few_methods(t::Target; directions::Integer = 8, rows::Integer = 64, data::NamedTuple = NamedTuple(),
                      prepare::Bool = true, bindings = online_bindings(t))
+    L = PreWarmupHMC.centre_level_count(t)
+    L == 1 || return few_level_methods(t, L; directions, rows, data, prepare, bindings)
     J, p, d, K = length(t.effects), length(t.shared), dimension(t), Int(directions)
     nf = PreWarmupHMC.centre_width(t)
     b = bindings
@@ -1150,15 +1153,46 @@ function few_methods(t::Target; directions::Integer = 8, rows::Integer = 64, dat
                       feature_rows = b.feature_rows, feature_pullback_rows = b.feature_pullback_rows),
         hints = few_refit_hints(N, J, K, p, d, nf), outputs = FEW_REFIT_OUTPUTS)
     prepared(m) = prepare ? prepare_with_data(m) : nothing
-    FewMethods(frame, inverse, refit, prepared(frame), prepared(inverse), prepared(refit), J, K, p, d, N, data)
+    FewMethods(frame, inverse, refit, prepared(frame), prepared(inverse), prepared(refit), J, K, p, d, N, data, 1)
+end
+
+# The few chart's methods for a target in L levels (few_levels.jl): `directions` a level, so L of them in `UF`, and
+# the refit reading each level's effects from the binding `chart_levels` (no random matrix: each level draws its own).
+function few_level_methods(t::Target, L::Int; directions::Integer, rows::Integer, data::NamedTuple, prepare::Bool,
+                           bindings)
+    J, p, d, K = length(t.effects), length(t.shared), dimension(t), L * Int(directions)
+    nf = PreWarmupHMC.centre_width(t)
+    b = bindings
+    kernels = few_level_kernels(L)
+    effects, shared, form = collect(Int, t.effects), collect(Int, t.shared), collect(Float64, t.form)
+    chart =(; dl = zeros(J), UF = zeros(J, K), e = zeros(J), B = zeros(J, p), DF = zeros(J, nf), cm = zeros(p),
+               cL = Matrix{Float64}(I, p, p))
+    frame = compile_state_transition(kernels.frame, online_evaluate!,
+        (; r = zeros(d), chart..., effects, shared, form, data);
+        bindings = (; prior = b.prior, density = b.density, pullback = b.pullback,
+                      features = b.features, feature_pullback = b.feature_pullback),
+        hints = few_level_frame_hints(L, J, K, p, d, nf), outputs = FEW_FRAME_OUTPUTS)
+    inverse = compile_state_transition(few_inverse_point, online_evaluate!,
+        (; x = zeros(d), chart..., effects, shared, form, data);
+        bindings = (; prior = b.prior, features = b.features), hints = few_inverse_hints(J, K, p, d, nf), outputs = (:r, :q))
+    N = Int(rows)
+    refit = compile_state_transition(kernels.refit, online_evaluate!,
+        (; X = zeros(N, d), GX = zeros(N, d), w = ones(N), oUF = zeros(J, K), effects, shared, form, data);
+        bindings = (; prior_rows = b.prior_rows, pullback_rows = b.pullback_rows, feature_rows = b.feature_rows,
+                      feature_pullback_rows = b.feature_pullback_rows, chart_levels = b.chart_levels),
+        hints = few_level_refit_hints(L, N, J, K, p, d, nf, t.centres.levels), outputs = FEW_REFIT_OUTPUTS)
+    prepared(m) = prepare ? prepare_with_data(m) : nothing
+    FewMethods(frame, inverse, refit, prepared(frame), prepared(inverse), prepared(refit), J, K, p, d, N, data, L)
 end
 
 # The range finder's random matrix is an input: `omega`.
 function few_refit(m::FewMethods, X::AbstractMatrix, GX::AbstractMatrix, w::AbstractVector, omega::AbstractMatrix;
                    data::NamedTuple = m.data)
     size(X, 1) == m.rows || throw(ArgumentError("the method is prepared for $(m.rows) rows, got $(size(X, 1))"))
-    out = transition!(m.refit_prepared; X = collect(Float64, X), GX = collect(Float64, GX), w = collect(Float64, w),
-                      omega = collect(Float64, omega), data)
+    out = m.levels == 1 ?
+        transition!(m.refit_prepared; X = collect(Float64, X), GX = collect(Float64, GX), w = collect(Float64, w),
+                    omega = collect(Float64, omega), data) :
+        transition!(m.refit_prepared; X = collect(Float64, X), GX = collect(Float64, GX), w = collect(Float64, w), data)
     FewChart(copy(out.dl), copy(out.UF), copy(out.e), copy(out.B), copy(out.m), copy(out.Lp), copy(out.DF)), copy(out.ec)
 end
 

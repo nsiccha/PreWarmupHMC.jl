@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.1.23
+
+- **A coupled cell's `centre_features` may read another cell's effects.** Before, `Target` and `online_rkppl_model`
+  refused such a feature (`centre features must depend only on shared parameters; they read transformed effect
+  coordinates [...]`), so a model whose centre for one block follows another block's values had to keep that block
+  as shared coordinates, outside the chart's effects. The few-directions chart now maps the read cell first.
+  `PreWarmupHMC.centre_levels` places a cell after the last of the cells its features read. Cells that no feature
+  reads share the last level. A level's centre reads the earlier levels' mapped effects. Mapping from frame to
+  model and computing the gradient each take one pass per level. The inverse takes one pass. Models whose
+  features read only shared values and data retain the one-level regression and control layout.
+- **Each level has its own directions.** `FewChartFamily` gains `levels`, which `configured_family` fills in. The
+  low-rank factor `UF` has a block of `min(directions, J)` columns a level, each fitted on that level's effects
+  alone, with a counter-based test matrix drawn at that level's size. No direction couples two levels. For a fixed
+  number of levels and directions, storage grows linearly with the number of effects. An emitted module can
+  handle datasets whose cells change size.
+- **Refused, naming the cells and features:** a feature that reads its own cell's effects (its centre would move
+  with the values it centres), cells whose features read each other in a cycle, and a read the model graph does not
+  resolve to cells.
+- **The closed model record carries the levels.** `online_rkppl_model` returns `centre_levels` and `chart_levels`, a
+  pure kernel from `data` to the positions of each level's effects, so emitted entries place the levels at run
+  time. The native entries bind the same positions from `Target.centres.levels`.
+- **Multi-level refits store zero coefficients for all-zero feature columns.** This removes roundoff in unused
+  slots across backends. Features that vary on a very small scale retain their fitted slopes.
+- **Checks.** A synthetic model with two and three levels (`test/centre_model.jl`, `LEVEL_CENTRE_MODEL`): the levels
+  and both refusals, the round trip (2e-12), the gradient against finite differences, the log volume against the
+  Jacobian's log determinant, the row maps, the refit's block structure, exact recovery of each level's Gaussian, and
+  the closed model's kernels against the native ones. `bench/centre_targets.jl` (`centre_level_targets`) emits the
+  three-level frame, inverse and refit: JAX within 1.4e-15 (refit precision 3.2e-15), C++ and wasm equal to native
+  but for 5.6e-17 (libEnzyme `8c0a239e`).
+
 ## 0.1.22
 
 - **`online_warmup` now applies the resumable entries' evidence rule for chart learning.** It holds out the
