@@ -6,6 +6,11 @@ isdefined(@__MODULE__, :CENTRE_MODEL) || include("centre_model.jl")
 @testset "chart learning uses validation and independent chain blocks" begin
     ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
     @test ext.online_training_weights([1.0, 0.4, 0.2], [20.0, 15.0, 10.0], 20.0) == [0.0, 0.4, 0.2]
+    @test ext.online_select_chart(1.0, 3.0, NaN, NaN) == (true, true, 1.0, 3.0)
+    @test ext.online_select_chart(1.0, 3.0, 3.0, 2.0) == (true, true, 1.0, 3.0)
+    @test ext.online_select_chart(1.0, 3.0, 2.0, 1.0) == (false, true, 2.0, 1.0)
+    @test ext.online_select_chart(NaN, 1.0, 2.0, 1.0) == (false, true, 2.0, 1.0)
+    @test ext.online_select_chart(NaN, NaN, NaN, NaN)[1:2] == (false, false)
     # One row per chain: repeating the same correlated trajectory inside a
     # block cannot artificially reduce the diagnostic's uncertainty.
     rng = Xoshiro(42)

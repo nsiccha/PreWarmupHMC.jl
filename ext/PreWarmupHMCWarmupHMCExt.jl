@@ -107,6 +107,11 @@ function draw_gradients(t::Target, D)
     GD
 end
 
+# The draws' gradients and the target evaluations they cost: the caller's `GD` as given, nonfinite entries included,
+# for none, or the target's at the draws, one evaluation a draw, when the caller gave none.
+carried_gradients(t::Target, carried) =
+    carried.GD === nothing ? (draw_gradients(t, carried.D), size(carried.D, 2)) : (carried.GD, 0)
+
 # Why a chain that does not count was left out: its log density is not a number where it ended, it never ended its
 # warm-up, or it kept too few draws to count.
 left_out_reason(s, i) = !isfinite(s.F[i]) ? :not_finite : s.warming[i] != 0 ? :warming : :lagging
@@ -152,8 +157,7 @@ function chart_completion(rngs::AbstractVector, t::Target; init = missing, draws
         source, fitted, initialization = :learned, nothing, Int(stage.gradients)
     else
         stage = nothing
-        GD = something(carried.GD, draw_gradients(t, carried.D))
-        initialization = carried.GD === nothing ? size(carried.D, 2) : 0
+        GD, initialization = carried_gradients(t, carried)
         E = PreWarmupHMC.online_entries(t; chains = n, settings, family)
         # `draws_start`, in its two steps so the fit's numbers are reported: the chart from the draws, then the chains
         # started at the draws in that chart, or cold from them when it does not hold them (`carried_start`).

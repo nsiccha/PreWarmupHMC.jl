@@ -133,12 +133,12 @@ Each feature is scalar or has its cell's effect-vector shape. It may read data a
 transformed effect. The sampler learns its coefficient; the model graph supplies the value and derivative.
 Declare products explicitly as model quantities. Omitting `centre_features` keeps the linear centre.
 
-The resumable warm-up fits chart candidates without the newest segment, then compares them on that segment.
-It also checks changes in shared positions and gradients, with independent chains as the units of uncertainty.
-Material movement resets its plateau clock. This learning diagnostic does not establish posterior convergence:
-the retained stream still has to meet its ESS and R-hat thresholds. A chart stays frozen throughout that stream.
-Checking shared-coordinate stability needs at least two contributing chains; an explicit learning cap still
-ends learning without claiming it settled.
+Both the resumable entries and `online_warmup` with `ending = :evidence` fit chart candidates without the
+newest segment, then compare them on that segment. They check changes in shared positions and gradients,
+using independent chains to measure uncertainty. Material movement resets the plateau clock.
+Checking shared-coordinate stability needs at least two contributing chains. The learning cap still ends
+learning without claiming it settled. A chart stays frozen throughout the retained stream. The resumable
+entries end that stream on ESS and R-hat thresholds. By default `online_warmup` ends it on a draw count.
 
 ```julia
 using ReactiveKernelMethods

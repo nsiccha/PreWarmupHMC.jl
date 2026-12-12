@@ -322,7 +322,7 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol)
         found_anew = false, new_effect = 0.0, new_population = 0.0, previous = fc, fit = refitted,
         new_control = zeros(L), nfc = fc, XT = zeros(C, d),
         GXT = zeros(C, d), into = frame(C), fresh = frame(nC), losses_new = (0.0, 0.0), again = bC, searched = 0,
-        fresh_old = frame(nC), losses_old = (0.0, 0.0), candidate_loss = 0.0, previous_loss = 0.0,
+        fresh_old = frame(nC), losses_old = (0.0, 0.0), selected = (false, false, 0.0, 0.0),
         moments = zeros(C, 4*p+1), stability = (false, false), shifted = false, stable_test = false,
         loss_now = 0.0, flat = 0.0, ending = (0.0, zeros(F), 0.0, 0.0, 0.0, false), learning_over = false,
         # begin!

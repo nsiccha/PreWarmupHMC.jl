@@ -21,8 +21,9 @@
 The settings of the warm-up, with their defaults. The chart is learned in segments of
 `segment` transitions per chain. With `ending = :evidence` no warm-up count is set:
 
-- learning ends by [`online_end`](@ref) (`flat_segments`, `flat_tol`), whose clock starts once more than half of the
-  chains are within `bulk * sqrt(d / 2)` of the upper quartile of the chains' log densities ([`in_bulk`](@ref));
+- learning ends when the loss on held-out draws levels off ([`online_end`](@ref), `flat_segments`, `flat_tol`) and
+  shared positions and gradients are stable across chains. The clock starts once more than half of the chains are
+  within `bulk * sqrt(d / 2)` of the upper quartile of the chains' log densities ([`in_bulk`](@ref));
 - then one stream of batched-nuts' warm-up without a budget, which settles one step size within a factor `tolerance`,
   ends warm-up chain by chain and yields the kept draws until the median chain has `draws` of them; the chains that
   count have at least half the median number, cut to the shortest of them ([`pooled_stream!`](@ref),
@@ -38,7 +39,8 @@ default) the edge of the bulk, with `learn = :band` the arrival edge.
 
 A draw is learned from while it is among the latest share `keep` of the transitions so far, with weight
 `(s / now)^forget` for a draw made at transition `s`. With `ending = :evidence`, once more than half of the chains are
-in the bulk, draws made before that are no longer learned from. `window` draws are held for the fit. With 0, `:count`
+in the bulk, draws made before that are no longer learned from. The newest segment is held out to score the fit.
+`window` draws are held for the fit. With 0, `:count`
 holds as many as the latest `keep` of the learning part can be (whole segments), and `:evidence` holds 16,000.
 `levels` zooms of the search for each effect's `rho`.
 
@@ -382,10 +384,11 @@ chain. If all checks pass, the learning loop is skipped and the run enters the f
 any chain whose step size should be searched in the carried frame). If any check fails, the run falls back cleanly to a
 cold start from the model's own coordinates.
 
-`on_segment(state)` is called after every learning segment
-with the loop's state, `on_round` after every warm-up round of the stream and `on_batch` after every batch it yields
+`on_segment(state)` is called after each refit with the weights used to train its candidate.
+`on_round` is called after every warm-up round of the stream and `on_batch` after every batch it yields
 ([`pooled_stream!`](@ref)), and `on_report` after every learning segment with all of the loop's state (the report points
-of the resumable entries, [`online_entries`](@ref)), all for checks; `max_rounds` bounds the stream for checks.
+of the resumable entries, [`online_entries`](@ref)), including the reference block (`learning_reference`) for the
+stability check. `max_rounds` bounds the stream for checks.
 `stop_rule(kept, round, model_point)`, for checks, ends the stream in place of `draws` ([`pooled_stream!`](@ref)), with
 `model_point` mapping a kept draw's frame position to model coordinates: how a check ends it where the resumable
 entries end it, on the evidence. `barrier = true` ends warm-up in the stream only at the ends of its batches
@@ -402,16 +405,20 @@ After each segment of `segment` transitions of every chain:
    segment in which it is weighed decides;
 3. a draw is learned from while it is among the latest share `keep` of the transitions so far, with weight
    `(s / now)^forget` ([`online_weights`](@ref));
-4. once at least `max(32, 2 (p + 1))` draws have weight, the chart is refitted ([`refit_chart`](@ref)) and taken if
-   every chain maps into it and back ([`chart_sits`](@ref));
+4. once at least `max(32, 2 (p + 1))` training draws have weight, the chart is refitted ([`refit_chart`](@ref)).
+   Every chain must map into the candidate and back ([`chart_sits`](@ref)). With `ending = :evidence` the newest
+   segment is excluded from training and the candidate must score a finite loss on its watched draws, at most
+   the current chart's loss if that is finite. The selected chart supplies the loss even if the current chart wins.
+   The trace's `window_used` includes the eligible held-out rows.
 5. each chain's log step size moves by `1.5 (its mean acceptance - settings.target)` ([`gain_step`](@ref), target
    0.8 by default) and is searched again
    ([`first_step_size`](@ref)) for every chain when the first chart is taken, otherwise for the chains that have not
    arrived.
 
-The first segments run in the model's own coordinates. Learning ends by [`online_end`](@ref) (`ending = :evidence`,
-or at the cap, reported as `ended = "cap"`) or after `warm - final` transitions (`ending = :count`). Then, with the
-chart frozen:
+The first segments run in the model's own coordinates. With `ending = :evidence`, movement in shared positions or
+gradients relative to a reference segment resets the loss history. Learning ends when [`online_end`](@ref) detects
+a plateau on a scored, stable segment (at least two paired chains for shared coordinates), or at the cap
+(`ended = "cap"`). With `ending = :count` learning ends after `warm - final` transitions. Then, with the chart frozen:
 
 - `ending = :evidence`: one stream of batched-nuts' warm-up without a budget from every chain's state and step size
   ([`pooled_stream!`](@ref)) ends warm-up chain by chain and yields the kept draws, until the median chain has `draws`
@@ -481,6 +488,7 @@ function online_warmup(t::Target, x0::AbstractMatrix, nuts::OnlineTransition, rn
     lp_now = fill(-Inf, C)
     learn_until = s.warm - s.final
     E = OnlineEnd(; s.flat_segments, s.flat_tol)
+    learning_reference = evidence ? zeros(C, 4 * p + 1) : nothing
     capped = false
     transitions = segments = 0
     if carried
@@ -537,7 +545,8 @@ function online_warmup(t::Target, x0::AbstractMatrix, nuts::OnlineTransition, rn
                 use[i] = lp >= learn_edge
             end
         end
-        watched = new_rows[bulk_rows(use, inside, n)]                       # the rows the stop rule watches
+        mask = bulk_rows(use, inside, n)
+        watched = new_rows[mask]                                           # the rows the stop rule watches
         w = online_weights(W, transitions, learn_edge, s)
         if evidence                                                         # nothing from before most chains were in the bulk
             first_in = learn_from(E, transitions, most)
@@ -551,43 +560,67 @@ function online_warmup(t::Target, x0::AbstractMatrix, nuts::OnlineTransition, rn
                                "window" => W.filled, "window_used" => count(>(0), w),
                                "log_density_best" => maximum(lp_now), "log_density_worst" => minimum(lp_now),
                                "edge" => edge)
-        found_anew = false
-        if count(>(0), w) >= max(32, 2 * (p + 1))
+        # window_used counts eligible rows. Only the older rows train an evidence-based candidate.
+        train_w = evidence ? online_training_weights(w, W.S, transitions) : w
+        found_anew = scored = false
+        if count(>(0), train_w) >= max(32, 2 * (p + 1))
             X = reduce(hcat, [ch.x for ch in chains])
             previous = chart === nothing ? old : chart
-            new_chart, info = refit_chart(t, W.X, W.GX, w, previous; levels = s.levels)
-            sits = chart_sits(t, new_chart, X)
+            new_chart, info = refit_chart(t, W.X, W.GX, train_w, previous; levels = s.levels)
+            taken = chart_sits(t, new_chart, X)
+            if taken
+                candidate = new_draw_loss(t, new_chart, watched)
+                if evidence
+                    current = chart === nothing ? (NaN, NaN) : new_draw_loss(t, chart, watched)
+                    taken, scored, effect, population = online_select_chart(candidate..., current...)
+                else
+                    scored = true
+                    effect, population = candidate
+                end
+                if scored
+                    row["new_effect_loss_max"], row["new_population_loss_max"] = effect, population
+                end
+            end
             row["effect_loss_max"] = maximum(info.effect_loss)
             row["effect_loss_median"] = median(info.effect_loss)
             row["population_loss_max"] = maximum(info.pop_loss)
             row["effects_kept"] = info.effects_kept
             row["gaussian_kept"] = info.gaussian_kept
             row["rho_min"], row["rho_max"] = extrema(new_chart.rho)
-            row["chart_taken"] = sits
-            if sits
+            row["chart_taken"] = taken
+            if taken
                 found_anew = chart === nothing
                 chart = new_chart
                 foreach(ch -> into!(ch, t, chart), chains)
-                row["new_effect_loss_max"], row["new_population_loss_max"] = new_draw_loss(t, chart, watched)
             end
-            on_segment === nothing || on_segment((; segment = segments, transitions, window = W, weights = w, edge,
+            on_segment === nothing || on_segment((; segment = segments, transitions, window = W, weights = train_w, edge,
                                                   learn_edge, arrived, inside, most, previous, refit = new_chart, info,
-                                                  taken = sits, chart, chains))
+                                                  taken, chart, chains))
         end
         log_step = gain_step.(log_step, acceptance, target)
         again = found_anew ? trues(C) : .!arrived
         any(again) && (log_step = search!(log_step, again))
         row["step_sizes_searched"] = count(again)
         if evidence
-            loss = get(row, "chart_taken", false) ? max(row["new_effect_loss_max"], row["new_population_loss_max"]) : nothing
-            online_end(E, transitions, most, loss)
+            loss = scored ? max(row["new_effect_loss_max"], row["new_population_loss_max"]) : nothing
+            moments = online_learning_moments(stack(first, new_rows; dims = 1), stack(r -> r[2], new_rows; dims = 1),
+                                              mask, t.shared, n, C)
+            shifted, tested = online_learning_shift(learning_reference, moments)
+            if shifted
+                learning_reference = moments
+                empty!(E.recent)
+                E.mark = loss
+                E.since = scored ? transitions : nothing
+            end
+            online_end(E, transitions, most, tested ? loss : nothing)
+            E.learned &= tested && !shifted && scored
             capped = transitions >= s.cap
             row["learn_from"], row["most_in_since"], row["losses_since_clean"] = first_in, E.in_since, length(E.recent)
             row["loss_mark"], row["loss_mark_at"], row["learned"] = E.mark, E.since, E.learned
         end
         push!(trace, row)
         on_report === nothing || on_report((; segment = segments, transitions, chains, log_step, chart, window = W, lp_now,
-                                             evidence = E, capped, counts, row))
+                                             evidence = E, learning_reference, capped, counts, row))
     end
     learned_at = transitions
     ended = carried ? "carried" : !evidence ? "count" : E.learned ? "evidence" : "cap"

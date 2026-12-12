@@ -159,6 +159,21 @@ end
             @test map(r -> r.posterior_position, out2.results) == map(r -> r.posterior_position, out.results)
         end
 
+        @testset "the draws' gradients: the caller's cost no evaluation; missing ones, one a draw" begin
+            ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCWarmupHMCExt)
+            calls = Ref(0)
+            counted = Target(t8.names, t8.effects, t8.form, (g, x) -> (calls[] += 1; t8.density(g, x)), t8.prior,
+                             t8.pullback; coupled = t8.coupled)
+            D = randn(Xoshiro(7), d8, 5)
+            GD = fill(NaN, d8, 5)               # supplied values are kept as given, nonfinite ones included
+            GD[:, 2] .= 1.0
+            G, cost = Base.invokelatest(ext.carried_gradients, counted, (; D, GD))
+            @test calls[] == 0 && cost == 0 && isequal(G, GD)
+            G, cost = Base.invokelatest(ext.carried_gradients, counted, (; D, GD = nothing))
+            @test calls[] == size(D, 2) && cost == size(D, 2)
+            @test isequal(G, Base.invokelatest(ext.draw_gradients, t8, D)) && all(isfinite, G)
+        end
+
         @testset "draws that give no chart: the chains start cold from them, and the completion says so" begin
             D, _ = fit_draws(cold8[])
             draws = (; D, GD = fill(NaN, size(D)), log_step = 0.0)    # no draw has a finite gradient

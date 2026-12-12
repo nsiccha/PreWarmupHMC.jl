@@ -682,22 +682,17 @@ const LEARN_BARRIER = quote
         if taken
             fresh = frame_rows(NX, NGX, NLP, nfc)
             losses_new = online_new_draw_loss(fresh[1], fresh[3], watched, effects, shared)
-            candidate_loss = max(losses_new[1], losses_new[2])
-            taken = isfinite(candidate_loss)
             if charted
                 fresh_old = frame_rows(NX, NGX, NLP, previous)
                 losses_old = online_new_draw_loss(fresh_old[1], fresh_old[3], watched, effects, shared)
-                previous_loss = max(losses_old[1], losses_old[2])
-                taken = taken & ((!isfinite(previous_loss)) | (candidate_loss <= previous_loss))
                 new_effect = losses_old[1] + 0.0
                 new_population = losses_old[2] + 0.0
-                scored = isfinite(previous_loss)
             end
-            if taken
-                new_effect = losses_new[1] + 0.0
-                new_population = losses_new[2] + 0.0
-                scored = true
-            end
+            selected = online_select_chart(losses_new[1], losses_new[2], new_effect, new_population)
+            taken = selected[1] & true
+            scored = selected[2] & true
+            new_effect = selected[3] + 0.0
+            new_population = selected[4] + 0.0
         end
         row = online_trace_refit(row, fit[2], taken)
         if taken

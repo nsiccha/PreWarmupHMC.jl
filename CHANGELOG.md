@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.22
+
+- **`online_warmup` now applies the resumable entries' evidence rule for chart learning.** It holds out the
+  newest segment to compare each candidate with the current chart and resets the loss history when shared
+  positions or gradients move. This can change the first refit, step-size searches and when learning ends.
+  `on_segment` reports the fit's training weights and `on_report` includes the stability reference.
+  The historical `ending = :count` rule and the retained stream's stopping rules are unchanged.
+
+## 0.1.21
+
+- **A start from a fit's draws no longer evaluates the target where the caller gave the gradients.**
+  `completion_warmup_mcmc(rngs, t; adaptation = :chart, draws = (; D, GD))` evaluated the target's gradient at every
+  draw and then used `GD`, so a start from 1,000 draws cost 1,000 gradients that it reported as none
+  (`initialization_gradient_calls` was 0). It now uses `GD` as given, nonfinite entries included, without evaluating
+  the target; without `GD` it evaluates one gradient a draw, as before. The draws, the chart and the counts it reports
+  are unchanged.
+
 ## 0.1.20
 
 - **`online_entries` compiles and prepares each entry on its first use**, so the result holds only what its calls

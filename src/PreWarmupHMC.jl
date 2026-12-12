@@ -44,6 +44,7 @@ include("online/chart.jl")
 include("online/refit.jl")
 include("online/stepsize.jl")
 include("online/pooled.jl")
+include("online/learning.jl")
 include("online/warmup.jl")
 
 """

@@ -644,6 +644,9 @@ end
             masked = [r for r in learning if r["most_in_since"] !== nothing && haskey(used, r["transition"])]
             @test !isempty(masked)
             @test all(r -> all(>=(r["most_in_since"]), used[r["transition"]]), masked)
+            # A segment can score a candidate only if it stayed out of that candidate's fit.
+            @test all(t -> all(<(t), used[t]), keys(used))
+            @test all(r -> !r["learned"] || haskey(r, "new_effect_loss_max"), learning)
             # post-sampling chart refresh and carried-chart refit (plain Julia + resumable entries)
             @test run.next_chart !== nothing && all(isfinite, run.next_chart)
             @test size(run.final_x) == (length(t.names), 4) && all(isfinite, run.final_x)
