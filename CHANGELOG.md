@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.30
+
+- **ReactiveKernels 0.2 is supported** beside the 0.1 line, whose floor stays 0.1.656. The kernels the package
+  defines, including those `online_rkppl_model` builds, already follow 0.2's rules, so no code changed. With
+  ReactiveKernels 0.2 the resolver takes ReactiveKernelsPPL 0.1.417 or later and ReactiveKernelMethods 0.1.60 or
+  later, the first releases that admit it.
+
 ## 0.1.29
 
 - **Saved-draw starts now fit a fixed diagonal inverse mass in the chart's frame.** Seeded trajectories can
