@@ -540,8 +540,9 @@ end
 
 # ---------------------------------------------------------------- the family, natively
 
-# In L levels (few_levels.jl): L min(directions, J) columns in `UF`, a block a level, and a refit once the draws held are
-# at least twice a level's regressors.
+# Each of L levels has Kb columns in UF. Each effect uses only its own level's block.
+# Fit at twice the intercept, feature and direction count, regularizing the shared slopes
+# until there are also two rows per shared value.
 @traceable function few_chart_level_sizes(J, p, directions, F, L)
     Kb = min(directions, J)
     K = L * Kb
@@ -551,7 +552,7 @@ end
         control[2] = -1.0
         control[3] = 1.0 * F
     end
-    (control, 2 * (1 + p + F + Kb))
+    (control, 2 * (1 + F + Kb))
 end
 @traceable few_chart_feature_sizes(J, p, directions, F) = few_chart_level_sizes(J, p, directions, F, 1)
 @traceable few_chart_sizes(J, p, directions) = few_chart_feature_sizes(J, p, directions, 0)

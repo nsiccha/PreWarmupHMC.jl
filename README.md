@@ -144,6 +144,14 @@ Checking shared-coordinate stability needs at least two contributing chains. The
 learning without claiming it settled. A chart stays frozen throughout the retained stream. The resumable
 entries end that stream on ESS and R-hat thresholds. By default `online_warmup` ends it on a draw count.
 
+On a cold start or fallback the entries fit a diagonal metric from the starts and their gradients.
+They update it as the window fills. Shrinking shared slopes and off-diagonal covariances lets them fit
+a chart earlier. The chart must match or improve the diagonal metric's loss on the newest segment.
+Both search and NUTS use `state.uncharted_var` before the first chart, then `state.inverse_mass` in the
+chart frame. A chart learned from scratch uses unit mass. A saved chart can carry its own diagonal.
+For the same initial metric in the plain loop use `initial_diagonal = true` with
+`ending = :evidence`, `OnlineSeeds` and the per-effect `segment_online_nuts` transition.
+
 ```julia
 using ReactiveKernelMethods
 
@@ -259,7 +267,9 @@ adapts only step sizes. `completion.chart.draws` reports `frame_sd`, `metric_val
 sampler warns, discards the correction and learns a chart from those starts during warm-up.
 
 Both this route and `PreWarmupHMC.draws_start` default to `metric = :diagonal`. Seeded trajectories can change.
-For the previous behavior pass `draws = (; D, GD, metric = :unit)` or use `draws_start(entries, D, GD; metric = :unit)`.
+For unit mass in a valid chart pass `draws = (; D, GD, metric = :unit)` or use
+`draws_start(entries, D, GD; metric = :unit)`. The lower training thresholds also apply to saved draws.
+A failed fit uses the cold start metric even with `metric = :unit`.
 
 ### Watching chart completion (0.1.24)
 

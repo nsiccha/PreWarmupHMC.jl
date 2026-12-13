@@ -38,7 +38,8 @@
 # a family's refit reads (the effects chart's `levels`) are the entries' inputs, passed to `refit` on every call.
 
 # The state the entries carry, in the order `start` and `carried` return it and `step` takes it.
-const ONLINE_STATE = (:phase, :R, :F, :G, :X, :LP, :GX, :log_step, :next_t, :control, :next_control, :WX, :WGX, :WS,
+const ONLINE_STATE = (:phase, :R, :F, :G, :X, :LP, :GX, :log_step, :next_t, :control, :next_control, :uncharted_centre,
+    :uncharted_var, :uncharted_rows, :WX, :WGX, :WS,
     :WLP, :wnext, :wfilled, :lp_now, :learning_reference, :in_since, :ring, :losses, :mark, :since, :learned, :transitions, :segments,
     :learned_at, :n_nuts, :n_first_step, :n_model_evaluations, :n_divergent, :n_kept_divergent, :n_kept_nuts, :step, :pool_count,
     :metric_since, :step_count, :step_weight, :inverse_step, :pool_log_step, :step_lag, :step_since, :own_reports,
@@ -104,6 +105,11 @@ end
         F = online_with_entry(F, c, at[1])
         G = online_with_column(G, c, at[2])
     end
+    # the diagonal metric the chains run with until the first chart: from the starting points and their gradients
+    initial = online_start_metric(starts, F, G)
+    uncharted_centre = online_copy(initial[1])
+    uncharted_var = online_copy(initial[2])
+    uncharted_rows = initial[3] + 0
     phase = 0
     X = online_copy(R)
     LP = online_copy(F)
@@ -194,7 +200,8 @@ end
     inverse_mass = online_fill(dim, 1.0)
     metric_applied = 0
     look_row = online_nan_fill(8)
-    return phase, R, F, G, X, LP, GX, log_step, next_t, control, next_control, WX, WGX, WS, WLP, wnext, wfilled,
+    return phase, R, F, G, X, LP, GX, log_step, next_t, control, next_control, uncharted_centre, uncharted_var,
+           uncharted_rows, WX, WGX, WS, WLP, wnext, wfilled,
            lp_now, learning_reference, in_since, ring, losses, mark, since, learned, transitions, segments, learned_at, n_nuts, n_first_step,
            n_model_evaluations, n_divergent, n_kept_divergent, n_kept_nuts, step, pool_count, metric_since, step_count, step_weight,
            inverse_step, pool_log_step, step_lag, step_since, own_reports, own_steps, own_metric_since, own_step_since,
@@ -235,6 +242,11 @@ end
         LP = online_with_entry(LP, c, at[1])
         GX = online_with_column(GX, c, at[2])
     end
+    # the cold start's diagonal metric, for a fall back to it (unread while the carried chart is held)
+    initial = online_start_metric(starts, LP, GX)
+    uncharted_centre = online_copy(initial[1])
+    uncharted_var = online_copy(initial[2])
+    uncharted_rows = initial[3] + 0
     control = online_zeros(length(default_control))
     R = online_copy(X)
     F = online_copy(LP)
@@ -354,7 +366,8 @@ end
     rhat = online_nan(0.0)
     stopped = false
     look_row = online_nan_fill(8)
-    return phase, R, F, G, X, LP, GX, log_step, next_t, control, next_control, WX, WGX, WS, WLP, wnext, wfilled,
+    return phase, R, F, G, X, LP, GX, log_step, next_t, control, next_control, uncharted_centre, uncharted_var,
+           uncharted_rows, WX, WGX, WS, WLP, wnext, wfilled,
            lp_now, learning_reference, in_since, ring, losses, mark, since, learned, transitions, segments, learned_at, n_nuts, n_first_step,
            n_model_evaluations, n_divergent, n_kept_divergent, n_kept_nuts, step, pool_count, metric_since, step_count, step_weight,
            inverse_step, pool_log_step, step_lag, step_since, own_reports, own_steps, own_metric_since, own_step_since,
@@ -497,7 +510,7 @@ const GROUP_OUT = (:NX, :NGX, :NLP, :acceptance, :steps_taken, :seg_div, :r_roun
     :g_G, :g_round, :g_acc, :g_steps, :g_div, :g_n, :w_div, :ran)
 # What a group reads besides: the fixed inputs it uses, its chains (`mine`) and the last barrier's values.
 const GROUP_FIXED = (:seeds, :n_seg, :max_depth, :effects, :shared, :form, :target, :growth, :own_gain,
-    :rounds_per_batch, :data, :mine, :phase, :control, :inverse_mass, :warming, :own_step, :rounds, :log_step)
+    :rounds_per_batch, :data, :mine, :phase, :control, :inverse_mass, :uncharted_var, :warming, :own_step, :rounds, :log_step)
 const GROUP_BINDINGS = (:variates, :segment_model, :segment_frame, :model_rows)
 
 # Each point's parameters, in order.
@@ -534,8 +547,10 @@ end
 online_statements(blocks...) =
     Any[s for b in blocks for s in (b isa Expr && b.head === :block ? b.args : Any[b])]
 
-# Search and every segment read the same fixed inverse_mass from the state.
+# Read the model metric before a chart and the fixed frame metric afterwards. Deriving this value here
+# lets a barrier change the next search and all subsequent trajectories by updating control or uncharted_var.
 const STEP_PRELUDE = quote
+    active_mass = online_active_mass(control, uncharted_var, inverse_mass)
     adaptation = online_fixed_adaptation(1.0)
 end
 
@@ -569,10 +584,10 @@ const ROUTINE_SEARCH = :(search!(todo) = begin
             p0 = online_column(normals[1], 1)
             r0 = online_column(R, c)
             if charted
-                found = search_frame(p0, r0, inverse_mass, fc, search_settings, e, target, search_rounds,
+                found = search_frame(p0, r0, active_mass, fc, search_settings, e, target, search_rounds,
                                      search_max, search_min, search_floor)
             else
-                found = search_model(p0, r0, inverse_mass, fc, search_settings, e, target, search_rounds,
+                found = search_model(p0, r0, active_mass, fc, search_settings, e, target, search_rounds,
                                      search_max, search_min, search_floor)
             end
             e = found[1] + 0.0
@@ -616,9 +631,9 @@ const SEGMENT_LOOP = quote
             gc = online_column(G, c)
             step_c = exp(log_step[c])
             if charted
-                seg = segment_frame(tapes, rc, f_c, gc, step_c, inverse_mass, adaptation, fc, n, max_depth, threshold)
+                seg = segment_frame(tapes, rc, f_c, gc, step_c, active_mass, adaptation, fc, n, max_depth, threshold)
             else
-                seg = segment_model(tapes, rc, f_c, gc, step_c, inverse_mass, adaptation, fc, n, max_depth, threshold)
+                seg = segment_model(tapes, rc, f_c, gc, step_c, active_mass, adaptation, fc, n, max_depth, threshold)
             end
             SP = online_copy(seg[1])
             SG = online_copy(seg[2])
@@ -713,7 +728,8 @@ const LEARN_BARRIER = quote
     new_effect = online_nan(0.0)
     new_population = online_nan(0.0)
     train_w = online_training_weights(w, WS, t_now)
-    if online_count_positive(train_w) >= min_rows
+    can_fit = online_count_positive(train_w) >= min_rows
+    if can_fit
         if charted
             previous = online_frame_control(control, effects, shared, form, data)
         else
@@ -732,6 +748,11 @@ const LEARN_BARRIER = quote
                 losses_old = online_new_draw_loss(fresh_old[1], fresh_old[3], watched, effects, shared)
                 new_effect = losses_old[1] + 0.0
                 new_population = losses_old[2] + 0.0
+            else
+                # With no chart yet, score the incumbent diagonal on the same held-out rows.
+                losses_diag = online_diagonal_loss(NX, NGX, watched, uncharted_centre, uncharted_var, effects, shared)
+                new_effect = losses_diag[1] + 0.0
+                new_population = losses_diag[2] + 0.0
             end
             selected = online_select_chart(losses_new[1], losses_new[2], new_effect, new_population)
             taken = selected[1] & true
@@ -751,8 +772,19 @@ const LEARN_BARRIER = quote
             G = online_transpose(into[3])
         end
     end
+    # Until the first full fit is possible, refresh at every barrier. The window can replace all its rows
+    # without growing. Its newest segment is safe to use here: only the next segment will score this metric.
+    # Once a full fit competes, keep the winner of the held-out comparison.
+    window_rows = online_count_positive(w)
+    refit_diagonal = (!charted) & (!can_fit) & (window_rows >= 2)
+    if refit_diagonal
+        uncharted = online_diagonal_fit(WX, WGX, w)
+        uncharted_centre = online_copy(uncharted[1])
+        uncharted_var = online_copy(uncharted[2])
+        uncharted_rows = window_rows + 0
+    end
     again = online_bools(C, true)
-    if !found_anew
+    if !(found_anew | refit_diagonal)
         for c in 1:C
             again = online_with_entry(again, c, !arrived[c])
         end
@@ -814,10 +846,10 @@ const ROUTINE_BEGIN = :(begin!(c, at_round) = begin
     step_c = step[c]
     threshold = 1000.0
     if charted
-        single_out = segment_frame(single, rc, f_c, gc, step_c, inverse_mass, adaptation, fc, single_count,
+        single_out = segment_frame(single, rc, f_c, gc, step_c, active_mass, adaptation, fc, single_count,
                                    max_depth, threshold)
     else
-        single_out = segment_model(single, rc, f_c, gc, step_c, inverse_mass, adaptation, fc, single_count,
+        single_out = segment_model(single, rc, f_c, gc, step_c, active_mass, adaptation, fc, single_count,
                                    max_depth, threshold)
     end
     new_PR = online_column(single_out[1], 1)

@@ -233,7 +233,8 @@ entry_built(E::OnlineEntries, kind::Symbol, part::Symbol = :compiled) =
 function online_state_exemplar(d, C, J, p, N, F, L, K)
     z, i, b, M = zeros(C), zeros(Int, C), fill(false, C), zeros(d, C)
     (; phase = 0, R = M, F = z, G = M, X = M, LP = z, GX = M, log_step = z, next_t = i, control = zeros(L),
-       next_control = zeros(L), WX = zeros(N, d), WGX = zeros(N, d), WS = zeros(N), WLP = zeros(N), wnext = 0,
+       next_control = zeros(L), uncharted_centre = zeros(d), uncharted_var = ones(d), uncharted_rows = 0,
+       WX = zeros(N, d), WGX = zeros(N, d), WS = zeros(N), WLP = zeros(N), wnext = 0,
        wfilled = 0, lp_now = fill(-Inf, C), learning_reference = zeros(C, 4 * p + 1), in_since = -1.0, ring = zeros(F), losses = 0.0, mark = 0.0, since = -1.0,
        learned = false, transitions = 0, segments = 0, learned_at = 0, n_nuts = 0, n_first_step = 0,
        n_model_evaluations = 0, n_divergent = 0, n_kept_divergent = 0, n_kept_nuts = 0, step = z, pool_count = 0.0, metric_since = 0.0,
@@ -293,7 +294,8 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol)
     nC, bC, bn = n * C, fill(false, C), fill(false, n * C)
     frame(k) = (zeros(k, d), zeros(k), zeros(k, d))
     start() = merge(online_state_exemplar(d, C, J, p, N, F, L, K), online_reports_exemplar(d, B),
-                    (; starts = zeros(d, C), C = 0, dim = 0, fc, x0c = v, at = (0.0, v), chains_checked = 0))
+                    (; starts = zeros(d, C), C = 0, dim = 0, fc, x0c = v, at = (0.0, v), chains_checked = 0,
+                       initial = (v, v, 0)))
     kind === :start && return start()
     kind === :carried && return merge(start(),
                                       (; carried_control = zeros(L), carried_log_step = zeros(C), valid = false,
@@ -321,7 +323,7 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol)
                                   carried = 0, got = (zeros(d, N), zeros(N), zeros(N), 0, 0, 0, 0.0),
                                   X_next = zeros(d, N), lw_next = zeros(N), lp_next = zeros(N), n_next = 0, fresh = 0,
                                   fresh_wanted = 0, ess_next = 0.0)
-    step = (; adaptation = online_fixed_adaptation(1.0),
+    step = (; active_mass = v, adaptation = online_fixed_adaptation(1.0),
         # search!
         dim = 0, C = 0, charted = false, fc, single_count = 0, no_depth = 0, longest = 0, e = 0.0, seed_c = Int64(0),
         first_c = 0, normals = tapes(1, 0), new_next_t = 0, p0 = v, r0 = v, search_rounds = 0, search_max = 0.0,
@@ -343,6 +345,7 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol)
         new_control = zeros(L), nfc = fc, XT = zeros(C, d),
         GXT = zeros(C, d), into = frame(C), fresh = frame(nC), losses_new = (0.0, 0.0), again = bC, searched = 0,
         fresh_old = frame(nC), losses_old = (0.0, 0.0), selected = (false, false, 0.0, 0.0),
+        losses_diag = (0.0, 0.0), can_fit = false, window_rows = 0, refit_diagonal = false, uncharted = (v, v),
         moments = zeros(C, 4*p+1), stability = (false, false), shifted = false, stable_test = false,
         loss_now = 0.0, flat = 0.0, ending = (0.0, zeros(F), 0.0, 0.0, 0.0, false), learning_over = false,
         # begin!
@@ -623,7 +626,7 @@ end
     online_start(E, X0; data = E.start_inputs.data) -> state
 
 The start entry: every chain's log density and gradient at its starting point (columns of `X0`, model coordinates)
-under `data`, and the rest of the state empty.
+under `data`, with the initial diagonal metric fitted from the finite columns and their gradients.
 """
 function PreWarmupHMC.online_start(E::OnlineEntries, X0::AbstractMatrix; data::NamedTuple = E.start_inputs.data)
     E.start_prepared === nothing && throw(ArgumentError(

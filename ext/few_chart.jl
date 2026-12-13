@@ -389,10 +389,11 @@ end
 end
 
 # Cell-local basis regression. A tiny ridge on standardized slopes makes
-# redundant declared features and unused padding harmless. The intercept is
+# redundant declared features and unused padding harmless; the shared values'
+# slopes add a ridge of strength `ridge`, from the rows' support. The intercept is
 # unpenalized. The solve uses the existing QR, with added ridge rows, without
 # squaring the condition number in normal equations.
-@traceable function few_basis_fit(T, F, Y, w)
+@traceable function few_basis_fit(T, F, Y, w, ridge)
     N = size(T, 1)
     J = size(Y, 2)
     p = size(T, 2)
@@ -423,7 +424,8 @@ end
                 v = k <= p ? T[b, k] : F[b, (k - p - 1) * J + j]
                 A[b, k + 1] = sqrt(w[b]) * (v - centre[k]) / scale[k]
             end
-            A[N + k, k + 1] = sqrt(1e-10 * W)
+            # the shared values' slopes also take a ridge of strength `ridge`, from the rows' support (`online_ridge`)
+            A[N + k, k + 1] = sqrt((1e-10 + ifelse(k <= p, ridge, 0.0)) * W)
         end
         for b in 1:N
             A[b, 1] = sqrt(w[b])
@@ -440,8 +442,8 @@ end
     coef
 end
 
-@traceable function few_basis_residual(T, F, Y, w, factor)
-    coef = few_basis_fit(T, F, Y, w)
+@traceable function few_basis_residual(T, F, Y, w, factor, ridge)
+    coef = few_basis_fit(T, F, Y, w, ridge)
     N, J, p = size(T, 1), size(Y, 2), size(T, 2)
     nf = div(size(F, 2), J)
     out = zeros(N, J)
@@ -659,9 +661,55 @@ end
     out
 end
 
-# Y less its weighted regression on X1, the columns then multiplied by `factor` (per column).
+# The rows of Y with zero rows below them to `m` rows: the right-hand side of a system with ridge rows.
+@traceable function few_pad_rows(Y, m)
+    N = size(Y, 1)
+    c = size(Y, 2)
+    out = zeros(m, c)
+    for b in 1:N
+        for l in 1:c
+            out[b, l] = Y[b, l]
+        end
+    end
+    out
+end
+
+# The weighted rows `X1w` of [1, theta] with a ridge row a shared value below them: a ridge of strength `ridge`
+# (`online_ridge`) on its slope in the units of its weighted spread, so on its standardized slope; the intercept free.
+# With `ridge` 0 the rows are zero and the least-squares solution is the one without them.
+@traceable function few_ridge_rows(X1w, T, w, ridge)
+    N = size(X1w, 1)
+    q = size(X1w, 2)
+    p = q - 1
+    out = zeros(N + p, q)
+    for b in 1:N
+        for l in 1:q
+            out[b, l] = X1w[b, l]
+        end
+    end
+    W = 0.0
+    for b in 1:N
+        W = W + w[b]
+    end
+    for k in 1:p
+        c = 0.0
+        for b in 1:N
+            c = c + w[b] * T[b, k]
+        end
+        c = c / W
+        v = 0.0
+        for b in 1:N
+            v = v + w[b] * (T[b, k] - c) * (T[b, k] - c)
+        end
+        out[N + k, k + 1] = ifelse(ridge > 0.0, sqrt(ridge * max(v, 1e-24 * W)), 0.0)
+    end
+    out
+end
+
+# Y less its weighted regression on X1 (`X1w`: its weighted rows, with any ridge rows below them), the columns then
+# multiplied by `factor` (per column).
 @traceable function few_residual(X1, X1w, Y, sw, factor)
-    C = few_lstsq(X1w, few_weighted(Y, sw))
+    C = few_lstsq(X1w, few_pad_rows(few_weighted(Y, sw), size(X1w, 1)))
     F = few_matmul(X1, C)
     N = size(Y, 1)
     J = size(Y, 2)
@@ -678,7 +726,7 @@ end
 # in them), s (the effects' prior scales), theta (the shared values) with weights w; `omega` is the range finder's
 # random matrix (J x min(K + 8, J)), K the number of directions. Also the K values the directions' matrix had before
 # it was made non-negative (`ec`).
-@traceable function few_effects_fit_features(Z, G, S, T, F, w, omega, K)
+@traceable function few_effects_fit_features(Z, G, S, T, F, w, omega, K, ridge)
     N = size(Z, 1)
     J = size(Z, 2)
     p = size(T, 2)
@@ -707,10 +755,10 @@ end
             X1[b, k+1] = T[b, k]
         end
     end
-    X1w = few_weighted(X1, sw)
+    X1w = few_ridge_rows(few_weighted(X1, sw), T, w, ridge)
     nf = div(size(F, 2), J)
-    bt = nf == 0 ? few_residual(X1, X1w, Bt, sw, invD) : few_basis_residual(T, F, Bt, w, invD)
-    yt = nf == 0 ? few_residual(X1, X1w, Y, sw, D) : few_basis_residual(T, F, Y, w, D)
+    bt = nf == 0 ? few_residual(X1, X1w, Bt, sw, invD) : few_basis_residual(T, F, Bt, w, invD, ridge)
+    yt = nf == 0 ? few_residual(X1, X1w, Y, sw, D) : few_basis_residual(T, F, Y, w, D, ridge)
     Yw = few_weighted(yt, sw)
     QR = few_qr(few_tmatmul(Yw, few_matmul(Yw, omega)))
     Q = QR[1]
@@ -794,7 +842,7 @@ end
             Yc[b, j] = nf == 0 ? t * sw[b] : t
         end
     end
-    cb = nf == 0 ? few_lstsq(X1w, Yc) : few_basis_fit(T, F, Yc, w)
+    cb = nf == 0 ? few_lstsq(X1w, few_pad_rows(Yc, size(X1w, 1))) : few_basis_fit(T, F, Yc, w, ridge)
     e = zeros(J)
     B = zeros(J, p)
     DF = zeros(J, nf)
@@ -810,15 +858,15 @@ end
     (dl, UF, e, B, ec, DF)
 end
 
-@traceable function few_effects_fit(Z, G, S, T, w, omega, K)
-    fit = few_effects_fit_features(Z, G, S, T, zeros(size(T, 1), 0), w, omega, K)
+@traceable function few_effects_fit(Z, G, S, T, w, omega, K, ridge)
+    fit = few_effects_fit_features(Z, G, S, T, zeros(size(T, 1), 0), w, omega, K, ridge)
     (fit[1], fit[2], fit[3], fit[4], fit[5])
 end
 
 # The shared values' Gaussian N(m, Lp Lp') from the weighted rows' positions `Th` and gradients `Gt` in the chart (the
 # Batch-and-Match update of Cai et al. 2024 with its learning rate taken to infinity):
-# S = C^1/2 (C^1/2 Gamma C^1/2)^-1/2 C^1/2, m = S gbar + zbar.
-@traceable function few_gaussian(Th, Gt, w)
+# S = C^1/2 (C^1/2 Gamma C^1/2)^-1/2 C^1/2, m = S gbar + zbar; C and Gamma off their diagonals shrunk by `sigma`.
+@traceable function few_gaussian(Th, Gt, w, sigma)
     N = size(Th, 1)
     p = size(Th, 2)
     n = 0.0
@@ -845,8 +893,10 @@ end
                 tz = tz + w[b] * Th[b, k] * Th[b, l]
                 tg = tg + w[b] * Gt[b, k] * Gt[b, l]
             end
-            Cz[k, l] = tz / n - zb[k] * zb[l]
-            Gam[k, l] = tg / n - gb[k] * gb[l]
+            # off the diagonal shrunk by the rows' support `sigma` (`online_support`)
+            shrink = ifelse(k == l, 1.0, sigma)
+            Cz[k, l] = shrink * (tz / n - zb[k] * zb[l])
+            Gam[k, l] = shrink * (tg / n - gb[k] * gb[l])
         end
     end
     e1 = online_eigen(Cz)
@@ -1038,7 +1088,10 @@ end
     packed = few_pack(X, GX, MU, LS, effects, shared, form)
     T = packed[4]
     F = feature_rows(X, data)
-    fit = few_effects_fit_features(packed[1], packed[2], packed[3], T, F, w, omega, size(oUF, 2))
+    # the rows' support for the shared values' slopes and Gaussian, besides 1 + F + K regressors an effect
+    sigma = online_support(w, size(T, 2), 1.0 + div(size(F, 2), size(packed[1], 2)) + size(oUF, 2))
+    ridge = online_ridge(sigma)
+    fit = few_effects_fit_features(packed[1], packed[2], packed[3], T, F, w, omega, size(oUF, 2), ridge)
     dl = fit[1]
     UF = fit[2]
     e = fit[3]
@@ -1049,7 +1102,7 @@ end
     pulled = pullback_rows(X, rows[1], rows[2], rows[4], data)
     feature_pulled = feature_pullback_rows(X, rows[5], data)
     Gt = few_shared_gradient(GX, pulled .+ feature_pulled, rows[3], shared)
-    gauss = few_gaussian(T, Gt, w)
+    gauss = few_gaussian(T, Gt, w, sigma)
     m = gauss[1]
     Lp = gauss[2]
 end
@@ -1058,7 +1111,7 @@ const FEW_REFIT_OUTPUTS = (:dl, :UF, :e, :B, :m, :Lp, :ec, :DF)
 
 function few_refit_hints(N, J, K, p, d, nf = 0)
     NJ, Np, e = zeros(N, J), zeros(N, p), zeros(J)
-    (; pr = (NJ, NJ, zeros(N)), packed = (NJ, NJ, NJ, Np), T = Np, F = zeros(N, J * nf),
+    (; pr = (NJ, NJ, zeros(N)), packed = (NJ, NJ, NJ, Np), T = Np, F = zeros(N, J * nf), sigma = 0.0, ridge = 0.0,
        fit = (e, zeros(J, K), e, zeros(J, p), zeros(K), zeros(J, nf)),
        rows = (NJ, NJ, Np, zeros(N), zeros(N, J * nf)), pulled = zeros(N, d), feature_pulled = zeros(N, d),
        Gt = Np, gauss = (zeros(p), zeros(p, p)))

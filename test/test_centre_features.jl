@@ -125,9 +125,29 @@ end
         F[:, J + j] .= j == 1 ? 0.0 : F[:, j]
         Y[:, j] .= j .+ T[:, 1] .+ 0.4 .* F[:, j]
     end
-    coef = ext.few_basis_fit(T, F, Y, ones(100))
+    coef = ext.few_basis_fit(T, F, Y, ones(100), 0.0)
     @test all(isfinite, coef)
-    @test maximum(abs, ext.few_basis_residual(T, F, Y, ones(100), ones(J))) < 1e-7
+    @test maximum(abs, ext.few_basis_residual(T, F, Y, ones(100), ones(J), 0.0)) < 1e-7
+
+    # At the first eligible fit there can be more shared slopes than observations.
+    # The ridge suppresses those slopes but leaves the intercept and the feature identifiable.
+    nsmall, psmall = 8, 12
+    Ts = randn(Xoshiro(25), nsmall, psmall)
+    Fs = reshape(repeat([-1.0, 1.0], 4), nsmall, 1)
+    ws = ones(nsmall)
+    support = ext.online_support(ws, psmall, 1.0 + 1 + K)
+    @test support == 0.0 && ext.few_chart_feature_sizes(J, psmall, K, 1)[2] == nsmall
+    ridge = ext.online_ridge(support)
+    small = ext.few_basis_fit(Ts, Fs, 3.0 .+ 2.0 .* Fs, ws, ridge)
+    @test small[[1, end], 1] ≈ [3.0, 2.0] atol = 1e-7
+    @test maximum(abs, small[2:end-1, 1]) < 1e-7
+    # Without a feature the same ridge rows also regularize the padded QR solve.
+    A = ext.few_ridge_rows(hcat(ws, Ts), Ts, ws, ridge)
+    plain = ext.few_lstsq(A, ext.few_pad_rows(fill(3.0, nsmall, 1), size(A, 1)))
+    @test vec(plain) ≈ [3.0; zeros(psmall)] atol = 1e-7
+    msmall, Lsmall = ext.few_gaussian(Ts, -Ts, ws, support)
+    @test msmall ≈ zeros(psmall) atol = 1e-10
+    @test Lsmall ≈ Matrix{Float64}(I, psmall, psmall) atol = 1e-10
 
     # Exact conditional Gaussian with a quadratic centre. The gradients fix
     # its precision and natural term even when positions are off posterior.
@@ -137,7 +157,7 @@ end
     lambda = 3.0
     natural = collect(range(-0.2, 0.4; length = J))
     gradient = -(1 + lambda) .* Z .+ permutedims(natural) .- lambda .* FF
-    fit = ext.few_effects_fit_features(Z, gradient, ones(size(Z)), Th, FF, ones(256), ext.few_omega(J, J), K)
+    fit = ext.few_effects_fit_features(Z, gradient, ones(size(Z)), Th, FF, ones(256), ext.few_omega(J, J), K, 0.0)
     @test Diagonal(fit[1]) + fit[2] * fit[2]' ≈ lambda * I rtol = 2e-6 atol = 2e-6
     @test fit[3] ≈ natural atol = 2e-6
     @test maximum(abs, fit[4]) < 2e-6
@@ -334,6 +354,8 @@ end
 
         family = PreWarmupHMC.configured_family(t, PreWarmupHMC.FewChartFamily(Kb))
         @test family.levels == L
+        required = ext.online_min_rows(t, family)
+        @test required == 2 * (1 + PreWarmupHMC.centre_width(t) + Kb)
         control = ext.few_control_pack_features(ext.online_default_control(t, family), chart.dl, chart.UF, chart.e,
                                                 chart.B, chart.m, chart.Lp, chart.DF)
         @test ext.few_control_valid_levels(control, J, p, 1, L)
@@ -362,6 +384,10 @@ end
             t.density(g, X[b, :])
             GX[b, :] .= g
         end
+        # At the first eligible row count the ridge is active, with Kb directions per level.
+        early, _ = bindings.refit(X, GX, Float64.(1:N .<= required), 4, fc)
+        @test ext.few_control_valid_levels(early, J, p, 1, L)
+        @test bindings.sits(X, ext.online_frame_control(early, t.effects, t.shared, t.form, (;)))
         refitted, numbers = bindings.refit(X, GX, ones(N), 4, fc)
         @test refit_in_one_world(t, family, fc, X, GX)[1] ≈ refitted
         @test ext.few_control_valid_levels(refitted, J, p, 1, L)
@@ -388,8 +414,8 @@ end
     natural = collect(range(-0.2, 0.4; length = J))
     G = -(1 .+ permutedims(lambda)) .* Z .+ permutedims(natural) .- permutedims(lambda) .* FF
     fit = ext.few_level_start(Z, Th, FF, 4)
-    fit = ext.few_level_fit_put(fit, Z, G, ones(N, J), Th, FF, ones(N), 2, [1, 2], 0)
-    fit = ext.few_level_fit_put(fit, Z, G, ones(N, J), Th, FF, ones(N), 2, [3, 4, 5], 2)
+    fit = ext.few_level_fit_put(fit, Z, G, ones(N, J), Th, FF, ones(N), 2, [1, 2], 0, 0.0)
+    fit = ext.few_level_fit_put(fit, Z, G, ones(N, J), Th, FF, ones(N), 2, [3, 4, 5], 2, 0.0)
     @test Diagonal(fit[1]) + fit[2] * fit[2]' ≈ Diagonal(lambda) rtol = 2e-6 atol = 2e-6
     @test fit[3] ≈ natural atol = 2e-6
     @test fit[6][3:5] ≈ fill(-3.0, 3) atol = 2e-6
@@ -398,11 +424,11 @@ end
     # A change in the units of a feature can put its standard deviation below the scale floor.
     # Its slope still matters, both in the original regression and when a level is packed beside padding.
     tiny = 1e-13 .* FF
-    basis = ext.few_basis_fit(Th, tiny, FF, ones(N))
+    basis = ext.few_basis_fit(Th, tiny, FF, ones(N), 0.0)
     @test 1e-13 .* basis[3, 3:5] ≈ ones(3) atol = 2e-6
     scaled = ext.few_level_start(Z, Th, tiny, 4)
-    scaled = ext.few_level_fit_put(scaled, Z, G, ones(N, J), Th, tiny, ones(N), 2, [1, 2], 0)
-    scaled = ext.few_level_fit_put(scaled, Z, G, ones(N, J), Th, tiny, ones(N), 2, [3, 4, 5], 2)
+    scaled = ext.few_level_fit_put(scaled, Z, G, ones(N, J), Th, tiny, ones(N), 2, [1, 2], 0, 0.0)
+    scaled = ext.few_level_fit_put(scaled, Z, G, ones(N, J), Th, tiny, ones(N), 2, [3, 4, 5], 2, 0.0)
     @test iszero(scaled[6][1:2, :])
     @test 1e-13 .* scaled[6][3:5, 1] ≈ fit[6][3:5, 1] atol = 2e-6
 

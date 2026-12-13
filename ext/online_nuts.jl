@@ -138,13 +138,18 @@ function segment_tapes(n::SegmentOnlineNUTS, variates, r, f, g, step, control, c
     NamedTuple{SEGMENT_TRACE}(transition!(prepared.native, out, oracle!; inputs = Tuple(args)))
 end
 
-function (n::SegmentOnlineNUTS)(r, f, g, step, control, key::Tuple{<:Integer,<:Integer})
+PreWarmupHMC.online_diagonal_rules(n::SegmentOnlineNUTS) =
+    (; start = online_start_metric, fit = online_diagonal_fit, loss = online_diagonal_loss,
+       min_rows = online_min_rows(n.target, EffectChartFamily()))
+
+function (n::SegmentOnlineNUTS)(r, f, g, step, control, key::Tuple{<:Integer,<:Integer};
+                               inverse_mass = ones(length(r)))
     # online_warmup learns the per-effect chart only: a transition of another family must not read its control
     length(control) == n.control_length || throw(ArgumentError(
         "this NUTS transition runs on a chart control of $(n.control_length) numbers and was handed " *
         "$(length(control)): online_warmup learns the per-effect chart, so build its transition with " *
         "segment_online_nuts(t; family = EffectChartFamily())"))
-    res = segment_run(n, r, f, g, step, control, key[1], key[2], 1)
+    res = segment_run(n, r, f, g, step, control, key[1], key[2], 1; inverse_mass)
     (res.positions[:, 1], Float64(res.logdensities[1]), res.gradients[:, 1], Float64(res.acceptance_rates[1]),
      Int(res.gradient_counts[1]), Bool(res.divergences[1]))
 end

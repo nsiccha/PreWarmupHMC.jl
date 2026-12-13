@@ -330,6 +330,21 @@ end
     (Xr, centre, scale, W)
 end
 
+# How much of a chart's dependence on its `p` shared values the rows with weights `w` support, from 0 to 1: their
+# number (the rows with a positive weight, which the refit's `min_rows` also counts) less twice the `fixed` regressors
+# each effect's fit has besides the shared values' slopes, over twice `p`. So 1 from twice every regressor on (the
+# families' former fewest rows), where nothing is shrunk and the fit is 0.1.18's, and 0 at twice `fixed` (their fewest
+# rows now). Below 1 the fits shrink the slopes on the shared values by a ridge (`online_ridge`) and the shared
+# values' Gaussian toward its diagonal, the off-diagonal entries of its two covariances multiplied by the support.
+@traceable function online_support(w, p, fixed)
+    m = 0.5 * online_count_positive(w) - fixed
+    ifelse(p > 0, min(max(m / max(1.0 * p, 1.0), 0.0), 1.0), 1.0)
+end
+
+# The ridge on the standardized slopes for a support `sigma` (`online_support`): `1 / sigma - 1`, which keeps the
+# slopes' effective number of parameters near what the rows support; 0 at full support, and 1e12 (slopes 0) at none.
+@traceable online_ridge(sigma) = ifelse(sigma > 1e-12, 1.0 / ifelse(sigma > 1e-12, sigma, 1.0) - 1.0, 1e12)
+
 # For effect j: the weighted least-squares coefficients and the loss left (`effect_profile`) at each candidate rho of
 # `cands`, one column of `coefs` and one entry of `losses` a candidate. The rows are the window's rows up to the last
 # that carries weight (`online_refit_effects` passes them); a row of weight 0 among them adds nothing, so the cost
@@ -339,7 +354,7 @@ end
 # for the normal matrix. So a candidate costs a few array operations, not a loop over the rows, and the sums round in
 # another order than `effect_profile`'s (whose normal matrix is symmetric by construction; here the two triangles can
 # differ in the last bit).
-@traceable function online_profile(cands, Sg, Sx, Sgg, Sgx, Sxx, prec, lv, wv, live, Xv, W)
+@traceable function online_profile(cands, Sg, Sx, Sgg, Sgx, Sxx, prec, lv, wv, live, Xv, W, lam)
     m = size(Xv, 2)
     n = length(cands)
     losses = zeros(n)
@@ -350,7 +365,10 @@ end
         total = sum(ifelse.(live, wt .* (Sgg ./ r .^ 2 .+ 2 .* Sgx ./ r .+ Sxx), 0.0))
         cy = ifelse.(live, wt .* (Sg ./ r .+ Sx), 0.0)
         cc = transpose(Xv) * cy
-        A = transpose(Xv .* (wt .* wv)) * Xv
+        A0 = transpose(Xv .* (wt .* wv)) * Xv
+        # the ridge `lam` on the slopes (the regressors are standardized), in the units of the rows' weight
+        tw = sum(wt .* wv)
+        A = [A0[k, l] + ifelse((k == l) & (k > 1) & (lam > 0.0), lam * tw, 0.0) for k in 1:m, l in 1:m]
         coef = online_solve(A, cc)
         fitted = 0.0
         for k in 1:m
@@ -365,8 +383,9 @@ end
 end
 
 # The effects' part of the chart (`refit_effects`): per effect the zoom search for rho on the 33 points of `grid`, each
-# level's candidates fitted by `online_profile` over the filled rows.
-@traceable function online_refit_effects(xc, glik, LS, lambda, theta, w, grid, levels)
+# level's candidates fitted by `online_profile` over the filled rows, the slopes on the shared values with the ridge
+# `lam` (`online_ridge`; 0 on as many rows as `refit_effects` takes).
+@traceable function online_refit_effects(xc, glik, LS, lambda, theta, w, grid, levels, lam)
     N = size(xc, 1)
     J = size(xc, 2)
     p = size(theta, 2)
@@ -405,7 +424,7 @@ end
         Sxx = wv .* x .^ 2
         for level in 1:levels
             cands = lo .+ (hi - lo) .* grid
-            losses = online_profile(cands, Sg, Sx, Sgg, Sgx, Sxx, prec, lv, wv, live, Xv, W)[1]
+            losses = online_profile(cands, Sg, Sx, Sgg, Sgx, Sxx, prec, lv, wv, live, Xv, W, lam)[1]
             low = Inf
             at = 1
             for i in 1:n
@@ -422,7 +441,7 @@ end
             lo = new_lo
             hi = new_hi
         end
-        fitted = online_profile([best], Sg, Sx, Sgg, Sgx, Sxx, prec, lv, wv, live, Xv, W)
+        fitted = online_profile([best], Sg, Sx, Sgg, Sgx, Sxx, prec, lv, wv, live, Xv, W, lam)
         coef = fitted[2][:, 1]
         loss[j] = fitted[1][1]
         s = coef[1]
@@ -534,7 +553,7 @@ end
 # The shared values' Gaussian by Batch-and-Match's full step on the weighted rows (`bam_full_step`), its Cholesky
 # factor (the old Gaussian where it is not finite), and the chart's losses on the rows. Sums over the rows are array
 # reductions of the same terms, so they round in another order than `bam_full_step`'s.
-@traceable function online_gaussian(theta, GX, PULLED, TB, QE, GE, w, om, oL, shared, lambda_bam)
+@traceable function online_gaussian(theta, GX, PULLED, TB, QE, GE, w, om, oL, shared, lambda_bam, sigma)
     N = size(theta, 1)
     p = size(theta, 2)
     J = size(QE, 2)
@@ -552,8 +571,10 @@ end
         gk = online_gz(GX, PULLED, TB, shared, k)
         for l in 1:p
             gl = online_gz(GX, PULLED, TB, shared, l)
-            ckl = sum(wn .* (theta[:, k] .- zbar[k]) .* (theta[:, l] .- zbar[l]))
-            gkl = sum(wn .* (gk .- gbar[k]) .* (gl .- gbar[l]))
+            # off the diagonal shrunk by the rows' support `sigma` (`online_support`)
+            shrink = ifelse(k == l, 1.0, sigma)
+            ckl = shrink * sum(wn .* (theta[:, k] .- zbar[k]) .* (theta[:, l] .- zbar[l]))
+            gkl = shrink * sum(wn .* (gk .- gbar[k]) .* (gl .- gbar[l]))
             U[k, l] = lambda_bam * gkl + (lambda_bam / (1 + lambda_bam)) * gbar[k] * gbar[l]
             V[k, l] = ckl + lambda_bam * ckl
         end
@@ -862,7 +883,9 @@ end
     xc = E[1]
     glik = E[2]
     theta = E[3]
-    fit = online_refit_effects(xc, glik, LS, LAMBDA, theta, w, grid, levels)
+    sigma = online_support(w, size(theta, 2), 1.0)
+    lam = online_ridge(sigma)
+    fit = online_refit_effects(xc, glik, LS, LAMBDA, theta, w, grid, levels, lam)
     fd = fit[1]
     fbeta = fit[2]
     frho = fit[3]
@@ -880,7 +903,7 @@ end
     CL = rows[5]
     TB = rows[6]
     pulled = pullback_rows(X, CMU, CLS, CL, data)
-    gauss = online_gaussian(theta, GX, pulled, TB, QE, GE, w, om, oL, shared, lambda_bam)
+    gauss = online_gaussian(theta, GX, pulled, TB, QE, GE, w, om, oL, shared, lambda_bam, sigma)
     nm = gauss[1]
     nL = gauss[2]
     effect_loss = gauss[3]
@@ -980,7 +1003,8 @@ end
 
 function refit_hints(N, J, p, d)
     NJ, e = zeros(N, J), zeros(J)
-    (; pr = (NJ, NJ, zeros(N)), E = (NJ, NJ, zeros(N, p)), fit = (e, zeros(J, p), e, e), kept = (e, zeros(J, p), e, 0),
+    (; pr = (NJ, NJ, zeros(N)), E = (NJ, NJ, zeros(N, p)), sigma = 0.0, lam = 0.0, fit = (e, zeros(J, p), e, e),
+       kept = (e, zeros(J, p), e, 0),
        rows = (NJ, NJ, NJ, NJ, zeros(N), zeros(N, p)), pulled = zeros(N, d),
        gauss = (zeros(p), zeros(p, p), e, zeros(p), false))
 end

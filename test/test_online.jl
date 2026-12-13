@@ -462,6 +462,47 @@ end
                 @test rel(info.effect_loss, pinfo.effect_loss) < 1e-10 && rel(info.pop_loss, pinfo.pop_loss) < 1e-10
                 @test info.effects_kept == pinfo.effects_kept && info.gaussian_kept == pinfo.gaussian_kept
             end
+            # Before the first chart the chains run with a diagonal metric: per coordinate
+            # Batch-and-Match's variance v = sqrt(var(x) / var(g)) and centre mean(x) + v mean(g). On a diagonal Gaussian's exact
+            # gradients these are its own variances and mean, from any rows; a row without weight is not read.
+            EXT_D = Base.get_extension(P_ONLINE, :PreWarmupHMCReactiveKernelMethodsExt)
+            mu_d, v_d = [1.0, -2.0, 0.5], [0.25, 4.0, 1.0]
+            Xd = mu_d' .+ sqrt.(v_d)' .* randn(rng, 9, 3)
+            Gd = -(Xd .- mu_d') ./ v_d'
+            wd = [0.0; 0.5 .+ rand(rng, 8)]
+            Xd[1, :] .= NaN
+            fit_d = EXT_D.online_diagonal_fit(Xd, Gd, wd)
+            @test fit_d[1] ≈ mu_d && fit_d[2] ≈ v_d
+            # a coordinate that does not move keeps the unit metric and its mean; rows without weight give the unit
+            # metric at 0
+            Xc = copy(Xd)
+            Xc[2:end, 2] .= 3.0
+            fit_c = EXT_D.online_diagonal_fit(Xc, Gd, wd)
+            @test fit_c[2][2] == 1.0 && fit_c[1][2] ≈ 3.0 && fit_c[2][[1, 3]] ≈ v_d[[1, 3]]
+            @test EXT_D.online_diagonal_fit(Xd, Gd, zeros(9)) == (zeros(3), ones(3))
+            # the start's rows: the chains whose log density, position and gradient are finite
+            initial = EXT_D.online_start_metric([1.0 2.0 3.0 4.0; 1.0 NaN 3.0 4.0], [0.0, 0.0, -Inf, 0.0],
+                                                [1.0 2.0 3.0 Inf; 1.0 2.0 3.0 4.0])
+            @test initial == (ones(2), ones(2), 1)
+            # Unequal weights can round a constant's weighted mean away from its value.
+            flat_x = [3.0 1.0; 3.0 2.0]
+            flat_fit = EXT_D.online_diagonal_fit(flat_x, reverse(flat_x; dims = 2), [0.1, 0.2])
+            @test flat_fit[1] ≈ [3.0, 5/3] && flat_fit[2] == ones(2)
+            @test maximum(EXT_D.online_diagonal_loss(Xd, Gd, wd .> 0, mu_d, v_d, [1, 2], [3])) < 1e-25
+            # The chart flag selects the correct coordinate system for search and sampling.
+            saved_d = [0.25, 4.0, 9.0]
+            @test EXT_D.online_active_mass([0.0, 5.0], v_d, saved_d) == v_d
+            @test EXT_D.online_active_mass([1.0, 5.0], v_d, ones(3)) == ones(3)
+            @test EXT_D.online_active_mass([1.0, 5.0], v_d, saved_d) == saved_d
+            # how much of the shared values' slopes the rows support: 1 from twice every regressor (the fewest rows
+            # under the old rule), 0 at twice the others (the fewest now), linear between; the ridge on the slopes 1/support - 1
+            sup(n, p, fixed) = EXT_D.online_support(ones(n), p, fixed)
+            @test sup(16, 4, 4.0) == 1.0 && sup(40, 4, 4.0) == 1.0 && sup(8, 4, 4.0) == 0.0 && sup(12, 4, 4.0) == 0.5 &&
+                  sup(5, 0, 4.0) == 1.0
+            @test EXT_D.online_support([1.0, 1.0, 0.0, 0.0], 1, 0.0) == 1.0     # rows of weight 0 are not counted
+            # the window's recency weights do not lower it: at the former fewest rows nothing is shrunk, as in 0.1.18
+            @test EXT_D.online_support(collect(range(0.1, 1.0; length = 16)), 4, 4.0) == 1.0
+            @test EXT_D.online_ridge(1.0) == 0.0 && EXT_D.online_ridge(0.5) == 1.0 && EXT_D.online_ridge(0.0) == 1e12
             # the segment's bookkeeping and the dual averaging
             d, C, N = 7, 6, 30
             steps = Base.invokelatest(P_ONLINE.online_step_methods, d, C, N)
@@ -637,6 +678,8 @@ end
             settings = P_ONLINE.OnlineSettings(; chains = 4, segment = 5, ending = :count, warm = 120, final = 20, draws = 40)
             seen = Ref(0)
             x0 = randn(Xoshiro(1), length(t.names), 4)
+            @test_throws ArgumentError Base.invokelatest(P_ONLINE.online_warmup, t, x0, nuts, Xoshiro(2);
+                                                         settings, initial_diagonal = true)
             run = Base.invokelatest(P_ONLINE.online_warmup, t, x0, nuts, Xoshiro(2); settings, on_segment = s -> (seen[] += 1))
             @test run.chart !== nothing
             @test seen[] > 0
@@ -646,6 +689,10 @@ end
             @test last(run.trace)["transition"] == 120 && last(run.trace)["ended"] == "count"
             # no count: learning ends on its evidence (or at the cap, reported as such)
             settings = P_ONLINE.OnlineSettings(; chains = 4, segment = 5, cap = 2000, final = 20, draws = 40)
+            @test_throws ArgumentError Base.invokelatest(P_ONLINE.online_warmup, t, x0, nuts, Xoshiro(2);
+                                                         settings, initial_diagonal = true)
+            @test_throws ArgumentError Base.invokelatest(P_ONLINE.online_warmup, t, x0, nuts,
+                                                         P_ONLINE.OnlineSeeds(collect(1:4)); settings, initial_diagonal = true)
             used = Dict{Int,Vector{Float64}}()                             # per refit: the transitions of the draws used
             run = Base.invokelatest(P_ONLINE.online_warmup, t, x0, nuts, Xoshiro(2); settings,
                                     on_segment = s -> (used[s.transitions] = s.window.S[s.weights .> 0]))
@@ -797,6 +844,21 @@ end
             @test rep.finished && barriers > length(groupings) && gdraws == draws && isequal(glooks, looks)
             @test chart_updates > 0
             @test all(k -> isequal(record[k], s[k]), EXT_ONLINE.ONLINE_STATE)
+            # Before the first chart every chain's segment runs on the diagonal metric, not only
+            # the first chain a call runs: each chain's position after the next step is its segment's on
+            # `uncharted_var`, which differs from its segment's on the unit metric
+            u1, _ = Base.invokelatest(P_ONLINE.online_step, E, seeds, Base.invokelatest(P_ONLINE.online_start, E, x0))
+            u2, report_u = Base.invokelatest(P_ONLINE.online_step, E, seeds, u1)
+            d_u, n_u, D_u = length(t.names), E.inputs.n_seg, E.inputs.max_depth
+            @test u1.control[1] == 0.0 && u1.uncharted_var != ones(d_u)
+            # The second window replaces the first segment. Refresh even when the row count has not doubled.
+            field_u(name) = report_u.trace[findfirst(==(name), EXT_ONLINE.ONLINE_TRACE_FIELDS)]
+            @test u2.control[1] == 0.0 && 2 <= u2.uncharted_rows == field_u("window_used") < 2 * u1.uncharted_rows
+            @test u2.uncharted_var != u1.uncharted_var && field_u("step_sizes_searched") == 4
+            segment_u(c, im) = E.bindings.segment_model(EXT_ONLINE.nuts_variates(seeds[c], u1.next_t[c], n_u, d_u, D_u),
+                                                        u1.R[:, c], u1.F[c], u1.G[:, c], exp(u1.log_step[c]), im,
+                                                        nothing, nothing, n_u, D_u, 1000.0)[1][:, end]
+            @test all(c -> u2.X[:, c] == segment_u(c, u1.uncharted_var) != segment_u(c, ones(d_u)), 1:4)
             # the host's stop: in the stream, a last look and the evidence's end; before it, no kept draws
             h = Base.invokelatest(P_ONLINE.online_start, E, x0)
             while h.phase != 3
@@ -890,6 +952,19 @@ end
             @test unit.metric_applied == 0 && unit.inverse_mass == ones(d)
             @test s3.metric_applied == scaled.metric_usable == d
             @test s3.phase == 2 && s3.learned && s3.control == fitk.control && s3.n_model_evaluations == 4
+            # A saved frame ignores the model-coordinate scale even if a cold start would fit a different one.
+            other_scale = merge(s3, (; uncharted_var = fill(100.0, d)))
+            saved_step, saved_report = Base.invokelatest(P_ONLINE.online_step, E, seeds .+ 300, s3)
+            other_step, other_report = Base.invokelatest(P_ONLINE.online_step, E, seeds .+ 300, other_scale)
+            @test isequal(saved_report, other_report)
+            @test isequal(saved_step, merge(other_step, (; uncharted_var = saved_step.uncharted_var)))
+            # An invalid saved chart must use exactly the cold metric and its first step-size search.
+            bad_saved = merge(scaled, (; control = zeros(length(scaled.control))))
+            fallback = Base.invokelatest(P_ONLINE.carried_start, E, bad_saved)
+            cold = Base.invokelatest(P_ONLINE.online_start, E, scaled.X0)
+            @test fallback.metric_applied == 0 && fallback.uncharted_var != ones(d)
+            @test isequal(Base.invokelatest(P_ONLINE.online_step, E, seeds, fallback),
+                          Base.invokelatest(P_ONLINE.online_step, E, seeds, cold))
             saw_learn3 = false
             while s3.phase != 4
                 s3, _ = Base.invokelatest(P_ONLINE.online_step, E, seeds .+ 300, s3)
@@ -1544,12 +1619,14 @@ end
                                                      form = ones(J)))
                     @test EXT_IN.online_default_control(tl, P_ONLINE.EffectChartFamily()) ==
                           vcat(0.0, P_ONLINE.chart_vector(P_ONLINE.Chart(tl)))
-                    @test EXT_IN.online_min_rows(tl, P_ONLINE.EffectChartFamily()) == max(32, 2 * (p + 1))
+                    # the first chart's rows: the regressors an effect's fit has besides the shared
+                    # values' slopes, which the fit shrinks until the rows support them (`online_support`)
+                    @test EXT_IN.online_min_rows(tl, P_ONLINE.EffectChartFamily()) == 32
                     K = min(3, J)
                     packed = EXT_IN.few_control_pack(zeros(EXT_IN.few_control_length(J, K, p)), zeros(J), zeros(J, K), zeros(J),
                                                      zeros(J, p), zeros(p), Matrix{Float64}(I, p, p))
                     @test EXT_IN.online_default_control(tl, few) == [0.0; packed[2:end]]
-                    @test EXT_IN.online_min_rows(tl, few) == 2 * (1 + p + K)
+                    @test EXT_IN.online_min_rows(tl, few) == 2 * (1 + K)
                 end
                 own(m, family = P_ONLINE.EffectChartFamily()) =
                     P_ONLINE.online_entry_inputs(EXT_IN.layout_only_target(m), settings; data = m.data, family)

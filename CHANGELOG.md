@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.1.31
+
+- Cold starts and cold fallbacks now use a diagonal inverse mass from the first transition.
+  Each coordinate is fitted from the finite starts and their gradients, using the ratio of position to gradient
+  standard deviations. A coordinate without spread keeps unit inverse mass. Until a full chart
+  has enough training rows, each learning barrier with at least two usable rows refits the metric
+  from the weighted window and searches the step sizes again. Chains between searches keep the plain
+  gain until a chart is held. The 0.1.26 per-chain update applies after that. The tree depth limit is
+  unchanged.
+- A full chart needs 32 training rows for the effects family or `2(1 + F + K)` for the
+  few-directions family, with F centre features and K directions per level. Previously, p shared parameters
+  raised these thresholds to `max(32, 2(1 + p))` and `2(1 + p + F + K)` respectively.
+  Below the old thresholds the fit regularizes shared slopes and shrinks the position and
+  gradient covariances toward their diagonals. The row thresholds also apply to fits from
+  carried draws and to the final chart refresh.
+- The first chart replaces the diagonal metric if its loss on the newest, held-out segment
+  is no larger. Learning can settle on the diagonal metric. A chart learned from scratch uses unit
+  inverse mass in its own coordinates. Saved charts keep their 0.1.29 frame metric.
+  The plain `online_warmup` loop keeps its defaults.
+  To compare the two paths, set `initial_diagonal = true` with the per-effect `segment_online_nuts`
+  transition and `ending = :evidence`. Learning reports then include the diagonal state.
+- **Regenerate emitted entries and start a new state.** The state adds `uncharted_centre`,
+  `uncharted_var` and `uncharted_rows`. The existing `inverse_mass` field still describes the chart frame.
+
 ## 0.1.30
 
 - **ReactiveKernels 0.2 is supported** beside the 0.1 line, whose floor stays 0.1.656. The kernels the package

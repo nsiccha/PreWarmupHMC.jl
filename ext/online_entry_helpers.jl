@@ -444,6 +444,68 @@ end
     (ifelse(n > 0, eff, NaN), ifelse(n > 0, sh, NaN))
 end
 
+# Batch-and-Match restricted to the diagonal. For each coordinate the inverse mass is sd(x) / sd(g)
+# and the centre used to score it is mean(x) + variance * mean(g). With no spread keep the unit metric.
+@traceable function online_diagonal_fit(X, GX, w)
+    dim = size(X, 2)
+    centre = zeros(dim)
+    variance = ones(dim)
+    W = sum(w)
+    if W > 0.0
+        anchor = online_live_anchor(w)
+        for i in 1:dim
+            x = online_diagonal_moments(X[:, i], w, W, anchor)
+            g = online_diagonal_moments(GX[:, i], w, W, anchor)
+            v = sqrt(x[2]) / sqrt(ifelse(g[2] > 0.0, g[2], 1.0))
+            fitted = (g[2] > 0.0) & (v > 0.0) & isfinite(v)
+            c = x[1] + ifelse(fitted, v * g[1], 0.0)
+            variance[i] = ifelse(fitted, v, 1.0)
+            centre[i] = ifelse(isfinite(c), c, ifelse(isfinite(x[1]), x[1], 0.0))
+        end
+    end
+    (centre, variance)
+end
+
+# Cold starts and fallback from a carried chart use the same finite columns and already evaluated gradients.
+@traceable function online_start_metric(starts, LP, gradients)
+    X = online_transpose(starts)
+    GX = online_transpose(gradients)
+    w = zeros(length(LP))
+    for c in 1:length(LP)
+        w[c] = ifelse(online_row_finite(X, GX, LP, c), 1.0, 0.0)
+    end
+    fit = online_diagonal_fit(X, GX, w)
+    (fit[1], fit[2], online_count_positive(w))
+end
+
+# A learned chart has unit frame mass. A saved chart can carry its own diagonal in frame order.
+@traceable function online_active_mass(control, variance, frame_mass)
+    dim = length(variance)
+    out = zeros(dim)
+    charted = control[1] != 0.0
+    for i in 1:dim
+        out[i] = ifelse(charted, frame_mass[i], variance[i])
+    end
+    out
+end
+
+# The diagonal metric's loss on a segment's new draws, the one a chart's is (`online_new_draw_loss`) in the frame
+# `(x - centre) / sqrt(variance)`, where the gradient is `g sqrt(variance)`.
+@traceable function online_diagonal_loss(X, GX, mask, centre, variance, effects, shared)
+    N = size(X, 1)
+    dim = size(X, 2)
+    R = zeros(N, dim)
+    G = zeros(N, dim)
+    for i in 1:dim
+        s = sqrt(variance[i])
+        for b in 1:N
+            R[b, i] = (X[b, i] - centre[i]) / s
+            G[b, i] = GX[b, i] * s
+        end
+    end
+    online_new_draw_loss(R, G, mask, effects, shared)
+end
+
 # Which chains count (`pooled_chains`): at least half the median number of kept draws, and 8; and the number each is
 # cut to, and the median number of kept draws.
 @traceable function online_counted(kept)

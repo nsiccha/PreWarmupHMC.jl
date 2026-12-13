@@ -109,9 +109,9 @@ online_min_rows(t::Target, family::ChartFamily) =
 end
 
 # The effects chart's rule: `[flag; d; vec(beta); rho; m; vec(L)]` all zero but `L = I` (`Chart(t)`, src/online/chart.jl),
-# and a refit on at least max(32, 2 (p + 1)) rows.
+# and a refit on at least 32 rows; until there are 2 (p + 1), the fit shrinks toward the diagonal (`online_support`).
 @traceable function online_effect_sizes(J, p)
-    (online_identity_control(1 + 2 * J + J * p + p, p), max(32, 2 * (p + 1)))
+    (online_identity_control(1 + 2 * J + J * p + p, p), 32)
 end
 online_chart_rule(::EffectChartFamily) = (online_effect_sizes, ())
 online_frame_function(t::Target, ::EffectChartFamily) = (control, r) -> frame_value_and_gradient(t, control, r)

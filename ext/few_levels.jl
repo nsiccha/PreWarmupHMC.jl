@@ -157,13 +157,13 @@ const FEW_LEVEL_KERNELS = Dict{Int,Any}()
     (zeros(J), zeros(J, KL), zeros(J), zeros(J, size(T, 2)), zeros(0), zeros(J, nf))
 end
 
-@traceable function few_level_fit_put(acc, Z, G, S, T, F, w, Kb, idx, offset)
+@traceable function few_level_fit_put(acc, Z, G, S, T, F, w, Kb, idx, offset, ridge)
     J = size(Z, 2)
     n = length(idx)
     K = min(Kb, n)
     features = few_level_feature_columns(F, idx, J)
     fit = few_effects_fit_features(few_level_columns(Z, idx), few_level_columns(G, idx), few_level_columns(S, idx), T,
-                                   features, w, few_omega(n, min(K + 8, n)), K)
+                                   features, w, few_omega(n, min(K + 8, n)), K, ridge)
     few_level_put(acc, fit, idx, offset, features)
 end
 
@@ -226,11 +226,13 @@ function few_level_refit_kernel(L)
     b = Any[:(pr = prior_rows(X, data)), :(MU = pr[1]), :(LS = pr[2]),
             :(packed = few_pack(X, GX, MU, LS, effects, shared, form)), :(T = packed[4]), :(F = feature_rows(X, data)),
             :(lv = chart_levels(data)), :(Kb = div(size(oUF, 2), $L)),
+            :(sigma = online_support(w, size(T, 2), 1.0 + div(size(F, 2), size(packed[1], 2)) + Kb)),
+            :(ridge = online_ridge(sigma)),
             :(acc_0 = few_level_start(packed[1], T, F, size(oUF, 2)))]
     for l in 1:L
         into = l == L ? :fit : Symbol(:acc_, l)
         push!(b, :($into = few_level_fit_put($(Symbol(:acc_, l - 1)), packed[1], packed[2], packed[3], T, F, w, Kb,
-                                             lv[$l], $(l - 1) * Kb)))
+                                             lv[$l], $(l - 1) * Kb, ridge)))
     end
     push!(b, :(dl = fit[1]), :(UF = fit[2]), :(e = fit[3]), :(B = fit[4]), :(ec = fit[5]), :(DF = fit[6]))
     rows(g) = :(few_rows_cotangents(X, $g, MU, LS, T, F, dl, UF, e, B, DF, effects, shared, form))
@@ -244,7 +246,7 @@ function few_level_refit_kernel(L)
     push!(b, :(rows = $(rows(g))), :(pulled = pullback_rows(X, rows[1], rows[2], rows[4], data)),
           :(feature_pulled = feature_pullback_rows(X, rows[5], data)),
           :(Gt = few_shared_gradient(GX, pulled .+ feature_pulled, rows[3], shared)),
-          :(gauss = few_gaussian(T, Gt, w)), :(m = gauss[1]), :(Lp = gauss[2]))
+          :(gauss = few_gaussian(T, Gt, w, sigma)), :(m = gauss[1]), :(Lp = gauss[2]))
     few_level_kernel(gensym(:few_refit_point_levels),
                      (:X, :GX, :w, :oUF, :effects, :shared, :form, :data, :prior_rows, :pullback_rows, :feature_rows,
                       :feature_pullback_rows, :chart_levels), b)

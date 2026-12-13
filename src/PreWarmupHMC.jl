@@ -230,8 +230,8 @@ the start of the stream) under runtime `data`.
 Pass the whole [`draws_chart`](@ref) fit to keep its fixed diagonal. The fitting and sampling windows may differ.
 Use the same model layout, family, runtime data and chain count. In an emitted host pass the fit's `inverse_mass`
 and `metric_valid` as `saved_mass` and `saved_valid`. With a bare control or chart the inverse mass is all ones.
-The state reports the actual `inverse_mass` and how many valid coordinates it accepted (`metric_applied`).
-A cold fallback discards the entire correction.
+The state reports the chart frame's `inverse_mass` and how many valid coordinates it accepted (`metric_applied`).
+A cold fallback discards the correction and uses `uncharted_var` in model coordinates.
 
 Validates finite model states at `X0`, the family's `sits` on `X0` (`control[1] != 0`, finite entries, the family's
 own conditions such as a positive diagonal of `L`, and the round trip), and finite mapped frame states `(R, F, G)` via
@@ -410,6 +410,19 @@ independently seeded chains and spread changes compared as log ratios. At least 
 needed for this check when there are shared coordinates. This learning diagnostic does not replace the retained
 stream's convergence checks. Once that stream starts, its chart stays fixed.
 
+Until the first chart, the chains run NUTS in the model's own coordinates with a diagonal metric
+(`state.uncharted_var`, centred at `state.uncharted_centre`): per coordinate Batch-and-Match's variance
+`sqrt(var(x) / var(g))` of the positions and model gradients, fitted at the start from the chains' starting points
+with finite log density, position and gradient. Until the full chart has enough training rows, each learning
+barrier with at least two usable rows refits the metric from the weighted window and searches each chain's
+step size again. `state.uncharted_rows` records how many rows the last diagonal fit used.
+The full chart needs 32 training rows for [`EffectChartFamily`](@ref) or `2 (1 + F + K)` for
+[`FewChartFamily`](@ref), with F centre features and K directions per level. On small samples a ridge shrinks the slopes
+on shared values, and the shared Gaussian fit shrinks its input covariances toward their diagonals. The chart
+replaces the metric only if its loss on the newest segment is no larger. The winner's loss informs learning.
+Search and NUTS both use `state.uncharted_var` while `state.control[1] == 0`. In a chart they use
+`state.inverse_mass`, all ones for a learned chart or the fixed diagonal for a scaled saved chart.
+
 The stream ends on its evidence: the chains that count (at least half the median number of kept draws, and 8) reach
 `settings.ess` in bulk and tail ESS with R-hat below `settings.rhat`, and every chain with at least 8 kept draws, counted
 or not, agrees with them (their R-hat, each cut to the fewest, is below `settings.rhat` too). A chain left out for
@@ -436,7 +449,7 @@ The other chains end their warm-up and the run ends on their evidence.
 
 At `phase = 4` (`reports.finished == true`), `state.control` remains the frozen sampling chart, `state.X` holds every
 chain's final position in model coordinates, and `state.next_control` holds a chart refitted once from the stream's
-kept draws (falling back to `state.control` when fewer than the family's least number of rows, `max(32, 2 (p + 1))`
+kept draws (falling back to `state.control` when fewer than the family's least number of rows, 32
 for [`EffectChartFamily`](@ref), are finite or the candidate fails `sits`), ready together with `log.(state.step)` (or `state.pool_log_step`) for a subsequent [`carried_start`](@ref).
 
 Neither fraction is a share of a preset warm-up length; there is none, and no report divides by `settings.cap`.
