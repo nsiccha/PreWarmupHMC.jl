@@ -604,7 +604,8 @@ function online_step_methods end
 After a segment: the arrival edge of the chains' log densities `lp_now` ([`arrival_edge`](@ref)), which chains have
 arrived, which are in the bulk and whether more than half are ([`in_bulk`](@ref)), the weights of the window's rows
 with transition numbers `S` and log densities `LP` after `now` transitions ([`online_weights`](@ref)), and each
-chain's next log step size ([`gain_step`](@ref)). With `evidence` (learning ends on its evidence), once more than half
+chain's log step size for a fresh search ([`gain_step`](@ref)). The caller applies the chart update to chains
+between searches after a charted segment. With `evidence` (learning ends on its evidence), once more than half
 of the chains are in the bulk the rows from before that get no weight ([`learn_from`](@ref); `in_since` as
 [`OnlineEnd`](@ref) holds it before the segment).
 """

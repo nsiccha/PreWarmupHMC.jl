@@ -59,7 +59,7 @@ it.
 
 `target` (default [`ONLINE_TARGET`](@ref), 0.8; 0.95 from [`default_settings`](@ref) for a target with a coupled
 cell; strictly between 0 and 1) is the mean acceptance every step-size rule
-aims at, here and in the resumable entries alike: each chain's gain after a segment ([`gain_step`](@ref)), the
+aims at, here and in the resumable entries alike: each chain's update after a segment, the
 first-step searches' one-step acceptance ([`first_step_size`](@ref)), the pooled step size of the stream
 ([`pooled_stream!`](@ref)) and, with `ending = :count`, the dual averaging ([`dual_step!`](@ref)).
 """
@@ -415,10 +415,11 @@ After each segment of `segment` transitions of every chain:
    segment is excluded from training and the candidate must score a finite loss on its watched draws, at most
    the current chart's loss if that is finite. The selected chart supplies the loss even if the current chart wins.
    The trace's `window_used` includes the eligible held-out rows.
-5. each chain's log step size moves by `1.5 (its mean acceptance - settings.target)` ([`gain_step`](@ref), target
-   0.8 by default) and is searched again
-   ([`first_step_size`](@ref)) for every chain when the first chart is taken, otherwise for the chains that have not
-   arrived.
+5. every chain searches again ([`first_step_size`](@ref)) when the first chart is taken. Otherwise only chains
+   that have yet to arrive search again. Before the first chart and to start a search, use [`gain_step`](@ref).
+   After a segment run in a chart, each chain between searches updates its own step as in the stream, once with
+   its mean acceptance over the segment ([`implied_inverse_step`](@ref), [`POOLED_OWN_GAIN`](@ref)). No chain
+   contributes to the pool during learning.
 
 The first segments run in the model's own coordinates. With `ending = :evidence`, movement in shared positions or
 gradients relative to a reference segment resets the loss history. Learning ends when [`online_end`](@ref) detects
@@ -602,8 +603,10 @@ function online_warmup(t::Target, x0::AbstractMatrix, nuts::OnlineTransition, rn
                                                   learn_edge, arrived, inside, most, previous, refit = new_chart, info,
                                                   taken, chart, chains))
         end
-        log_step = gain_step.(log_step, acceptance, target)
         again = found_anew ? trues(C) : .!arrived
+        seed = gain_step.(log_step, acceptance, target)
+        log_step = chart === nothing || found_anew ? seed :
+            online_chart_steps(log_step, seed, again, acceptance, target, POOLED_STEP_GROWTH, POOLED_OWN_GAIN, log(1e-290))
         any(again) && (log_step = search!(log_step, again))
         row["step_sizes_searched"] = count(again)
         if evidence

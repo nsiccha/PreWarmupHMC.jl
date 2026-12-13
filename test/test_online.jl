@@ -119,6 +119,20 @@ end
         @test P_ONLINE.gain_step(log(1e-290), 0.0) == log(1e-290)
         # a caller's own target acceptance: the gain is around it
         @test P_ONLINE.gain_step(0.0, 0.95, 0.95) == 0.0 && P_ONLINE.gain_step(0.0, 0.8, 0.95) ≈ 1.5 * (0.8 - 0.95)
+        # A charted segment counts as one report to each chain's own step. Search seeds stay on the old gain.
+        for target in (0.8, 0.95)
+            a = [1.0, 0.998, target, 0.0, 0.875, 1.0, 0.0, 1.0]
+            old = log.([0.03, 0.03, 0.3, 0.1, 0.1, 0.03, 1e-290, 1e-290])
+            seed = P_ONLINE.gain_step.(old, a, target)
+            got = P_ONLINE.online_chart_steps(old, seed, (1:8) .== 6, a, target, P_ONLINE.POOLED_STEP_GROWTH,
+                                               P_ONLINE.POOLED_OWN_GAIN, log(1e-290))
+            @test got[1] == got[2] && 1.83 < exp(got[1] - old[1]) < 1.84
+            @test got[3] == old[3] && got[4] < old[4] && got[6] == seed[6]
+            @test got[7] == old[7] && got[8] - old[8] ≈ got[1] - old[1]
+            pool = P_ONLINE.PooledStep(old[1:5]; target)
+            P_ONLINE.pooled_round!(pool, trues(5), a[1:5], exp.(old[1:5]))
+            @test got[1:5] ≈ -0.5 .* log.(pool.own_step)
+        end
         @test P_ONLINE.online_target(0.95) === 0.95 && P_ONLINE.OnlineSettings().target == P_ONLINE.ONLINE_TARGET == 0.8
         for bad in (0.0, 1.0, -0.1, 1.5, NaN)
             @test_throws ArgumentError P_ONLINE.online_target(bad)
@@ -568,7 +582,7 @@ end
     end
 
     # The pieces are meant to reach C (through ReactiveKernels' portable C++): a slice or a call it cannot translate,
-    # added to a method, would stop that. bench/online_cpp_check.jl emits the six methods, compiles them and calls them
+    # added to a method, would stop that. bench/online_cpp_check.jl emits the methods, compiles them and calls them
     # beside the same closed method run natively and beside the plain Julia, on a small model written as graphs.
     @testset "the pieces emitted as portable C++" begin
         compiler = something(Sys.which("clang++-21"), Sys.which("c++"), Some(nothing))
@@ -577,7 +591,7 @@ end
         else
             include(joinpath(@__DIR__, "..", "bench", "online_cpp_check.jl"))
             checked = Base.invokelatest(online_cpp_check)
-            @test sort(collect(keys(checked))) == ["dual", "ending", "frame", "pooled", "refit", "segment"]
+            @test sort(collect(keys(checked))) == ["chart_steps", "dual", "ending", "frame", "pooled", "refit", "segment"]
             for (name, r) in checked
                 @test all(<(1e-13), values(r.worst))
                 @test all(<(1e-13), values(r.beside_plain))
@@ -735,6 +749,7 @@ end
             groupings = ([1:4], [1:2, 3:4], [[1], [2], [3], [4]], [[1, 3], [2, 4]])
             record, rep = Base.invokelatest(P_ONLINE.online_coordinate, E, seeds, Base.invokelatest(P_ONLINE.online_start, E, x0))
             gdraws, glooks, barriers = [Vector{Float64}[] for _ in 1:4], Vector{Float64}[], 0
+            chart_updates = 0
             while !rep.finished && barriers < 5000
                 barriers += 1
                 masks = [Bool[c in g for c in 1:4] for g in groupings[mod1(barriers, length(groupings))]]
@@ -742,13 +757,31 @@ end
                 for (m, p) in zip(masks, parts)
                     record = Base.invokelatest(P_ONLINE.online_absorb, E, record, p, m)
                 end
+                before = record
                 record, rep = Base.invokelatest(P_ONLINE.online_coordinate, E, seeds, record)
+                if before.phase == 1
+                    trace = NamedTuple{Tuple(Symbol.(EXT_ONLINE.ONLINE_TRACE_FIELDS))}(Tuple(rep.trace))
+                    @test trace.step_size_median ≈ exp(median(before.log_step))
+                    if before.control[1] == 0 && record.control[1] != 0
+                        @test trace.step_sizes_searched == length(seeds)
+                    elseif trace.step_sizes_searched == 0
+                        if before.control[1] == 0
+                            @test record.log_step ≈ P_ONLINE.gain_step.(before.log_step, before.acceptance, settings.target)
+                        else
+                            pool = P_ONLINE.PooledStep(before.log_step; target = settings.target)
+                            P_ONLINE.pooled_round!(pool, trues(4), before.acceptance, exp.(before.log_step))
+                            @test record.log_step ≈ -0.5 .* log.(pool.own_step)
+                            chart_updates += 1
+                        end
+                    end
+                end
                 isnan(rep.look_row[1]) || push!(glooks, copy(rep.look_row))
                 for j in 1:rep.kept_count
                     push!(gdraws[rep.kept_chain[j]], rep.kept_X[:, j])
                 end
             end
             @test rep.finished && barriers > length(groupings) && gdraws == draws && isequal(glooks, looks)
+            @test chart_updates > 0
             @test all(k -> isequal(record[k], s[k]), EXT_ONLINE.ONLINE_STATE)
             # the host's stop: in the stream, a last look and the evidence's end; before it, no kept draws
             h = Base.invokelatest(P_ONLINE.online_start, E, x0)

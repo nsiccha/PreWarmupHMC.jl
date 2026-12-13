@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.26
+
+- **A chain can recover a small step size faster while learning a chart.** After a segment run in a chart, each
+  chain between searches applies the stream's individual step-size rule once to its mean acceptance. At a target
+  of 0.95 a fully accepted segment can multiply the step by 1.84, up from 1.08. A mean acceptance of 0.875
+  multiplies it by 0.69. The trace still reports the step used for that segment. The first chart still triggers
+  a search for every chain, and the pool still starts only when learning ends.
+
 ## 0.1.25
 
 - **Chart completion reports when effective sample size was sufficient.** `completion.checks` records the number

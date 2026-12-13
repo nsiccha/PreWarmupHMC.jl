@@ -706,13 +706,17 @@ const LEARN_BARRIER = quote
             G = online_transpose(into[3])
         end
     end
-    log_step = online_copy(next_log_step)
     again = online_bools(C, true)
     if !found_anew
         for c in 1:C
             again = online_with_entry(again, c, !arrived[c])
         end
     end
+    if charted
+        next_log_step = online_chart_steps(log_step, next_log_step, again, acceptance, target, growth, own_gain,
+                                           floor_log_step)
+    end
+    log_step = online_copy(next_log_step)
     searched = online_count(again)
     if searched > 0
         search!(again)

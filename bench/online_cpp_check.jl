@@ -3,7 +3,7 @@
 #
 #     online_cpp_check(; seed, compiler) -> Dict(method => largest relative difference per output)
 #
-# The six methods: the segment's bookkeeping, the end of learning, the pooled step size's round and the dual averaging of
+# The methods: the segment's bookkeeping, the charted step sizes, the end of learning, the pooled round and dual averaging of
 # the step size, and the frame and the refit on a
 # small hierarchical model written as ReactiveKernels graphs (C++ cannot call a Julia or JAX model). The model: x =
 # [mu, log tau, theta_1..J], mu ~ N(0, 5), log tau ~ N(0, 1), theta_j ~ N(mu, tau), and the count j observed with the
@@ -15,6 +15,7 @@
 # C++ is built without floating-point contraction.
 using Libdl, LinearAlgebra, Random
 using PreWarmupHMC, ReactiveKernels, ReactiveKernelMethods
+using PreWarmupHMC: online_chart_steps
 using ReactiveKernels: @traceable
 using ReactiveKernelMethods: @kernel, PureKernel
 
@@ -305,6 +306,12 @@ function check_method(s, cases; bindings = NamedTuple(), plain = nothing)
     (; lines = count(==('\n'), source), worst, beside_plain, scale)
 end
 
+# The update called by both learning barriers, including a chain about to search again.
+@kernel toyc_chart_steps(log_step, acceptance, again, target, gain, growth, own_gain, floor_log_step) = begin
+    seed = max.(log_step .+ gain .* (acceptance .- target), floor_log_step)
+    next_log_step = online_chart_steps(log_step, seed, again, acceptance, target, growth, own_gain, floor_log_step)
+end
+
 function online_cpp_check(; seed = 1, J = 5, rows = 40, chains = 6, window = 30)
     rng = Xoshiro(seed)
     t = toyc_target(J)
@@ -415,7 +422,20 @@ function online_cpp_check(; seed = 1, J = 5, rows = 40, chains = 6, window = 30)
          next_completed = Float64.(P.completed), next_own_step = P.own_step, next_anchor = P.anchor,
          next_pool_settled = P.pool_settled, next_warming = Float64.(P.warming), change = P.change, settled)
     end
+    chart_cases = [(; log_step = log.([0.05, 0.15, 0.3, 0.1, 1e-290]), acceptance = [0.998, 0.0, target, 1.0, 0.0],
+                    again = [false, false, false, true, false], target, gain = PreWarmupHMC.ONLINE_GAIN,
+                    growth = PreWarmupHMC.POOLED_STEP_GROWTH, own_gain = PreWarmupHMC.POOLED_OWN_GAIN,
+                    floor_log_step = log(1e-290)) for target in (0.8, 0.95)]
+    ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
+    chart_steps = ReactiveKernelMethods.compile_state_transition(toyc_chart_steps, ext.online_evaluate!,
+        first(chart_cases); hints = (; next_log_step = first(chart_cases).log_step), outputs = (:seed, :next_log_step))
+    function plain_chart_steps(c)
+        initial = PreWarmupHMC.gain_step.(c.log_step, c.acceptance, c.target)
+        (; seed = initial, next_log_step = online_chart_steps(c.log_step, initial, c.again, c.acceptance, c.target,
+                                                              c.growth, c.own_gain, c.floor_log_step))
+    end
     Dict("segment" => check_method(steps.segment, segment_cases; plain = plain_segment),
+         "chart_steps" => check_method(chart_steps, chart_cases; plain = plain_chart_steps),
          "ending" => check_method(steps.ending, ending_cases),
          "pooled" => check_method(steps.pooled, pooled_cases; plain = plain_pooled),
          "dual" => check_method(steps.dual, dual_cases),

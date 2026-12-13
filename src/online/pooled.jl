@@ -51,8 +51,8 @@ const POOLED_STEP_GROWTH = 4.0
     POOLED_OWN_GAIN
 
 A warming chain's own step size is a running average of the `1 / step^2` its trajectories implied, in which the latest
-counts this much (batched-nuts' `_OWN_GAIN`): a trajectory moves it by a factor between 0.5 (rejected outright) and
-1.8 (accepted in full).
+counts this much (batched-nuts' `_OWN_GAIN`). Full acceptance multiplies the step by about 1.84. Rejection
+multiplies it by 0.5 at target 0.8 and about 0.26 at target 0.95.
 """
 const POOLED_OWN_GAIN = 0.75
 
@@ -63,8 +63,7 @@ const POOLED_OWN_GAIN = 0.75
 grow with the square of the step size: `max(1 - acceptance, (1 - target) / POOLED_STEP_GROWTH^2) / ((1 - target)
 step^2)`. The implied step size is at most [`POOLED_STEP_GROWTH`](@ref) times `step`.
 """
-implied_inverse_step(acceptance, step, target) =
-    max(1 - acceptance, (1 - target) / POOLED_STEP_GROWTH^2) / ((1 - target) * step^2)
+implied_inverse_step(acceptance, step, target) = online_implied(acceptance, step, target, POOLED_STEP_GROWTH)
 
 """
     PooledStep(log_steps; tolerance = 1.1, target = ONLINE_TARGET)
@@ -187,9 +186,7 @@ function pooled_round!(P::PooledStep, ended::AbstractVector{Bool}, acceptance::A
     done = copy(P.completed)                       # each chain's completed transitions before this round
     implied = [reports[c] ? implied_inverse_step(acceptance[c], step[c], P.target) : 0.0 for c in 1:C]
     for c in 1:C
-        if reports[c] && isfinite(implied[c]) && implied[c] > 0
-            P.own_step[c] = (1 - POOLED_OWN_GAIN) * P.own_step[c] + POOLED_OWN_GAIN * implied[c]
-        end
+        P.own_step[c] = online_own_next(P.own_step[c], implied[c], reports[c], POOLED_OWN_GAIN)
         P.completed[c] += reports[c]
     end
     log_own = log.(P.own_step)

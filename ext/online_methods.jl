@@ -20,6 +20,7 @@
 # `sort`, `clamp` or integer powers, which that emission does not translate.
 
 using PreWarmupHMC: Chart, ONLINE_GRID, FULL_STEP
+using PreWarmupHMC: online_implied, online_own_next, online_chart_steps
 using LinearAlgebra: I
 
 # ---------------------------------------------------------------- small dense linear algebra, written out
@@ -1021,8 +1022,8 @@ function PreWarmupHMC.online_refit(m::OnlineMethods, X::AbstractMatrix, GX::Abst
 end
 
 # After a segment: which chains have arrived and which are in the bulk, whether more than half are (`most`), the
-# weights of the window's rows (their transition numbers `S` and log densities `LP`), and each chain's next log step
-# size (`arrival_edge`, `in_bulk`, `online_weights`, `gain_step`). `bulk_band` is `bulk * sqrt(d / 2)`. With
+# weights of the window's rows (their transition numbers `S` and log densities `LP`), and each chain's search seed
+# (`arrival_edge`, `in_bulk`, `online_weights`, `gain_step`). `bulk_band` is `bulk * sqrt(d / 2)`. With
 # `evidence`, once more than half of the chains are in the bulk no row from before that is learned from (`learn_from`;
 # `in_since` is the transition from which they have been, or -1). Rows are weighed against the learning edge
 # (`learning_edge`): the bulk's edge with `learn_bulk` (`learn = :bulk`), the arrival edge without.
@@ -1060,15 +1061,7 @@ end
               (transitions - next_in_since >= 2.0 * (next_since - next_in_since))
 end
 
-# A warming chain's own step size, written once for the pooled step size's method (`online_pooled_point`) and for a
-# group of chains between barriers: the inverse squared step size its report implies at the acceptance `target`
-# (`online_implied`), and its running estimate moved towards it with gain `own_gain` when the report is usable.
-@traceable online_implied(acceptance, step, target, growth) =
-    max(1.0 - acceptance, (1.0 - target) / (growth * growth)) / ((1.0 - target) * (step * step))
-@traceable function online_own_next(own, raw, report, own_gain)
-    usable = report & isfinite(raw) & (raw > 0.0)
-    ifelse(usable, (1.0 - own_gain) * own + own_gain * raw, own)
-end
+# Apply the same estimate as the groups between barriers to every reporting chain in the pool.
 @traceable function online_implied_all(acceptance, step, target, growth)
     C = length(acceptance)
     out = zeros(C)
