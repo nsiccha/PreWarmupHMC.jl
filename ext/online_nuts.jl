@@ -109,24 +109,29 @@ function segment_prepared(n::SegmentOnlineNUTS, k::Int)
 end
 
 """
-    segment_run(nuts, r, f, g, step, control, seed, first, n) -> NamedTuple
+    segment_run(nuts, r, f, g, step, control, seed, first, n; inverse_mass = ones(length(r))) -> NamedTuple
 
 `n` transitions of one chain from `(r, f, g)` at step size `step`, reading the variates of numbers `first` to
 `first + n - 1` of `seed`: the segment's trace, one column per transition (`SEGMENT_TRACE`).
 """
-segment_run(n::SegmentOnlineNUTS, r, f, g, step, control, seed, first, count) =
-    segment_tapes(n, nuts_variates(seed, first, count, length(r), n.max_depth), r, f, g, step, control, count)
+segment_run(n::SegmentOnlineNUTS, r, f, g, step, control, seed, first, count; inverse_mass = ones(length(r))) =
+    segment_tapes(n, nuts_variates(seed, first, count, length(r), n.max_depth), r, f, g, step, control, count; inverse_mass)
 
 """
-    segment_tapes(nuts, variates, r, f, g, step, control, n) -> NamedTuple
+    segment_tapes(nuts, variates, r, f, g, step, control, n; inverse_mass = ones(length(r))) -> NamedTuple
 
-[`segment_run`](@ref) on variates already drawn (the four tapes of `nuts_variates`, `n` columns).
+[`segment_run`](@ref) on variates already drawn (the four tapes of `nuts_variates`, `n` columns), with the diagonal
+inverse metric `inverse_mass` (one variance per frame coordinate).
 """
-function segment_tapes(n::SegmentOnlineNUTS, variates, r, f, g, step, control, count)
+function segment_tapes(n::SegmentOnlineNUTS, variates, r, f, g, step, control, count;
+                       inverse_mass::AbstractVector = ones(length(r)))
     d, k = length(r), Int(count)
+    length(inverse_mass) == d || throw(DimensionMismatch(
+        "the inverse metric has $(length(inverse_mass)) entries for $d coordinates"))
     prepared = segment_prepared(n, k)
     args = merge(prepared.prototypes, (; variates, position = collect(Float64, r),
                                   logdensity = Float64(f), gradient = collect(Float64, g), step_size = Float64(step),
+                                  inverse_mass = collect(Float64, inverse_mass),
                                   control = collect(Float64, control), n_transitions = k))
     out = (zeros(d, k), zeros(d, k), zeros(k), zeros(k), zeros(Int, k), zeros(Int, k), zeros(Bool, k))
     oracle!(gradient, q, ctrl) = (v = n.frame(ctrl, q); gradient .= v[2]; v[1])

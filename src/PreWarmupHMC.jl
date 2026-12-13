@@ -143,7 +143,7 @@ another dimension or other cells, use the emitted module and `entry_inputs`). Us
 C++/WASM builds to skip native `prepare_julia`.
 
 With a native target `t` and `bindings = nothing`, the result caches the supporting functions on first use.
-[`draws_chart`](@ref) prepares the refit. [`frame_draws`](@ref) prepares the map and its validity check. Both
+[`draws_chart`](@ref) prepares the refit. The diagonal option and [`frame_draws`](@ref) also prepare the map and its validity check. Both
 skip sampler setup. You can then sample with the same entries. A start needs the model density. The first step,
 first use of `entries.groups` with `groups = true` or explicit read of `entries.bindings` builds the complete set,
 including the NUTS segment (`nuts`, by default `segment_online_nuts(t; max_depth, family)`), step-size search
@@ -155,8 +155,9 @@ Supplied bindings are used as given. Pass [`online_closed_bindings`](@ref) for t
 (`cpp_source(entries.step; bindings)`, `cpp_source(entries.start; bindings = (; bindings.vg_model))`, and
 `cpp_source(entries.carried; bindings =
 (; bindings.vg_model, bindings.frame_rows, bindings.sits))`, `cpp_source(entries.draws; bindings = (; bindings.refit))`,
+`cpp_source(entries.scaled_draws; bindings = (; bindings.refit, bindings.frame_rows, bindings.sits))`,
 `cpp_source(entries.frame; bindings = (; bindings.frame_rows, bindings.sits))`).
-The result gives the compiled `start`, `carried`, `draws` and `step`, their prepared native forms (`start_prepared`
+The result gives the compiled `start`, `carried`, `draws`, `scaled_draws` and `step`, their prepared native forms (`start_prepared`
 and the like), the constant inputs (`inputs`, `start_inputs`, `carried_inputs`, `draws_inputs`), the report buffers
 (`reports0`) and the empty state (`state0`). Run it with [`online_start`](@ref), [`carried_start`](@ref) or
 [`draws_start`](@ref) and [`online_step`](@ref). It also gives `frame`, the entry that maps draws into a chart's frame
@@ -216,6 +217,7 @@ The cold start entry of [`online_entries`](@ref): from the chains' starting poin
 function online_start end
 
 """
+    carried_start(entries, fit, log_step = fill(NaN, entries.chains); data = entries.carried_inputs.data) -> state
     carried_start(entries, X0, control, log_step = fill(NaN, entries.chains); data = entries.carried_inputs.data) -> state
     carried_start(entries, X0, chart, log_step = fill(NaN, entries.chains); data = entries.carried_inputs.data) -> state
 
@@ -224,6 +226,12 @@ carried chart (`control` vector, a [`Chart`](@ref) for [`EffectChartFamily`](@re
 learning) and per-chain
 `log_step` (a vector, a shared scalar, or `NaN` for chains whose step size should be searched in the carried frame at
 the start of the stream) under runtime `data`.
+
+Pass the whole [`draws_chart`](@ref) fit to keep its fixed diagonal. The fitting and sampling windows may differ.
+Use the same model layout, family, runtime data and chain count. In an emitted host pass the fit's `inverse_mass`
+and `metric_valid` as `saved_mass` and `saved_valid`. With a bare control or chart the inverse mass is all ones.
+The state reports the actual `inverse_mass` and how many valid coordinates it accepted (`metric_applied`).
+A cold fallback discards the entire correction.
 
 Validates finite model states at `X0`, the family's `sits` on `X0` (`control[1] != 0`, finite entries, the family's
 own conditions such as a positive diagonal of `L`, and the round trip), and finite mapped frame states `(R, F, G)` via
@@ -235,7 +243,7 @@ pooled step-size stream directly; on any failure falls back cleanly to the cold 
 function carried_start end
 
 """
-    draws_chart(entries, D, GD, logw = zeros(size(D, 2)); data = entries.draws_inputs.data) -> (; control, X0, numbers, used)
+    draws_chart(entries, D, GD, logw = zeros(size(D, 2)); metric = :unit, data = entries.draws_inputs.data)
 
 The `draws` entry of [`online_entries`](@ref): today's chart fitted from carried draws before the first transition.
 `D` holds the draws (one a column, in today's model coordinates), `GD` the gradients at them (today's density's, or
@@ -249,17 +257,32 @@ as long, of which the first `ndraws` (a runtime input) are draws and the rest pa
 for you. `X0` are the `entries.chains` draws the chains start
 from: systematic resampling on the weights at the midpoints `(k - 1/2) / chains` (equal weights: draws evenly spaced
 over their order). With fewer usable draws than the family's `min_rows`, `control` is all zeros. `numbers` are the
-refit's seven trace numbers (`NaN` without a refit) and `used` the number of draws it weighed. Start the chains with
-[`carried_start`](@ref)`(entries, X0, control, log_step)`, which checks that the chart holds them and otherwise
-starts cold, bit for bit; [`draws_start`](@ref) does both.
+refit's seven trace numbers (`NaN` without a refit) and `used` the number of draws it weighed.
+
+By default the result is `(; control, X0, numbers, used)`. With `metric = :diagonal` the `scaled_draws` entry
+also maps the same weighted rows into the fitted frame and returns their sample standard deviations `frame_sd`,
+a `metric_valid` mask, its count `metric_usable` and a diagonal `inverse_mass`, all in frame order.
+For weights normalized to sum to one let `u = sum(abs2, weights)`. Divide the weighted second central moment
+by `1 - u` for the sample variance. The inverse mass is `(1 - u) * variance + u`, shrinking by one effective
+degree of freedom toward one. Unmeasurable, zero or nonfinite variances leave one and a false flag.
+This needs no density evaluations or covariance matrix, even with more coordinates than draws.
+Use [`carried_start`](@ref)`(entries, fit, log_step)` to check and install the fit or [`draws_start`](@ref) to do both.
 """
 function draws_chart end
 
-"""
-    draws_start(entries, D, GD, logw = zeros(size(D, 2)); log_step = fill(NaN, entries.chains),
-                data = entries.draws_inputs.data) -> state
+function draws_metric(metric)
+    metric === :diagonal || metric === :unit ||
+        throw(ArgumentError("saved draws take metric = :diagonal or :unit, got $(repr(metric))"))
+    metric
+end
 
-[`draws_chart`](@ref) then [`carried_start`](@ref) from its `X0` and `control` with `log_step`: a `phase = 2` state
+"""
+    draws_start(entries, D, GD, logw = zeros(size(D, 2)); metric = :diagonal,
+                log_step = fill(NaN, entries.chains), data = entries.draws_inputs.data) -> state
+
+[`draws_chart`](@ref) then [`carried_start`](@ref) from the whole fit. The diagonal inverse mass stays fixed
+through step-size search, warm-up and sampling. Pass `metric = :unit` for chart-only trajectories.
+Returns a `phase = 2` state
 when the fitted chart holds the starts, the cold start from them otherwise. The model evaluations it spends are the
 carried start's `C`, at the starts.
 """

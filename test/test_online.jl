@@ -883,13 +883,19 @@ end
             # equal weights: the starts evenly spaced over the draws' order
             @test fitk.X0 == Dk[:, [ceil(Int, (k - 0.5) / 4 * N) for k in 1:4]]
             s3 = Base.invokelatest(P_ONLINE.draws_start, E, Dk, GDk; log_step = log.(s.step))
-            @test isequal(s3, Base.invokelatest(P_ONLINE.carried_start, E, fitk.X0, fitk.control, log.(s.step)))
+            scaled = Base.invokelatest(P_ONLINE.draws_chart, E, Dk, GDk; metric = :diagonal)
+            @test isequal(s3, Base.invokelatest(P_ONLINE.carried_start, E, scaled, log.(s.step)))
+            unit = Base.invokelatest(P_ONLINE.draws_start, E, Dk, GDk; log_step = log.(s.step), metric = :unit)
+            @test isequal(unit, Base.invokelatest(P_ONLINE.carried_start, E, fitk.X0, fitk.control, log.(s.step)))
+            @test unit.metric_applied == 0 && unit.inverse_mass == ones(d)
+            @test s3.metric_applied == scaled.metric_usable == d
             @test s3.phase == 2 && s3.learned && s3.control == fitk.control && s3.n_model_evaluations == 4
             saw_learn3 = false
             while s3.phase != 4
                 s3, _ = Base.invokelatest(P_ONLINE.online_step, E, seeds .+ 300, s3)
                 saw_learn3 |= (s3.phase == 1)
             end
+            @test s3.inverse_mass == scaled.inverse_mass && s3.metric_applied == d
             @test !saw_learn3 && s3.status == 0 && s3.control == fitk.control && all(isfinite, s3.X)
             # weights, and draws with a non-finite number: weight 0, a row of zeros, never in the fit
             lw = randn(Xoshiro(3), N)
@@ -902,6 +908,15 @@ end
             fitw = Base.invokelatest(P_ONLINE.draws_chart, E, Dbad, GDbad, lw)
             wantw = refit(padded_rows(rows_of(Dbad)), padded_rows(rows_of(GDbad)), padded(wv))
             @test fitw.used == N - 3 && isequal(fitw.control, wantw[1]) && all(isfinite, fitw.control)
+            # The diagonal sees the same rows and weights as the chart, in its frame.
+            fitmw = Base.invokelatest(P_ONLINE.draws_chart, E, Dbad, GDbad, lw; metric = :diagonal)
+            @test isequal(fitmw.control, fitw.control) && fitmw.X0 == fitw.X0 && fitmw.used == fitw.used
+            live = wv .> 0
+            p_live = wv[live] ./ sum(wv)
+            mapped = Base.invokelatest(P_ONLINE.frame_draws, E, fitw.control, Dk[:, live])
+            v = ((mapped.R .- mapped.R * p_live) .^ 2) * p_live
+            @test mapped.holds && fitmw.frame_sd ≈ sqrt.(v ./ (1 - sum(abs2, p_live)))
+            @test fitmw.inverse_mass ≈ v .+ sum(abs2, p_live)
             # systematic resampling: chain k's start is the first draw whose running weight reaches (k - 1/2) / 4
             run_w = cumsum(wv)
             @test fitw.X0 == Dbad[:, [findfirst(>=((k - 0.5) / 4 * run_w[end]), run_w) for k in 1:4]]
@@ -1012,7 +1027,12 @@ end
                 training = Base.invokelatest(P_ONLINE.frame_draws, e, fit.control, train)
                 validation = Base.invokelatest(P_ONLINE.frame_draws, e, fit.control, held_out)
                 @test fit.used == 400 && training.holds && validation.holds && size(validation.R) == size(held_out)
-                (; fit, training, validation)
+                scaled_fit = Base.invokelatest(P_ONLINE.draws_chart, e, train, grads; metric = :diagonal)
+                @test isequal(fit, NamedTuple{keys(fit)}(scaled_fit))
+                @test scaled_fit.metric_usable == d && all(scaled_fit.metric_valid)
+                @test scaled_fit.frame_sd ≈ vec(std(training.R; dims = 2))
+                @test scaled_fit.inverse_mass ≈ (399 .* scaled_fit.frame_sd .^ 2 .+ 1) ./ 400
+                (; fit, training, validation, scaled_fit)
             end
             for family in (P_ONLINE.EffectChartFamily(), few3)
                 make_entries(b) = Base.invokelatest(P_ONLINE.online_entries, scoring_target; chains = 4, settings,
@@ -1294,16 +1314,19 @@ end
                             ch = some_chart(Xoshiro(19), J_, p_)
                             ctrl_ok = P_ONLINE.online_control(t_, ch)
                             ls_in = fill(-1.5, 4)
-                            got_c = abi_call(f_ca, ca_s, merge(E5.carried_inputs, ds_in.carried,
+                            saved = (; saved_mass = collect(1.0:d_), saved_valid = fill(true, d_))
+                            got_c = abi_call(f_ca, ca_s, merge(E5.carried_inputs, ds_in.carried, saved,
                                                                (; X0 = x0, control = ctrl_ok, log_step = ls_in)), sz)
+                            @test got_c[:inverse_mass] == saved.saved_mass && got_c[:metric_applied] == d_
                             @test got_c[:phase] == 2 && got_c[:learned] && got_c[:learning] == 1.0 && got_c[:control] == ctrl_ok
                             for c_idx in 1:4
                                 fv, gv = P_ONLINE.frame_value_and_gradient(t_, ctrl_ok, got_c[:R][:, c_idx])[1:2]
                                 @test rel(got_c[:F][c_idx], fv) < 1e-11
                                 @test rel(got_c[:G][:, c_idx], gv) < 1e-10
                             end
-                            got_fb = abi_call(f_ca, ca_s, merge(E5.carried_inputs, ds_in.carried,
+                            got_fb = abi_call(f_ca, ca_s, merge(E5.carried_inputs, ds_in.carried, saved,
                                                                 (; X0 = x0, control = zeros(length(ctrl_ok)), log_step = ls_in)), sz)
+                            @test got_fb[:inverse_mass] == ones(d_) && got_fb[:metric_applied] == 0
                             @test got_fb[:phase] == 0 && !got_fb[:learned] && rel(got_fb[:LP], got[:LP]) < 1e-13
                         end
                         @test rel(fs["5a"], fs["5b"]) > 0.1
@@ -1456,6 +1479,8 @@ end
                     D = hcat((s.X for s in runBB[1][2:end])...)[:, 1:min(end, 64)]
                     GD = hcat((s.GX for s in runBB[1][2:end])...)[:, 1:size(D, 2)]
                     @test same(P_ONLINE.draws_chart(EA, D, GD; data = dataB), P_ONLINE.draws_chart(EB, D, GD))
+                    @test same(P_ONLINE.draws_chart(EA, D, GD; data = dataB, metric = :diagonal),
+                               P_ONLINE.draws_chart(EB, D, GD; metric = :diagonal))
                     fA = P_ONLINE.frame_draws(EA, control_B, D; data = dataB)
                     @test fA.holds && same(fA, P_ONLINE.frame_draws(EB, control_B, D))
                     # the first stage's entries, with the model's density as a black box (as a host binds it)

@@ -186,6 +186,9 @@ end
             @test c.chart.draws.n_draws == c.chart.draws.used == size(D, 2)
             @test c.chart.control == c.chart.draws.control && c.chart.control[1] != 0
             @test length(c.chart.draws.numbers) == 7
+            m = c.chart.draws
+            @test m.metric === :diagonal && m.metric_usable == m.metric_applied == d8
+            @test all(m.metric_valid) && all(>(0), m.frame_sd) && all(isfinite, m.inverse_mass)
             # no first stage; the warm-up seeds are a cold call's with the same RNGs
             @test c.first_stage === nothing && c.seeds.first_stage === nothing && c.seeds.warmup == cold.seeds.warmup
             # the caller's gradients cost the route nothing; the starts' evaluations are the online run's
@@ -198,6 +201,7 @@ end
             @test c.checks == expected_checks(rows, c.settings)
             @test 1 <= c.checks.first_ess <= c.checks.n
             @test Int(s0.phase) == 2 && s0.control == c.chart.control
+            @test s0.inverse_mass == s.inverse_mass == m.inverse_mass && s.metric_applied == d8
             @test findall(s.counted) == c.completed_chain_indices && s.cut == c.cut
             @test all(r -> r.posterior_position == reduce(hcat, X[r.chain_index][1:s.cut]), out.results)
             # without `GD` the route evaluates the target's gradients at the draws, one a draw: the same run
@@ -222,6 +226,18 @@ end
             c = e.outcome.completion
             @test c.stop_reason === :stopped && !c.quorum_met && c.checks == expected_checks(rows, settings)
             @test c.n_samples > 0 && c.cut == s.cut
+            @test c.chart.draws.metric_applied == d8 && c.chart.draws.inverse_mass == s.inverse_mass
+            @test c.initialization_gradient_calls == 0 && c.lockstep_gradient_calls ==
+                  c.online_lockstep_gradient_calls + c.result_gradient_calls
+            # Explicit unit replay and an immediate timeout: no searches or transitions.
+            stopped = refusal(() -> complete(copy.(rngs), t8; adaptation = :chart,
+                              draws = (; D, GD, metric = :unit), settings, stop_requested = () -> true))
+            @test stopped isa WarmupHMC.CompletionQuorumError
+            unit = stopped.outcome.completion
+            @test unit.stop_reason === :stopped && unit.chart.source === :draws
+            @test unit.chart.draws.metric === :unit && unit.chart.draws.metric_applied == 0
+            @test unit.chart.draws.inverse_mass == ones(d8) && unit.chart.draws.frame_sd === nothing
+            @test unit.lockstep_gradient_calls == n8 && unit.result_gradient_calls == 0
             @test all(r -> r.posterior_position == reduce(hcat, X[r.chain_index][1:s.cut]), e.outcome.results)
         end
 
@@ -273,6 +289,8 @@ end
             @test phases == [:preparing_draws, :building_entries, :starting, :learning, :stream, :results]
             c = out.completion
             @test c.chart.source === :cold_fallback && c.chart.draws.used == 0 && c.chart.draws.control[1] == 0
+            @test c.chart.draws.metric_applied == c.chart.draws.metric_usable == 0
+            @test c.chart.draws.inverse_mass == ones(d8) && !any(c.chart.draws.metric_valid)
             @test c.quorum_met && c.chart.learned            # the warm-up learned a chart from the draws' starts
             @test c.first_stage === nothing && c.initialization_gradient_calls == 0
         end
@@ -310,6 +328,7 @@ end
             for (kw, needle) in (((; init = pool8, draws = (; D)), "`init` and `draws`"),
                                  ((; draws = (; D), first_stage = (; seconds = 1.0)), "`first_stage`"),
                                  ((; draws = (; D, logw = zeros(40))), "no `logw`"),
+                                 ((; draws = (; D, metric = :unknown)), "metric"),
                                  ((; draws = (; D, weights = 1)), "not `weights`"),
                                  ((; draws = (; GD = D)), "needs `D`"),
                                  ((; draws = D), "NamedTuple"),

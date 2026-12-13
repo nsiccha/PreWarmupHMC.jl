@@ -121,11 +121,11 @@ bookkeeping of `steps` (`online_step_methods`), all run natively. `L` is the con
 function online_native_bindings(t::Target, nuts, chart, steps; vg_model, frame, L::Integer)
     trace(res) = Tuple(res[k] for k in SEGMENT_TRACE)
     variates(seed, first, n, dim, D) = nuts_variates(seed, first, n, dim, D)
-    # the model's own coordinates take a control of zeros, a chart's frame the chart's control (`fc.control`)
+    # Both segments use the supplied inverse metric. Model coordinates take a zero control, a chart its own.
     segment_model(v, r, f, g, step, inverse_mass, adaptation, fc, n, D, threshold) =
-        trace(segment_tapes(nuts, v, r, f, g, step, zeros(L), n))
+        trace(segment_tapes(nuts, v, r, f, g, step, zeros(L), n; inverse_mass))
     segment_frame(v, r, f, g, step, inverse_mass, adaptation, fc, n, D, threshold) =
-        trace(segment_tapes(nuts, v, r, f, g, step, fc.control, n))
+        trace(segment_tapes(nuts, v, r, f, g, step, fc.control, n; inverse_mass))
     search = online_native_search(t, frame, L)
     search_model(p, r, inverse_mass, fc, settings, e, threshold, rounds, most, least, floor) =
         search(p, r, inverse_mass, zeros(L), settings, e, threshold, rounds, most, least, floor)
@@ -194,7 +194,9 @@ struct OnlineEntries
 end
 
 # The entries' lazily built parts by the property that reads them: `(kind, part)`.
-const ENTRY_KINDS = (:start, :carried, :draws, :frame, :weigh, :result, :step)
+const DRAW_OUTPUTS = (:control, :X0, :numbers, :used)
+const SCALED_DRAW_OUTPUTS = (DRAW_OUTPUTS..., :inverse_mass, :frame_sd, :metric_valid, :metric_usable)
+const ENTRY_KINDS = (:start, :carried, :draws, :scaled_draws, :frame, :weigh, :result, :step)
 const ENTRY_PARTS = merge(
     NamedTuple{ENTRY_KINDS}(map(k -> (k, :compiled), ENTRY_KINDS)),
     NamedTuple{map(k -> Symbol(k, :_prepared), ENTRY_KINDS)}(map(k -> (k, :prepared), ENTRY_KINDS)),
@@ -241,7 +243,8 @@ function online_state_exemplar(d, C, J, p, N, F, L, K)
        settled_pooled = z,
        start = i, PR = M, PF = z, PG = M, Pacc = z, Pn = i, Pdiv = b, ended_round = i, kept = i, kept_divergent = i, records = 0,
        first_batch = true, rounds = 0, pool_round = 0, counted = b, cut = 0, status = 0, KS = zeros(d, K * C),
-       kstored = i, kstride = 1, look_mark = 0.0, ess_bulk = NaN, ess_tail = NaN, rhat = NaN, stopped = false)
+       kstored = i, kstride = 1, look_mark = 0.0, ess_bulk = NaN, ess_tail = NaN, rhat = NaN, stopped = false,
+       inverse_mass = ones(d), metric_applied = 0)
 end
 
 # An exemplar of the reports (`ONLINE_REPORTS`), for `d` coordinates and a kept draws' buffer of `B`.
@@ -282,7 +285,7 @@ end
 # `:carried`, `:draws`, `:frame`, `:result`, `:step`) or `:groups` for the group, absorb and coordinate entries'. Only
 # that kind's are made, since some are as large as the window or the chains' store.
 function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol)
-    kind in (:start, :carried, :draws, :frame, :result, :step, :groups) || throw(ArgumentError("no entry $kind"))
+    kind in (:start, :carried, :draws, :scaled_draws, :frame, :result, :step, :groups) || throw(ArgumentError("no entry $kind"))
     v = zeros(d)
     tapes(k, depth) = (zeros(d, k), fill(false, depth, k), zeros((1 << depth) - 1, k), zeros(depth, k))
     seg(k) = (zeros(d, k), zeros(d, k), zeros(k), zeros(k), zeros(Int, k), zeros(Int, k), fill(false, k))
@@ -296,11 +299,19 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol)
                                       (; carried_control = zeros(L), carried_log_step = zeros(C), valid = false,
                                          cfc = fc, XT = zeros(C, d), csits = false, GXT = zeros(C, d),
                                          cinto = frame(C), cand_R = zeros(d, C), cand_F = zeros(C),
-                                         cand_G = zeros(d, C)))
+                                         cand_G = zeros(d, C), saved_mass = v, saved_valid = fill(false, d),
+                                         metric = (v, 0)))
     # a chart from carried draws: the window's `N` rows as the exemplar's number of draws
-    kind === :draws && return (; D = zeros(d, N), GD = zeros(d, N), logw = zeros(N), ndraws = 0, w = zeros(N),
-                                 used = 0, X0 = zeros(d, C), control = zeros(L), numbers = zeros(7), previous = fc,
-                                 DX = zeros(N, d), DG = zeros(N, d), fit = refitted)
+    if kind in (:draws, :scaled_draws)
+        fit = (; D = zeros(d, N), GD = zeros(d, N), logw = zeros(N), ndraws = 0, w = zeros(N),
+                 used = 0, X0 = zeros(d, C), control = zeros(L), numbers = zeros(7), previous = fc,
+                 DX = zeros(N, d), DG = zeros(N, d), fit = refitted)
+        kind === :draws && return fit
+        valid = fill(false, d)
+        return merge(fit, (; dim = d, inverse_mass = v, frame_sd = v, metric_valid = valid, metric_usable = 0,
+                            anchor = 1, live = zeros(N, d), fc, holds = false, zero_lp = zeros(N), into = frame(N),
+                            scales = (v, v, valid)))
+    end
     # draws in a chart's frame: the window's `N` rows
     kind === :frame && return (; D = zeros(d, N), control = zeros(L), fc, DT = zeros(N, d), holds = false,
                                  R = zeros(d, N), zero_gradients = zeros(N, d), zero_lp = zeros(N), into = frame(N))
@@ -310,7 +321,7 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol)
                                   carried = 0, got = (zeros(d, N), zeros(N), zeros(N), 0, 0, 0, 0.0),
                                   X_next = zeros(d, N), lw_next = zeros(N), lp_next = zeros(N), n_next = 0, fresh = 0,
                                   fresh_wanted = 0, ess_next = 0.0)
-    step = (; inverse_mass = v, adaptation = online_fixed_adaptation(1.0),
+    step = (; adaptation = online_fixed_adaptation(1.0),
         # search!
         dim = 0, C = 0, charted = false, fc, single_count = 0, no_depth = 0, longest = 0, e = 0.0, seed_c = Int64(0),
         first_c = 0, normals = tapes(1, 0), new_next_t = 0, p0 = v, r0 = v, search_rounds = 0, search_max = 0.0,
@@ -477,10 +488,11 @@ function build_entry_part(E::OnlineEntries, kind::Symbol, ::Val{:inputs})
     (; d, C, N, L, K, F, buffer, effects, shared, form, default_control, data) = q
     kind === :start ? (; X0 = zeros(d, C), rows = N, default_control, effects, shared, form, flat_segments = F,
                         trace_length = length(ONLINE_TRACE_FIELDS), buffer, capacity = K, data) :
-    kind === :carried ? (; X0 = zeros(d, C), control = zeros(L), log_step = zeros(C), rows = N, default_control,
+    kind === :carried ? (; X0 = zeros(d, C), control = zeros(L), log_step = zeros(C), saved_mass = ones(d),
+                          saved_valid = fill(false, d), rows = N, default_control,
                           effects, shared, form, flat_segments = F, trace_length = length(ONLINE_TRACE_FIELDS), buffer,
                           capacity = K, data) :
-    kind === :draws ? (; D = zeros(d, N), GD = zeros(d, N), logw = zeros(N), ndraws = N, chains = C, default_control,
+    kind in (:draws, :scaled_draws) ? (; D = zeros(d, N), GD = zeros(d, N), logw = zeros(N), ndraws = N, chains = C, default_control,
                         effects, shared, form, q.min_rows, levels = q.levels, data) :
     kind === :frame ? (; D = zeros(d, N), control = zeros(L), effects, shared, form, data) :
     kind === :weigh ? weigh_inputs_of(d, N, q.ess) :
@@ -532,7 +544,10 @@ function build_entry_part(E::OnlineEntries, kind::Symbol, ::Val{:compiled})
                                                  hints, outputs = state) :
     kind === :draws ? compile_state_transition(online_draws_phase, online_draws_fit!, inputs;
                                                bindings = (; refit = entry_part(E, :refit, :binding).refit), hints,
-                                               outputs = (:control, :X0, :numbers, :used)) :
+                                               outputs = DRAW_OUTPUTS) :
+    kind === :scaled_draws ? compile_state_transition(online_draws_phase, online_scaled_draws_fit!, inputs;
+                              bindings = (; refit = entry_part(E, :refit, :binding).refit, frame_bindings(E)...),
+                              hints, outputs = SCALED_DRAW_OUTPUTS) :
     kind === :frame ? compile_state_transition(online_frame_phase, online_frame_map!, inputs;
                                                bindings = frame_bindings(E),
                                                hints, outputs = (:R, :holds)) :
@@ -627,6 +642,17 @@ chains into the carried frame without extra model gradients, and returns a `phas
 function PreWarmupHMC.carried_start(E::OnlineEntries, X0::AbstractMatrix, control::AbstractVector,
                                     log_step::AbstractVector = fill(NaN, E.chains);
                                     data::NamedTuple = E.carried_inputs.data)
+    start_with_metric(E, X0, control, log_step, E.carried_inputs.saved_mass, E.carried_inputs.saved_valid, data)
+end
+
+function PreWarmupHMC.carried_start(E::OnlineEntries, fit::NamedTuple, log_step = fill(NaN, E.chains);
+                                    data::NamedTuple = E.carried_inputs.data)
+    haskey(fit, :inverse_mass) || return PreWarmupHMC.carried_start(E, fit.X0, fit.control, log_step; data)
+    steps = log_step isa Real ? fill(Float64(log_step), E.chains) : log_step
+    start_with_metric(E, fit.X0, fit.control, steps, fit.inverse_mass, fit.metric_valid, data)
+end
+
+function start_with_metric(E, X0, control, log_step, saved_mass, saved_valid, data)
     E.carried_prepared === nothing && throw(ArgumentError(
         "these entries were built with `prepare = false` (for emission only); rebuild with `prepare = true` to run natively"))
     # The emitted entry starts cold from a control of another length; natively its prepared shape cannot take one.
@@ -635,8 +661,10 @@ function PreWarmupHMC.carried_start(E::OnlineEntries, X0::AbstractMatrix, contro
         "a carried control of $(length(control)) numbers, but these entries' chart takes $L: a chart for a model of " *
         "another dimension does not fit this one. Fit this model's chart from the carried draws (`draws_start`), or " *
         "pass `nothing` to start cold"))
+    length(saved_mass) == length(saved_valid) == size(E.carried_inputs.X0, 1) ||
+        throw(DimensionMismatch("the saved metric must have one mass and one validity flag per coordinate"))
     outputs_of(transition!(E.carried_prepared; X0 = collect(Float64, X0), control = collect(Float64, control),
-                           log_step = collect(Float64, log_step), data),
+                           log_step = collect(Float64, log_step), saved_mass, saved_valid, data),
                (ONLINE_STATE..., ONLINE_REPORTS...))
 end
 PreWarmupHMC.carried_start(E::OnlineEntries, X0::AbstractMatrix, control::AbstractVector, log_step::Real;
@@ -656,8 +684,10 @@ PreWarmupHMC.carried_start(E::OnlineEntries, X0::AbstractMatrix, ::Nothing, log_
 
 function PreWarmupHMC.draws_chart(E::OnlineEntries, D::AbstractMatrix, GD::AbstractMatrix,
                                   logw::AbstractVector = zeros(size(D, 2));
-                                  data::NamedTuple = E.draws_inputs.data)
-    E.draws_prepared === nothing && throw(ArgumentError(
+                                  metric = :unit, data::NamedTuple = E.draws_inputs.data)
+    diagonal = PreWarmupHMC.draws_metric(metric) === :diagonal
+    prepared = diagonal ? E.scaled_draws_prepared : E.draws_prepared
+    prepared === nothing && throw(ArgumentError(
         "these entries were built with `prepare = false` (for emission only); rebuild with `prepare = true` to run natively"))
     size(GD) == size(D) || throw(DimensionMismatch("the gradients GD are $(size(GD)), the draws D $(size(D))"))
     length(logw) == size(D, 2) || throw(DimensionMismatch("$(length(logw)) log weights for $(size(D, 2)) draws"))
@@ -671,8 +701,8 @@ function PreWarmupHMC.draws_chart(E::OnlineEntries, D::AbstractMatrix, GD::Abstr
     Dp[:, 1:M] .= D
     GDp[:, 1:M] .= GD
     lw[1:M] .= logw
-    outputs_of(transition!(E.draws_prepared; D = Dp, GD = GDp, logw = lw, ndraws = M, data),
-               (:control, :X0, :numbers, :used))
+    outputs_of(transition!(prepared; D = Dp, GD = GDp, logw = lw, ndraws = M, data),
+               diagonal ? SCALED_DRAW_OUTPUTS : DRAW_OUTPUTS)
 end
 
 function PreWarmupHMC.daily_weigh(E::Union{OnlineEntries,NamedTuple}, X::AbstractMatrix, lw0::AbstractVector,
@@ -737,9 +767,9 @@ end
 
 function PreWarmupHMC.draws_start(E::OnlineEntries, D::AbstractMatrix, GD::AbstractMatrix,
                                   logw::AbstractVector = zeros(size(D, 2));
-                                  log_step = fill(NaN, E.chains), data::NamedTuple = E.draws_inputs.data)
-    fit = PreWarmupHMC.draws_chart(E, D, GD, logw; data)
-    PreWarmupHMC.carried_start(E, fit.X0, fit.control, log_step; data)
+                                  metric = :diagonal, log_step = fill(NaN, E.chains), data::NamedTuple = E.draws_inputs.data)
+    fit = PreWarmupHMC.draws_chart(E, D, GD, logw; metric, data)
+    PreWarmupHMC.carried_start(E, fit, log_step; data)
 end
 
 function PreWarmupHMC.frame_draws(E::OnlineEntries, control::AbstractVector, D::AbstractMatrix;

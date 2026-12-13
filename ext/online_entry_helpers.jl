@@ -205,6 +205,77 @@ end
     B
 end
 
+# Centre around a live observation before summing. A constant coordinate then has exactly zero variance
+# even with fractional weights. A discarded row can contain NaNs.
+@traceable function online_diagonal_moments(x, w, W, anchor)
+    delta = ifelse.(w .> 0.0, x .- x[anchor], 0.0)
+    shift = sum(w .* delta) / W
+    spread = sum(w .* (delta .- shift) .^ 2) / W
+    (x[anchor] + shift, spread)
+end
+
+@traceable function online_live_anchor(w)
+    anchor = 1
+    for i in 1:length(w)
+        anchor = ifelse(w[i] > 0.0, i, anchor)
+    end
+    anchor
+end
+
+# The family's round-trip check and map visit every row. Use a genuine draw in the unused
+# slots so even a model whose origin is out of bounds only sees live points. Keep their weights zero.
+@traceable function online_live_rows(X, w, anchor)
+    rows = copy(X)
+    for i in 1:length(w)
+        if w[i] == 0.0
+            for k in 1:size(X, 2)
+                rows[i, k] = X[anchor, k]
+            end
+        end
+    end
+    rows
+end
+
+# With normalized weights p, sum(p^2) = 1/n_eff. The sample variance divides the
+# weighted second central moment by 1 - 1/n_eff. Shrink that estimate towards one
+# by one degree of freedom: (1 - 1/n_eff) * sample_variance + 1/n_eff.
+@traceable function online_frame_metric(R, w, anchor)
+    d = size(R, 2)
+    sd = fill(NaN, d)
+    valid = fill(false, d)
+    mass = ones(d)
+    W = sum(w)
+    if W > 0.0
+        ridge = sum(w .* w) / (W * W)
+        if ridge < 1.0
+            for k in 1:d
+                moments = online_diagonal_moments(R[:, k], w, W, anchor)
+                variance = moments[2] / (1.0 - ridge)
+                sd[k] = sqrt(variance)
+                ok = (variance > 0.0) & isfinite(variance)
+                valid[k] = ok
+                mass[k] = ifelse(ok, moments[2] + ridge, 1.0)
+            end
+        end
+    end
+    (mass, sd, valid)
+end
+
+# A host may supply the carried entry's inputs independently of the saved-draw fit.
+@traceable function online_carried_metric(saved_mass, saved_valid, dim)
+    mass = ones(dim)
+    applied = 0
+    if (length(saved_mass) == dim) & (length(saved_valid) == dim)
+        for k in 1:dim
+            if saved_valid[k] & (saved_mass[k] > 0.0) & isfinite(saved_mass[k])
+                mass[k] = saved_mass[k]
+                applied = applied + 1
+            end
+        end
+    end
+    (mass, applied)
+end
+
 # The draws the chains start from: systematic resampling on the weights `w` at the midpoints `(k - 1/2) / chains` of
 # their total, chain `k` taking the first draw whose running weight reaches its point. Equal weights give draws evenly
 # spaced over their order (yesterday's chains one after another: each chain's start from a different stretch). Without

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.29
+
+- **Saved-draw starts now fit a fixed diagonal inverse mass in the chart's frame.** Seeded trajectories can
+  change. For the previous behavior pass `metric = :unit` to `draws_start` or inside `draws` for chart completion.
+  Bare carried charts and cold starts still use unit mass.
+- **Inspect the fit** with `draws_chart(...; metric = :diagonal)` and pass it to `carried_start(entries, fit)`.
+  Chart-only scoring remains the default for `draws_chart`. The fitted scales require no extra model evaluations.
+- **Regenerate emitted entries and start a fresh state.** The new `scaled_draws` entry returns the metric.
+  The carried entry takes `saved_mass` and `saved_valid`. State now includes `inverse_mass` and `metric_applied`.
+
 ## 0.1.28
 
 - **The resumable state counts kept divergences** in `n_kept_divergent` and per chain in `kept_divergent`.

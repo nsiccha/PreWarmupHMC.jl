@@ -183,6 +183,19 @@ for a diagonal metric on the same draws. Both are `Inf` when there are no more d
 covariance is then singular; `PreWarmupHMC.draws_condition(R[rows, :])` scores fewer coordinates at a time, such as one
 cell's.
 
+To measure the scale left in each coordinate, even with fewer draws than coordinates, use
+
+```julia
+fit = PreWarmupHMC.draws_chart(entries, D, GD; metric = :diagonal)
+state = PreWarmupHMC.carried_start(entries, fit)
+```
+
+`fit.frame_sd` gives sample standard deviations in the fitted frame. Each positive finite variance contributes
+to `fit.metric_usable`. For `n` equally weighted draws, its diagonal inverse mass is
+`((n - 1) * variance + 1) / n`. Invalid coordinates keep one and have `fit.metric_valid[i] == false`.
+`state.metric_applied` counts corrections actually installed. The chart and `state.inverse_mass` stay fixed
+from step-size search through sampling. Passing only `fit.X0` and `fit.control` drops the correction.
+
 With a native target, `entries = PreWarmupHMC.online_entries(t; chains, rows)` defers setup until first use.
 Fitting and mapping saved draws prepare only the refit, map and validity check. Use the same `entries` to sample
 later. The first step, grouped run or explicit read of `entries.bindings` prepares the sampler. When timing scoring,
@@ -240,9 +253,13 @@ To start from an existing fit instead, pass its draws (one a column) and, if you
 completion.chart.source      # :draws, or :cold_fallback when the fitted chart does not hold the starts
 ```
 
-No first stage runs: the chart is fitted from the draws, the chains start at draws resampled evenly from them, and
-only their step sizes adapt. When the draws give no chart, or the chart does not hold the starts, the chains start
-cold from the draws and learn a chart in warm-up, with a warning.
+The sampler skips the first stage, fits the chart and diagonal from the draws, resamples starts evenly and
+adapts only step sizes. `completion.chart.draws` reports `frame_sd`, `metric_valid`, `metric_usable`,
+`metric_applied` and the installed `inverse_mass`. If fitting fails or the chart cannot hold the starts, the
+sampler warns, discards the correction and learns a chart from those starts during warm-up.
+
+Both this route and `PreWarmupHMC.draws_start` default to `metric = :diagonal`. Seeded trajectories can change.
+For the previous behavior pass `draws = (; D, GD, metric = :unit)` or use `draws_start(entries, D, GD; metric = :unit)`.
 
 ### Watching chart completion (0.1.24)
 

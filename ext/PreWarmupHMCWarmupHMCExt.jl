@@ -60,9 +60,9 @@ const FIRST_STAGE_KEYS = (:seconds, :max_steps, :states, :rounds)
 # What `draws` holds: the draws `D` (one a column, in the target's coordinates), the gradients `GD` at them (evaluated
 # by the route when left out) and the chains' `log_step` (a number or one a chain; NaN searches a chain's step size in
 # the fitted chart). The route weighs every draw equally.
-const DRAWS_KEYS = (:D, :GD, :log_step)
+const DRAWS_KEYS = (:D, :GD, :log_step, :metric)
 
-# The carried draws checked before any RNG is read: `(; D, GD, log_step)`, `GD` `nothing` when the route evaluates it.
+# The carried draws checked before any RNG is read: `(; D, GD, log_step, metric)`, `GD` `nothing` when the route evaluates it.
 function draws_checked(draws::NamedTuple, init, first_stage, d, n, rows)
     init === missing || throw(ArgumentError(
         "`init` and `draws` are two starts: with `draws` the chains start at the draws and no first stage runs; pass " *
@@ -90,10 +90,11 @@ function draws_checked(draws::NamedTuple, init, first_stage, d, n, rows)
     log_step = log_step isa Real ? fill(Float64(log_step), n) :
                log_step isa AbstractVector{<:Real} && length(log_step) == n ? collect(Float64, log_step) :
                throw(ArgumentError("`draws.log_step` must be a number or one a chain ($n)"))
-    (; D = collect(Float64, D), GD = GD === nothing ? nothing : collect(Float64, GD), log_step)
+    metric = PreWarmupHMC.draws_metric(get(draws, :metric, :diagonal))
+    (; D = collect(Float64, D), GD = GD === nothing ? nothing : collect(Float64, GD), log_step, metric)
 end
 draws_checked(draws, init, first_stage, d, n, rows) =
-    throw(ArgumentError("`draws` must be a NamedTuple `(; D, GD, log_step)`; `D` alone will do"))
+    throw(ArgumentError("`draws` must be a NamedTuple `(; D, GD, log_step, metric)`; `D` alone will do"))
 
 # The target's gradients at the draws, one evaluation a draw: NaN where the log density is not finite, so that the
 # chart's fit leaves that draw out.
@@ -255,11 +256,13 @@ function run_chart(p, rngs::AbstractVector, t::Target; init = missing, draws = n
         phase!(p, :starting, "Fitting the chart and starting chains from saved draws")
         # `draws_start`, in its two steps so the fit's numbers are reported: the chart from the draws, then the chains
         # started at the draws in that chart, or cold from them when it does not hold them (`carried_start`).
-        fit = PreWarmupHMC.draws_chart(E, carried.D, GD)
-        s = PreWarmupHMC.carried_start(E, fit.X0, fit.control, carried.log_step)
+        fit = PreWarmupHMC.draws_chart(E, carried.D, GD; carried.metric)
+        s = PreWarmupHMC.carried_start(E, fit, carried.log_step)
         source = Int(s.phase) == 2 && Bool(s.learned) ? :draws : :cold_fallback
         fitted = (; n_draws = size(carried.D, 2), used = Int(fit.used), numbers = copy(fit.numbers),
-                  control = copy(fit.control))
+                  control = copy(fit.control), carried.metric, frame_sd = get(fit, :frame_sd, nothing),
+                  metric_valid = get(fit, :metric_valid, nothing), metric_usable = get(fit, :metric_usable, 0),
+                  metric_applied = s.metric_applied, inverse_mass = copy(s.inverse_mass))
         source === :cold_fallback && @warn "completion_warmup_mcmc(...; adaptation = :chart, draws): " *
             (iszero(fit.control[1]) ?
              "the $(fitted.n_draws) draws gave no chart ($(fitted.used) had a finite position and gradient)" :

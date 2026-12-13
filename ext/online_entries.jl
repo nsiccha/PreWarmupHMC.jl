@@ -45,7 +45,8 @@ const ONLINE_STATE = (:phase, :R, :F, :G, :X, :LP, :GX, :log_step, :next_t, :con
     :own_steps, :own_metric_since, :own_step_since, :own_start, :completed, :own_step, :anchor, :pool_settled,
     :warming, :pool_change, :pool_error, :settled_pooled, :start, :PR, :PF, :PG, :Pacc, :Pn, :Pdiv, :ended_round, :kept,
     :kept_divergent, :records,
-    :first_batch, :rounds, :pool_round, :counted, :cut, :status, :KS, :kstored, :kstride, :look_mark, :ess_bulk, :ess_tail, :rhat, :stopped)
+    :first_batch, :rounds, :pool_round, :counted, :cut, :status, :KS, :kstored, :kstride, :look_mark, :ess_bulk, :ess_tail, :rhat, :stopped,
+    :inverse_mass, :metric_applied)
 
 # The state's end of the stream (online_ess.jl): `KS` holds up to `capacity` kept draws a chain (model coordinates,
 # chain c's in columns `(c - 1) capacity + 1 ..`), `kstored` how many of each chain's it holds, `kstride` which of them
@@ -190,6 +191,8 @@ end
     ess_tail = online_nan(0.0)
     rhat = online_nan(0.0)
     stopped = false
+    inverse_mass = online_fill(dim, 1.0)
+    metric_applied = 0
     look_row = online_nan_fill(8)
     return phase, R, F, G, X, LP, GX, log_step, next_t, control, next_control, WX, WGX, WS, WLP, wnext, wfilled,
            lp_now, learning_reference, in_since, ring, losses, mark, since, learned, transitions, segments, learned_at, n_nuts, n_first_step,
@@ -197,7 +200,8 @@ end
            inverse_step, pool_log_step, step_lag, step_since, own_reports, own_steps, own_metric_since, own_step_since,
            own_start, completed, own_step, anchor, pool_settled, warming, pool_change, pool_error, settled_pooled, start, PR, PF, PG,
            Pacc, Pn, Pdiv, ended_round, kept, kept_divergent, records, first_batch, rounds, pool_round, counted, cut, status, KS,
-           kstored, kstride, look_mark, ess_bulk, ess_tail, rhat, stopped, finished, progress, learning, trace,
+           kstored, kstride, look_mark, ess_bulk, ess_tail, rhat, stopped, inverse_mass, metric_applied,
+           finished, progress, learning, trace,
            kept_count, kept_X, kept_chain, kept_round, kept_acc, kept_steps, kept_div, look_row
 end
 
@@ -206,7 +210,7 @@ end
 # non-sitting chart falls back cleanly to the cold `phase = 0` state. So does a `control` whose length is not the
 # family's (yesterday's chart for a model of another dimension): it is never read, so a target that takes
 # arrays of any length (C++, wasm) cannot read past its end.
-@kernel online_carried_phase(X0, control, log_step) = begin
+@kernel online_carried_phase(X0, control, log_step, saved_mass, saved_valid) = begin
     chains = size(X0, 2)
 end
 
@@ -215,6 +219,8 @@ end
     starts = s.X0
     carried_control = s.control
     carried_log_step = s.log_step
+    saved_mass = s.saved_mass
+    saved_valid = s.saved_valid
     C = size(starts, 2)
     # one step size a chain, refused otherwise, as the step entry refuses the state
     chains_checked = online_same_chains(C, length(carried_log_step))
@@ -237,6 +243,8 @@ end
     phase = 0
     learned = false
     learning = 0.0
+    inverse_mass = online_fill(dim, 1.0)
+    metric_applied = 0
     # `sits` also says whether the control holds a chart at all (non-zero flag, finite numbers, the family's checks)
     valid = online_frame_finite(X, LP, GX) & (length(carried_control) == length(default_control))
     if valid
@@ -255,6 +263,9 @@ end
                 F = online_copy(cand_F)
                 G = online_copy(cand_G)
                 log_step = online_copy(carried_log_step)
+                metric = online_carried_metric(saved_mass, saved_valid, dim)
+                inverse_mass = online_copy(metric[1])
+                metric_applied = metric[2] + 0
                 phase = 2
                 learned = true
                 learning = 1.0
@@ -349,7 +360,8 @@ end
            inverse_step, pool_log_step, step_lag, step_since, own_reports, own_steps, own_metric_since, own_step_since,
            own_start, completed, own_step, anchor, pool_settled, warming, pool_change, pool_error, settled_pooled, start, PR, PF, PG,
            Pacc, Pn, Pdiv, ended_round, kept, kept_divergent, records, first_batch, rounds, pool_round, counted, cut, status, KS,
-           kstored, kstride, look_mark, ess_bulk, ess_tail, rhat, stopped, finished, progress, learning, trace,
+           kstored, kstride, look_mark, ess_bulk, ess_tail, rhat, stopped, inverse_mass, metric_applied,
+           finished, progress, learning, trace,
            kept_count, kept_X, kept_chain, kept_round, kept_acc, kept_steps, kept_div, look_row
 end
 
@@ -368,7 +380,8 @@ end
     draws = size(D, 2)
 end
 
-@kernel online_draws_fit!(s, chains, default_control, effects, shared, form, min_rows, levels, data) = begin
+# Both entries use one fit. Keep chart-only scoring independent of the map bindings.
+const DRAWS_FIT = quote
     D = s.D
     GD = s.GD
     logw = s.logw
@@ -378,15 +391,43 @@ end
     X0 = online_draws_pick(D, w, chains, ndraws)
     control = online_zeros(length(default_control))
     numbers = online_nan_fill(7)
+    DX = online_draws_rows(D, w)
+    DG = online_draws_rows(GD, w)
     if used >= min_rows
         previous = online_frame_control(default_control, effects, shared, form, data)
-        DX = online_draws_rows(D, w)
-        DG = online_draws_rows(GD, w)
         fit = refit(DX, DG, w, levels, previous)
         control = online_copy(fit[1])
         numbers = online_copy(fit[2])
     end
+end
+
+@eval @kernel online_draws_fit!(s, chains, default_control, effects, shared, form, min_rows, levels, data) = begin
+    $(DRAWS_FIT.args...)
     return control, X0, numbers, used
+end
+
+@eval @kernel online_scaled_draws_fit!(s, chains, default_control, effects, shared, form, min_rows, levels, data) = begin
+    $(DRAWS_FIT.args...)
+    dim = size(D, 1)
+    inverse_mass = online_fill(dim, 1.0)
+    frame_sd = online_nan_fill(dim)
+    metric_valid = online_bools(dim, false)
+    if used >= min_rows
+        anchor = online_live_anchor(w)
+        live = online_live_rows(DX, w, anchor)
+        fc = online_frame_control(control, effects, shared, form, data)
+        holds = sits(live, fc)
+        if holds
+            zero_lp = online_zeros(length(w))
+            into = frame_rows(live, DG, zero_lp, fc)
+            scales = online_frame_metric(into[1], w, anchor)
+            inverse_mass = online_copy(scales[1])
+            frame_sd = online_copy(scales[2])
+            metric_valid = online_copy(scales[3])
+        end
+    end
+    metric_usable = online_count(metric_valid)
+    return control, X0, numbers, used, inverse_mass, frame_sd, metric_valid, metric_usable
 end
 
 # Draws in a chart's frame (`frame`): the draws `D` (one a column, model coordinates; the learning window's `rows`
@@ -456,7 +497,7 @@ const GROUP_OUT = (:NX, :NGX, :NLP, :acceptance, :steps_taken, :seg_div, :r_roun
     :g_G, :g_round, :g_acc, :g_steps, :g_div, :g_n, :w_div, :ran)
 # What a group reads besides: the fixed inputs it uses, its chains (`mine`) and the last barrier's values.
 const GROUP_FIXED = (:seeds, :n_seg, :max_depth, :effects, :shared, :form, :target, :growth, :own_gain,
-    :rounds_per_batch, :data, :mine, :phase, :control, :warming, :own_step, :rounds, :log_step)
+    :rounds_per_batch, :data, :mine, :phase, :control, :inverse_mass, :warming, :own_step, :rounds, :log_step)
 const GROUP_BINDINGS = (:variates, :segment_model, :segment_frame, :model_rows)
 
 # Each point's parameters, in order.
@@ -493,15 +534,14 @@ end
 online_statements(blocks...) =
     Any[s for b in blocks for s in (b isa Expr && b.head === :block ? b.args : Any[b])]
 
-# The segment's metric and its step-size rule's state: the unit metric, and a step size that stays as handed.
+# Search and every segment read the same fixed inverse_mass from the state.
 const STEP_PRELUDE = quote
-    inverse_mass = online_fill(size(R, 1), 1.0)
     adaptation = online_fixed_adaptation(1.0)
 end
 
 # Stan's first-step heuristic (`first_step_size`) for the chains `todo`, from each chain's current step size:
 # ReactiveKernelMethods' step-size search with `rule = :prewarmuphmc` (`search_model`, `search_frame`), one chain a
-# call, on the unit metric with acceptance threshold `target` and the rule's own bounds (220 rounds, 1e6, 1e-250,
+# call, on the active metric with acceptance threshold `target` and the rule's own bounds (220 rounds, 1e6, 1e-250,
 # the floor 1e-290). Each searched chain reads the standard normals of its next number. Every chain's log step
 # size goes through `log(max(step, 1e-290))`. The gradients counted: two per chain, then one per
 # chain in every round while any chain moves.
