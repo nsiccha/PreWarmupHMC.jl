@@ -13,8 +13,8 @@ const MAPS_OUTPUTS = (; model_rows = (:X, :GX, :LP), frame_rows = (:R, :F, :G), 
 """
     OnlineMapMethods
 
-The chart's maps on many points (online_maps.jl) as methods for one target: `methods` compiled for four points (their
-resolved kernels take any number, for the closed bindings), and `prepared` the natively prepared methods by kind and
+The chart's maps on many points (online_maps.jl) as methods for one target: `methods` compiled for four points for
+closed bindings only (their resolved kernels take any number), and `prepared` the native methods by kind and
 number of points, compiled on first use (a natively prepared method takes inputs of its prototypes' sizes, its
 `data` excepted).
 """
@@ -111,14 +111,14 @@ outputs_of(out, name::Symbol) = (v = getproperty(out, name); v isa AbstractArray
 tuple_of(out, names::Tuple) = Tuple(outputs_of(out, names))
 
 """
-    online_native_bindings(t, nuts, chart, steps; frame, L) -> NamedTuple
+    online_native_bindings(t, nuts, chart, steps; vg_model, frame, L) -> NamedTuple
 
 The entries' bindings for a target given as Julia functions: the NUTS segment of `nuts` (a `SegmentOnlineNUTS`, the
-transition the plain loop takes with `OnlineSeeds`), ReactiveKernelMethods' step-size search, the frame density
-`frame` (`online_frame_function` of the chart family), the chart's bindings `chart` (`online_chart_bindings`) and the
+transition the plain loop takes with `OnlineSeeds`), ReactiveKernelMethods' step-size search, the model and frame
+densities (`vg_model`, `frame`), the chart's bindings `chart` (`online_chart_bindings`) and the
 bookkeeping of `steps` (`online_step_methods`), all run natively. `L` is the control's length.
 """
-function online_native_bindings(t::Target, nuts, chart, steps; frame, L::Integer)
+function online_native_bindings(t::Target, nuts, chart, steps; vg_model, frame, L::Integer)
     trace(res) = Tuple(res[k] for k in SEGMENT_TRACE)
     variates(seed, first, n, dim, D) = nuts_variates(seed, first, n, dim, D)
     # the model's own coordinates take a control of zeros, a chart's frame the chart's control (`fc.control`)
@@ -131,7 +131,6 @@ function online_native_bindings(t::Target, nuts, chart, steps; frame, L::Integer
         search(p, r, inverse_mass, zeros(L), settings, e, threshold, rounds, most, least, floor)
     search_frame(p, r, inverse_mass, fc, settings, e, threshold, rounds, most, least, floor) =
         search(p, r, inverse_mass, fc.control, settings, e, threshold, rounds, most, least, floor)
-    vg_model(q, fc) = frame(zeros(L), q)[1:2]
     vg_frame(q, fc) = frame(fc.control, q)[1:2]
     book_segment(lp_now, acceptance, log_step, S, LP, now, in_since, evidence, keep, forget, band, bulk_band, target,
                  gain, floor_log_step, learn_bulk) =
@@ -149,6 +148,14 @@ function online_native_bindings(t::Target, nuts, chart, steps; frame, L::Integer
                              warming, arrived, own_gain, tolerance, target, growth), POOLED_OUTPUTS)
     (; variates, segment_model, segment_frame, search_model, search_frame, vg_model, vg_frame, chart.model_rows,
        chart.frame_rows, chart.sits, chart.model_points, chart.refit, book_segment, book_end, book_pooled)
+end
+
+# Keep the native target out of the layout plan. A closed model or caller-supplied bindings need no native setup.
+struct NativeEntryBindings
+    target::Target
+    family::ChartFamily
+    settings::OnlineSettings
+    nuts::Any
 end
 
 """
@@ -171,7 +178,7 @@ and a prepared one its own buffers for them, both as large as the chains' store 
 only) the prepared forms are `nothing`, but for `frame`'s, which `frame_draws` prepares as always.
 """
 struct OnlineEntries
-    bindings::Any
+    binding_source::Any
     inputs::NamedTuple
     chains::Int
     rows::Int
@@ -180,7 +187,7 @@ struct OnlineEntries
     entry_inputs_bindings::Any
     # what every entry is compiled from (`online_entries`' sizes, settings and records), and the parts built so far by
     # `(kind, part)`: `:inputs`, `:compiled` or `:prepared` of an entry kind, `:value` of `state0`, `reports0` and
-    # `groups`
+    # `groups`, and `:binding` for the native functions shared by several entries
     plan::NamedTuple
     built::Dict{Tuple{Symbol,Symbol},Any}
     lock::ReentrantLock
@@ -193,14 +200,16 @@ const ENTRY_PARTS = merge(
     NamedTuple{map(k -> Symbol(k, :_prepared), ENTRY_KINDS)}(map(k -> (k, :prepared), ENTRY_KINDS)),
     NamedTuple{map(k -> Symbol(k, :_inputs), filter(!=(:step), ENTRY_KINDS))}(
         map(k -> (k, :inputs), filter(!=(:step), ENTRY_KINDS))),
-    (; state0 = (:state0, :value), reports0 = (:reports0, :value), groups = (:groups, :value)))
+    (; state0 = (:state0, :value), reports0 = (:reports0, :value), groups = (:groups, :value),
+       bindings = (:bindings, :binding)))
 
 function Base.getproperty(E::OnlineEntries, name::Symbol)
     part = get(ENTRY_PARTS, name, nothing)
     part === nothing ? getfield(E, name) : entry_part(E, part...)
 end
 Base.propertynames(::OnlineEntries, private::Bool = false) =
-    (filter(n -> private || !(n in (:plan, :built, :lock)), fieldnames(OnlineEntries))..., keys(ENTRY_PARTS)...)
+    (filter(n -> private || !(n in (:binding_source, :plan, :built, :lock)), fieldnames(OnlineEntries))...,
+     keys(ENTRY_PARTS)...)
 
 # One part of the entries, built on its first read under the entries' (reentrant) lock: a part may read another.
 function entry_part(E::OnlineEntries, kind::Symbol, part::Symbol)
@@ -225,12 +234,12 @@ function online_state_exemplar(d, C, J, p, N, F, L, K)
        next_control = zeros(L), WX = zeros(N, d), WGX = zeros(N, d), WS = zeros(N), WLP = zeros(N), wnext = 0,
        wfilled = 0, lp_now = fill(-Inf, C), learning_reference = zeros(C, 4 * p + 1), in_since = -1.0, ring = zeros(F), losses = 0.0, mark = 0.0, since = -1.0,
        learned = false, transitions = 0, segments = 0, learned_at = 0, n_nuts = 0, n_first_step = 0,
-       n_model_evaluations = 0, n_divergent = 0, n_kept_nuts = 0, step = z, pool_count = 0.0, metric_since = 0.0,
+       n_model_evaluations = 0, n_divergent = 0, n_kept_divergent = 0, n_kept_nuts = 0, step = z, pool_count = 0.0, metric_since = 0.0,
        step_count = 0.0, step_weight = 0.0, inverse_step = 0.0, pool_log_step = 0.0, step_lag = 0.0, step_since = 0.0,
        own_reports = z, own_steps = z, own_metric_since = z, own_step_since = z, own_start = z, completed = z,
        own_step = z, anchor = 0.0, pool_settled = false, warming = ones(C), pool_change = NaN, pool_error = NaN,
        settled_pooled = z,
-       start = i, PR = M, PF = z, PG = M, Pacc = z, Pn = i, Pdiv = b, ended_round = i, kept = i, records = 0,
+       start = i, PR = M, PF = z, PG = M, Pacc = z, Pn = i, Pdiv = b, ended_round = i, kept = i, kept_divergent = i, records = 0,
        first_batch = true, rounds = 0, pool_round = 0, counted = b, cut = 0, status = 0, KS = zeros(d, K * C),
        kstored = i, kstride = 1, look_mark = 0.0, ess_bulk = NaN, ess_tail = NaN, rhat = NaN, stopped = false)
 end
@@ -337,7 +346,7 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol)
                   zeros(C), 0.0, false, zeros(C), 0.0, 0.0, false, zeros(C)),
         nobody_arrived = zeros(C), was_settled = false, nobody_done = bC, before = zeros(C), after_round = 0,
         got = 0, new_kept_X = v, new_kept_F = 0.0, new_kept_G = v, new_kept_acc = 0.0, new_kept_steps = 0,
-        new_kept_div = false, new_kept = 0, new_step = 0.0, warm_over = false, at_batch = false,
+        new_kept_div = false, new_kept = 0, kd_add = (zeros(Int, C), 0), new_step = 0.0, warm_over = false, at_batch = false,
         k_padded_R = zeros(d, B), k_padded_G = zeros(d, B), k_padded_F = zeros(B), KT = zeros(B, d), KGT = zeros(B, d),
         kmapped = (zeros(B, d), zeros(B, d), zeros(B)), KMX = zeros(B, d), KMGX = zeros(B, d), KMLP = zeros(B),
         KMXT = zeros(d, B), kstamp = 0.0, kpushed = (zeros(N, d), zeros(N, d), zeros(N), zeros(N), 0, 0),
@@ -411,13 +420,11 @@ function PreWarmupHMC.online_entries(t::Target; chains::Integer, settings::Onlin
     default_control = sized.default_control
     L = length(default_control)
     if bindings === nothing
-        nuts = nuts === nothing ? PreWarmupHMC.segment_online_nuts(t; max_depth, family) : nuts
+        N >= 0 && F >= 0 || throw(ArgumentError("rows and settings.flat_segments must be nonnegative"))
         nuts isa SegmentOnlineNUTS && nuts.control_length != L && throw(ArgumentError(
             "`nuts` runs on a chart control of $(nuts.control_length) numbers, but $(family)'s is $L: build it with " *
             "segment_online_nuts(t; family) for the same family"))
-        chart = online_chart_bindings(t, family; rows = N, settings, data)
-        steps = PreWarmupHMC.online_step_methods(d, C, N; settings)
-        bindings = online_native_bindings(t, nuts, chart, steps; frame = online_frame_function(t, family), L)
+        bindings = NativeEntryBindings(t, family, settings, nuts)
     end
     # the kept draws of a call: up to one a chain in every round of a batch, since the stream yields only at its barriers
     buffer = C * Int(settings.rounds_per_batch)
@@ -484,30 +491,56 @@ function build_entry_part(E::OnlineEntries, kind::Symbol, ::Val{:inputs})
     throw(ArgumentError("no entry $kind"))
 end
 
-# An entry compiled with the entries' bindings.
+# Native bindings are shared by entries. Only the step, groups and an explicit E.bindings need the entire set.
+# A caller's bindings (including closed kernels) pass through unchanged, even if supplied for just one entry.
+function build_entry_part(E::OnlineEntries, kind::Symbol, ::Val{:binding})
+    source = getfield(E, :binding_source)
+    source isa NativeEntryBindings || return source
+    t, family, settings = source.target, source.family, source.settings
+    q = getfield(E, :plan)
+    kind === :refit && return (; refit = online_chart_refit(t, family; rows = q.N, settings, data = q.data))
+    kind === :maps && return online_chart_maps(t, family; data = q.data)
+    # Both starts evaluate only in the model's own coordinates. This native density ignores its second input.
+    kind === :density && return (; vg_model = online_bindings(t).density)
+    kind === :bindings || throw(ArgumentError("no binding $kind"))
+    vg_model = entry_part(E, :density, :binding).vg_model
+    chart = merge(entry_part(E, :maps, :binding), entry_part(E, :refit, :binding))
+    # Use the default segment's prepared frame. A supplied segment may belong to another target.
+    nuts = source.nuts === nothing ? PreWarmupHMC.segment_online_nuts(t; max_depth = q.max_depth, family) : source.nuts
+    frame = source.nuts === nothing ? nuts.frame : online_frame_function(t, family)
+    steps = PreWarmupHMC.online_step_methods(q.d, q.C, q.N; settings)
+    online_native_bindings(t, nuts, chart, steps; vg_model, frame, L = q.L)
+end
+
+function frame_bindings(E::OnlineEntries)
+    b = entry_part(E, :maps, :binding)
+    (; b.frame_rows, b.sits)
+end
+
+# An entry compiled with just the bindings it calls.
 function build_entry_part(E::OnlineEntries, kind::Symbol, ::Val{:compiled})
-    q, b = getfield(E, :plan), getfield(E, :bindings)
+    q = getfield(E, :plan)
     hints = kind === :weigh ? weigh_hints(q.d, q.N) : plan_hints(q, kind)
     inputs = entry_part(E, kind, :inputs)
     state = (ONLINE_STATE..., ONLINE_REPORTS...)
     kind === :start ? compile_state_transition(online_start_phase, online_start!, inputs;
-                                               bindings = (; vg_model = b.vg_model), hints,
+                                               bindings = (; vg_model = entry_part(E, :density, :binding).vg_model), hints,
                                                outputs = state) :
     kind === :carried ? compile_state_transition(online_carried_phase, online_carried_start!, inputs;
-                                                 bindings = (; vg_model = b.vg_model, frame_rows = b.frame_rows,
-                                                             sits = b.sits),
+                                                 bindings = (; vg_model = entry_part(E, :density, :binding).vg_model,
+                                                             frame_bindings(E)...),
                                                  hints, outputs = state) :
     kind === :draws ? compile_state_transition(online_draws_phase, online_draws_fit!, inputs;
-                                               bindings = (; refit = b.refit), hints,
+                                               bindings = (; refit = entry_part(E, :refit, :binding).refit), hints,
                                                outputs = (:control, :X0, :numbers, :used)) :
     kind === :frame ? compile_state_transition(online_frame_phase, online_frame_map!, inputs;
-                                               bindings = (; frame_rows = b.frame_rows, sits = b.sits),
+                                               bindings = frame_bindings(E),
                                                hints, outputs = (:R, :holds)) :
     kind === :weigh ? compile_state_transition(online_weigh_phase, online_daily_weigh!, inputs;
                                                hints, outputs = DAILY_WEIGH_OUTPUTS) :
     kind === :result ? compile_state_transition(online_result_phase, online_daily_result!, inputs;
                                                 hints, outputs = DAILY_RESULT_OUTPUTS) :
-    kind === :step ? compile_state_transition(online_step_point, :step!, inputs; bindings = b, hints,
+    kind === :step ? compile_state_transition(online_step_point, :step!, inputs; bindings = E.bindings, hints,
                                               outputs = state) :
     throw(ArgumentError("no entry $kind"))
 end
@@ -531,7 +564,7 @@ function build_entry_part(E::OnlineEntries, kind::Symbol, ::Val{:value})
     end
     kind === :groups || throw(ArgumentError("no part $kind"))
     q.groups || return nothing
-    online_group_entries(entry_part(E, :step, :inputs), plan_state(q), getfield(E, :bindings), plan_hints(q, :groups),
+    online_group_entries(entry_part(E, :step, :inputs), plan_state(q), E.bindings, plan_hints(q, :groups),
                          q.d, q.C, q.n_seg, q.rounds_per_batch; q.prepare)
 end
 

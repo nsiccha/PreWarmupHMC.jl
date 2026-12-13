@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.28
+
+- **The resumable state counts kept divergences** in `n_kept_divergent` and per chain in `kept_divergent`.
+  Regenerate emitted entries and start a fresh state.
+- **`completion_warmup_mcmc(...; adaptation = :chart)` reports `completion.divergent_fraction`** over the
+  draws returned, or `nothing` without draws. When the run ends on evidence and this fraction exceeds
+  `warn_divergent_fraction` (default 0.01), it logs a warning and sets `completion.selection_warning`.
+  Set the threshold to 1.0 to silence the warning. It changes neither the stopping rule nor the draws.
+
+## 0.1.27
+
+- **Scoring saved draws skips sampler setup.** With a native target, `online_entries` now prepares the functions
+  behind each entry on first use. `draws_chart` needs only the refit. `frame_draws` needs the map and its validity
+  check. You can start chains later with the same entries. The first step, first use of groups or a read of
+  `entries.bindings` prepares the NUTS segment, step-size search and bookkeeping, so their compilation time and
+  any preparation errors move to that call. Supplied bindings and closed models keep their existing behavior.
+
 ## 0.1.26
 
 - **A chain can recover a small step size faster while learning a chart.** After a segment run in a chart, each

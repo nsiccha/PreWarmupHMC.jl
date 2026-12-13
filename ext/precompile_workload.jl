@@ -1,9 +1,8 @@
 # The resumable entries compiled once, while this extension's package image is built.
 #
-# `online_entries` compiles about thirteen minutes of code in a fresh process, and nearly all of it is the same for every
-# model: ReactiveKernelMethods' and ReactiveKernels' compilers running on this package's methods, and their native
-# preparation. A process that has built one model's entries builds another model's in a fraction of that (a coupled
-# cell with a centre feature, then the same without it, then eight schools: 779 s, then 212 s and 223 s). The workload
+# When all entries were prepared together, the first model took 779 s in a fresh process, then 212 s and 223 s
+# for two more models. The first run includes the compilers of ReactiveKernelMethods and ReactiveKernels. Since
+# entries and their native bindings are now built on demand, the workload explicitly uses each entry. It
 # builds the entries for small models, one for each chart family and centre form, and runs their start and one step,
 # so a fit compiles only what is its own. It runs when the preference `precompile_workload` of PreWarmupHMC is true
 # (src/PreWarmupHMC.jl); it is off by default, as it makes the image take about half an hour and 15 GB to build.

@@ -985,6 +985,18 @@ function refit_hints(N, J, p, d)
        gauss = (zeros(p), zeros(p, p), e, zeros(p), false))
 end
 
+# Compiling the refit alone does not require the single-point frame density.
+function online_refit_method(t::Target, b, N, levels, data)
+    J, p, d = length(t.effects), length(t.shared), dimension(t)
+    effects, shared, form = collect(Int, t.effects), collect(Int, t.shared), collect(Float64, t.form)
+    compile_state_transition(online_refit_point, online_evaluate!,
+        (; X = zeros(N, d), GX = zeros(N, d), w = ones(N), od = zeros(J), obeta = zeros(J, p), orho = zeros(J),
+           om = zeros(p), oL = Matrix{Float64}(I, p, p), effects, shared, form, grid = collect(ONLINE_GRID),
+           levels = Int(levels), lambda_bam = FULL_STEP, data);
+        bindings = (; prior_rows = b.prior_rows, pullback_rows = b.pullback_rows),
+        hints = refit_hints(N, J, p, d), outputs = REFIT_OUTPUTS)
+end
+
 function PreWarmupHMC.online_methods(t::Target; rows::Integer = 64, levels::Integer = 4, data::NamedTuple = NamedTuple(),
                                      prepare::Bool = true)
     J, p, d = length(t.effects), length(t.shared), dimension(t)
@@ -996,12 +1008,7 @@ function PreWarmupHMC.online_methods(t::Target; rows::Integer = 64, levels::Inte
         bindings = (; prior = b.prior, density = b.density, pullback = b.pullback),
         hints = frame_hints(J, p, d), outputs = FRAME_OUTPUTS)
     N = Int(rows)
-    refit = compile_state_transition(online_refit_point, online_evaluate!,
-        (; X = zeros(N, d), GX = zeros(N, d), w = ones(N), od = zeros(J), obeta = zeros(J, p), orho = zeros(J),
-           om = zeros(p), oL = Matrix{Float64}(I, p, p), effects, shared, form, grid = collect(ONLINE_GRID),
-           levels = Int(levels), lambda_bam = FULL_STEP, data);
-        bindings = (; prior_rows = b.prior_rows, pullback_rows = b.pullback_rows),
-        hints = refit_hints(N, J, p, d), outputs = REFIT_OUTPUTS)
+    refit = online_refit_method(t, b, N, levels, data)
     OnlineMethods(frame, refit, prepare ? prepare_with_data(frame) : nothing, prepare ? prepare_with_data(refit) : nothing,
                   J, p, d, N, data)
 end

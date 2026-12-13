@@ -20,7 +20,8 @@
 #                                                           gradient there; the model's own coordinates where
 #                                                           `control[1] == 0` (a native target's functions take no
 #                                                           runtime data)
-#   online_chart_bindings(t, family; rows, settings, data)  natively, the chart's five bindings below as functions
+#   online_chart_maps(t, family; data)                     the four native maps below, prepared by kind and row count
+#   online_chart_refit(t, family; rows, settings, data)     the native refit, prepared for the window's row count
 #                                                           (`data` an exemplar of the runtime data, for the layouts)
 #   online_closed_chart_bindings(t, family, model; rows, settings, data)
 #                                                           the same as ReactiveKernels kernels (`PureKernel`s, their
@@ -76,7 +77,16 @@ using PreWarmupHMC: ChartFamily, EffectChartFamily, Chart, chart_vector, frame_v
 
 function online_chart_rule end
 function online_frame_function end
-function online_chart_bindings end
+function online_chart_maps end
+function online_chart_refit end
+
+# All five native chart operations together, for callers that use the chart directly.
+function online_chart_bindings(t::Target, family::ChartFamily; rows::Integer, settings::OnlineSettings,
+                               data::NamedTuple = NamedTuple(), bindings = online_bindings(t))
+    maps = online_chart_maps(t, family; bindings, data)
+    refit = online_chart_refit(t, family; rows, settings, data)
+    (; maps..., refit)
+end
 function online_closed_chart_bindings end
 
 # ---------------------------------------------------------------- piece B's chart: per effect (src/online/chart.jl)
@@ -129,13 +139,10 @@ end
     out
 end
 
-# The effects chart's bindings, natively: the maps of online_maps.jl and the refit of online_methods.jl, prepared for
-# this target.
-function online_chart_bindings(t::Target, ::EffectChartFamily; rows::Integer, settings::OnlineSettings,
-                               data::NamedTuple = NamedTuple(), bindings = online_bindings(t))
+# Native maps only need the methods prepared for the row counts actually used.
+function online_chart_maps(t::Target, ::EffectChartFamily; data::NamedTuple, bindings = online_bindings(t))
     J, p = length(t.effects), length(t.shared)
-    maps = online_map_methods(t; bindings, data)
-    methods = PreWarmupHMC.online_methods(t; rows, levels = settings.levels, data)
+    maps = OnlineMapMethods(t, bindings, nothing, Dict{Tuple{Symbol,Int},Any}(), data)
     numbers(fc) = online_chart_unpack(fc.control, J, p)
     function model_rows(RR, GR, FR, fc)
         c = numbers(fc)
@@ -158,14 +165,19 @@ function online_chart_bindings(t::Target, ::EffectChartFamily; rows::Integer, se
         outputs_of(transition!(map_prepared(maps, :model_points, size(RR, 1)); RR, cd = c[1], cbeta = c[2],
                                crho = c[3], cm = c[4], cL = c[5], data = fc.data), MAPS_OUTPUTS.model_points)
     end
+    (; model_rows, frame_rows, sits, model_points)
+end
+
+function online_chart_refit(t::Target, ::EffectChartFamily; rows::Integer, settings::OnlineSettings, data::NamedTuple)
+    J, p = length(t.effects), length(t.shared)
+    prepared = prepare_with_data(online_refit_method(t, online_bindings(t), Int(rows), settings.levels, data))
     function refit(X, GX, w, levels, fc)
-        c = numbers(fc)
-        out = transition!(methods.refit_prepared; X, GX, w, od = c[1], obeta = c[2], orho = c[3], om = c[4], oL = c[5],
+        c = online_chart_unpack(fc.control, J, p)
+        out = transition!(prepared; X, GX, w, od = c[1], obeta = c[2], orho = c[3], om = c[4], oL = c[5],
                           levels = Int(levels), data = fc.data)
         (online_chart_pack(fc.control, out.nd, out.nbeta, out.nrho, out.nm, out.nL),
          online_refit_trace(out.effect_loss, out.pop_loss, out.effects_kept, out.gaussian_kept, out.nrho))
     end
-    (; model_rows, frame_rows, sits, model_points, refit)
 end
 
 # A @traceable function of no arguments giving `value` (a constant a family's kernel holds: a number, or a vector or

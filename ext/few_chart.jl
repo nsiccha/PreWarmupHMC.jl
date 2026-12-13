@@ -1124,65 +1124,69 @@ struct FewChart
 end
 FewChart(dl, UF, e, B, m, Lp) = FewChart(dl, UF, e, B, m, Lp, zeros(length(e), 0))
 
-function few_methods(t::Target; directions::Integer = 8, rows::Integer = 64, data::NamedTuple = NamedTuple(),
-                     prepare::Bool = true, bindings = online_bindings(t))
+# The frame and the refit are also used independently by native entries.
+# In L levels, each level has its own block of `directions` columns in UF.
+function few_method_inputs(t::Target, directions, bindings = online_bindings(t))
+    J, p, d = length(t.effects), length(t.shared), dimension(t)
     L = PreWarmupHMC.centre_level_count(t)
-    L == 1 || return few_level_methods(t, L; directions, rows, data, prepare, bindings)
-    J, p, d, K = length(t.effects), length(t.shared), dimension(t), Int(directions)
+    K = L * Int(directions)
     nf = PreWarmupHMC.centre_width(t)
     b = bindings
     # Empty feature operations are already closed kernels, so existing
     # no-feature methods still emit with their original model bindings.
     nf == 0 && (b = merge(b, few_feature_kernels(t, (;), true)))
     effects, shared, form = collect(Int, t.effects), collect(Int, t.shared), collect(Float64, t.form)
-    chart = (; dl = zeros(J), UF = zeros(J, K), e = zeros(J), B = zeros(J, p), DF = zeros(J, nf), cm = zeros(p),
-               cL = Matrix{Float64}(I, p, p))
-    frame = compile_state_transition(few_frame_point, online_evaluate!,
+    (; J, p, d, K, L, nf, b, effects, shared, form, levels = L == 1 ? nothing : t.centres.levels)
+end
+
+function few_method_chart(q)
+    (; J, p, K, nf) = q
+    (; dl = zeros(J), UF = zeros(J, K), e = zeros(J), B = zeros(J, p), DF = zeros(J, nf), cm = zeros(p),
+       cL = Matrix{Float64}(I, p, p))
+end
+
+function few_frame_method(q, data, chart = few_method_chart(q))
+    (; J, p, d, K, L, nf, b, effects, shared, form) = q
+    kernel = L == 1 ? few_frame_point : few_level_kernels(L).frame
+    hints = L == 1 ? few_frame_hints(J, K, p, d, nf) : few_level_frame_hints(L, J, K, p, d, nf)
+    compile_state_transition(kernel, online_evaluate!,
         (; r = zeros(d), chart..., effects, shared, form, data);
         bindings = (; prior = b.prior, density = b.density, pullback = b.pullback,
                       features = b.features, feature_pullback = b.feature_pullback),
-        hints = few_frame_hints(J, K, p, d, nf), outputs = FEW_FRAME_OUTPUTS)
-    inverse = compile_state_transition(few_inverse_point, online_evaluate!,
-        (; x = zeros(d), chart..., effects, shared, form, data);
-        bindings = (; prior = b.prior, features = b.features), hints = few_inverse_hints(J, K, p, d, nf), outputs = (:r, :q))
-    N = Int(rows)
-    refit = compile_state_transition(few_refit_point, online_evaluate!,
+        hints, outputs = FEW_FRAME_OUTPUTS)
+end
+
+function few_refit_method(q, N, data)
+    (; J, p, d, K, L, nf, b, effects, shared, form) = q
+    if L > 1
+        # Each level reads its effects from chart_levels and draws its own random matrix.
+        return compile_state_transition(few_level_kernels(L).refit, online_evaluate!,
+            (; X = zeros(N, d), GX = zeros(N, d), w = ones(N), oUF = zeros(J, K), effects, shared, form, data);
+            bindings = (; prior_rows = b.prior_rows, pullback_rows = b.pullback_rows, feature_rows = b.feature_rows,
+                          feature_pullback_rows = b.feature_pullback_rows, chart_levels = b.chart_levels),
+            hints = few_level_refit_hints(L, N, J, K, p, d, nf, q.levels), outputs = FEW_REFIT_OUTPUTS)
+    end
+    compile_state_transition(few_refit_point, online_evaluate!,
         (; X = zeros(N, d), GX = zeros(N, d), w = ones(N), omega = zeros(J, min(K + 8, J)), oUF = zeros(J, K), effects,
            shared, form, data);
         bindings = (; prior_rows = b.prior_rows, pullback_rows = b.pullback_rows,
                       feature_rows = b.feature_rows, feature_pullback_rows = b.feature_pullback_rows),
         hints = few_refit_hints(N, J, K, p, d, nf), outputs = FEW_REFIT_OUTPUTS)
-    prepared(m) = prepare ? prepare_with_data(m) : nothing
-    FewMethods(frame, inverse, refit, prepared(frame), prepared(inverse), prepared(refit), J, K, p, d, N, data, 1)
 end
 
-# The few chart's methods for a target in L levels (few_levels.jl): `directions` a level, so L of them in `UF`, and
-# the refit reading each level's effects from the binding `chart_levels` (no random matrix: each level draws its own).
-function few_level_methods(t::Target, L::Int; directions::Integer, rows::Integer, data::NamedTuple, prepare::Bool,
-                           bindings)
-    J, p, d, K = length(t.effects), length(t.shared), dimension(t), L * Int(directions)
-    nf = PreWarmupHMC.centre_width(t)
-    b = bindings
-    kernels = few_level_kernels(L)
-    effects, shared, form = collect(Int, t.effects), collect(Int, t.shared), collect(Float64, t.form)
-    chart =(; dl = zeros(J), UF = zeros(J, K), e = zeros(J), B = zeros(J, p), DF = zeros(J, nf), cm = zeros(p),
-               cL = Matrix{Float64}(I, p, p))
-    frame = compile_state_transition(kernels.frame, online_evaluate!,
-        (; r = zeros(d), chart..., effects, shared, form, data);
-        bindings = (; prior = b.prior, density = b.density, pullback = b.pullback,
-                      features = b.features, feature_pullback = b.feature_pullback),
-        hints = few_level_frame_hints(L, J, K, p, d, nf), outputs = FEW_FRAME_OUTPUTS)
+function few_methods(t::Target; directions::Integer = 8, rows::Integer = 64, data::NamedTuple = NamedTuple(),
+                     prepare::Bool = true, bindings = online_bindings(t))
+    q = few_method_inputs(t, directions, bindings)
+    (; J, p, d, K, nf, b, effects, shared, form) = q
+    chart = few_method_chart(q)
+    frame = few_frame_method(q, data, chart)
     inverse = compile_state_transition(few_inverse_point, online_evaluate!,
         (; x = zeros(d), chart..., effects, shared, form, data);
         bindings = (; prior = b.prior, features = b.features), hints = few_inverse_hints(J, K, p, d, nf), outputs = (:r, :q))
     N = Int(rows)
-    refit = compile_state_transition(kernels.refit, online_evaluate!,
-        (; X = zeros(N, d), GX = zeros(N, d), w = ones(N), oUF = zeros(J, K), effects, shared, form, data);
-        bindings = (; prior_rows = b.prior_rows, pullback_rows = b.pullback_rows, feature_rows = b.feature_rows,
-                      feature_pullback_rows = b.feature_pullback_rows, chart_levels = b.chart_levels),
-        hints = few_level_refit_hints(L, N, J, K, p, d, nf, t.centres.levels), outputs = FEW_REFIT_OUTPUTS)
+    refit = few_refit_method(q, N, data)
     prepared(m) = prepare ? prepare_with_data(m) : nothing
-    FewMethods(frame, inverse, refit, prepared(frame), prepared(inverse), prepared(refit), J, K, p, d, N, data, L)
+    FewMethods(frame, inverse, refit, prepared(frame), prepared(inverse), prepared(refit), J, K, p, d, N, data, q.L)
 end
 
 # The range finder's random matrix is an input: `omega`.
@@ -1197,7 +1201,11 @@ function few_refit(m::FewMethods, X::AbstractMatrix, GX::AbstractMatrix, w::Abst
 end
 
 function few_frame(m::FewMethods, c::FewChart, r::AbstractVector; data::NamedTuple = m.data)
-    out = transition!(m.frame_prepared; r = collect(Float64, r), dl = c.dl, UF = c.UF, e = c.e, B = c.B, DF = c.DF, cm = c.m,
+    few_frame_values(m.frame_prepared, c, r, data)
+end
+
+function few_frame_values(prepared, c::FewChart, r, data)
+    out = transition!(prepared; r = collect(Float64, r), dl = c.dl, UF = c.UF, e = c.e, B = c.B, DF = c.DF, cm = c.m,
                       cL = c.Lp, data)
     (; f = out.f, g = copy(out.g), x = copy(out.x), lp = out.lp, gx = copy(out.gx))
 end

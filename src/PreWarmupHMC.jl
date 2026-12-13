@@ -142,10 +142,17 @@ one of other array lengths, without a new preparation; its `effects`, `shared` a
 another dimension or other cells, use the emitted module and `entry_inputs`). Use `prepare = false` for emit-only
 C++/WASM builds to skip native `prepare_julia`.
 
-With `bindings = nothing` the model, its chart and the NUTS segment are bound natively (`nuts`, by default
-`segment_online_nuts(t; max_depth, family)`); with [`online_closed_bindings`](@ref) (for the same `family`; or by
-passing a closed `model` record such as from [`online_rkppl_model`](@ref)) every binding is a kernel and the entries
-emit to C++ (`cpp_source(entries.step; bindings)`, `cpp_source(entries.start; bindings = (; bindings.vg_model))`, and
+With a native target `t` and `bindings = nothing`, the result caches the supporting functions on first use.
+[`draws_chart`](@ref) prepares the refit. [`frame_draws`](@ref) prepares the map and its validity check. Both
+skip sampler setup. You can then sample with the same entries. A start needs the model density. The first step,
+first use of `entries.groups` with `groups = true` or explicit read of `entries.bindings` builds the complete set,
+including the NUTS segment (`nuts`, by default `segment_online_nuts(t; max_depth, family)`), step-size search
+and bookkeeping. Their preparation time and any compilation errors occur then. A supplied segment's control
+length is checked at construction.
+
+Supplied bindings are used as given. Pass [`online_closed_bindings`](@ref) for the same `family` or a closed
+`model` record from [`online_rkppl_model`](@ref) to bind kernels throughout. These entries emit to C++
+(`cpp_source(entries.step; bindings)`, `cpp_source(entries.start; bindings = (; bindings.vg_model))`, and
 `cpp_source(entries.carried; bindings =
 (; bindings.vg_model, bindings.frame_rows, bindings.sits))`, `cpp_source(entries.draws; bindings = (; bindings.refit))`,
 `cpp_source(entries.frame; bindings = (; bindings.frame_rows, bindings.sits))`).
@@ -158,16 +165,14 @@ and the like), the constant inputs (`inputs`, `start_inputs`, `carried_inputs`, 
 read of its field), once, and then kept: building the result compiles none of them, so it holds only the entries its
 calls use. See the package extension. It exists once ReactiveKernelMethods and ReactiveKernels are loaded.
 
-Memory: an entry holds its arrays several times over, so what the result holds grows with the entries used, the
-window (`rows`) and the store (`chains` × `settings.capacity`). Measured with 64-bit floats on Gaussian targets of 220
-and 420 coordinates, the few-directions chart, 16 chains and `capacity = 1000`, per coordinate: building holds about
-50 kB plus 0.16 kB a row (the chart's refit, prepared for the window); fitting and scoring charts from draws
-([`draws_chart`](@ref) and [`frame_draws`](@ref), which use the `draws` and `frame` entries) about 50 kB plus 0.64 kB a
-row, building included; a run from a cold start ([`online_start`](@ref) and [`online_step`](@ref)) about 1.9 MB plus
-0.22 kB a row more, of which about 125 bytes a chain and kept draw. So with the default window of 16,000 rows (when
-`settings.window` is 0) scoring holds about 10 MB a coordinate and a cold run about 8 MB. A smaller `rows` (at least
-the family's `min_rows`) or `settings.window` reduces the window's part in proportion, fewer chains or a smaller
-`capacity` the store's.
+An entry holds several copies of its arrays. Memory grows with the entries used, the window (`rows`) and the
+store (`chains` × `settings.capacity`). Measurements before native bindings were deferred used 64-bit floats on
+Gaussian targets of 220 and 420 coordinates, the few-directions chart, 16 chains and `capacity = 1000`.
+Per coordinate, fitting and scoring charts from draws used about 50 kB plus 0.64 kB per row. A cold run used
+about 1.9 MB plus 0.22 kB per row in addition to the original construction cost of 50 kB plus 0.16 kB per row.
+With the default window of 16,000 rows (when `settings.window` is 0) that was about 10 MB per coordinate for
+scoring and 8 MB for sampling. A smaller `rows` (at least the family's `min_rows`) or `settings.window` reduces
+window storage proportionally. Fewer chains or a smaller `capacity` reduce storage for kept draws.
 
 With `groups = true` the result also holds, in `groups`, three entries that run the chains in groups:
 [`online_group`](@ref) steps any subset of the chains from one barrier to the next, [`online_absorb`](@ref) copies a

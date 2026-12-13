@@ -564,25 +564,22 @@ few_chart_of(control, J, K, p) = FewChart(few_control_unpack(control, J, K, p)..
 function online_frame_function(t::Target, family::FewChartFamily)
     J, p, d, Kb = length(t.effects), length(t.shared), dimension(t), few_family_directions(t, family)
     K = few_family_width(t, family)
-    m = few_methods(t; directions = Kb, rows = 2 * (1 + p + PreWarmupHMC.centre_width(t) + Kb))
+    prepared = prepare_with_data(few_frame_method(few_method_inputs(t, Kb), (;)))
     function frame(control, r)
         if control[1] == 0
             g = zeros(d)
             lp = Float64(t.density(g, r))
             return lp, g, collect(Float64, r), lp, copy(g)
         end
-        out = few_frame(m, few_chart_of(control, J, K, p), r)
+        out = few_frame_values(prepared, few_chart_of(control, J, K, p), r, (;))
         out.f, out.g, out.x, out.lp, out.gx
     end
 end
 
-function online_chart_bindings(t::Target, family::FewChartFamily; rows::Integer, settings::OnlineSettings,
-                               data::NamedTuple = NamedTuple(), bindings = online_bindings(t))
-    J, p, Kb = length(t.effects), length(t.shared), few_family_directions(t, family)
+function online_chart_maps(t::Target, family::FewChartFamily; data::NamedTuple, bindings = online_bindings(t))
+    J, p = length(t.effects), length(t.shared)
     K, L = few_family_width(t, family), family.levels
     nf = PreWarmupHMC.centre_width(t)
-    methods = few_methods(t; directions = Kb, rows, data)
-    omega = L == 1 ? few_omega(J, min(K + 8, J)) : nothing
     prepared = Dict{Tuple{Symbol,Int},Any}()
     map_of(kind, N) = get!(() -> prepare_with_data(few_map_method(t, bindings, kind, Int(N), K, data)), prepared,
                            (kind, Int(N)))
@@ -598,13 +595,20 @@ function online_chart_bindings(t::Target, family::FewChartFamily; rows::Integer,
                   outputs_of(transition!(map_of(:sits, size(X, 1)); X, chart(fc)...), MAPS_OUTPUTS.sits)
     model_points(RR, fc) = outputs_of(transition!(map_of(:model_points, size(RR, 1)); RR, chart(fc)...),
                                       MAPS_OUTPUTS.model_points)
+    (; model_rows, frame_rows, sits, model_points)
+end
+
+function online_chart_refit(t::Target, family::FewChartFamily; rows::Integer, settings::OnlineSettings, data::NamedTuple)
+    q = few_method_inputs(t, few_family_directions(t, family))
+    prepared = prepare_with_data(few_refit_method(q, Int(rows), data))
+    L = q.L
+    omega = L == 1 ? few_omega(q.J, min(q.K + 8, q.J)) : nothing
     # `levels` is the effects chart's setting: the few chart's refit has no zoom search to read it
     function refit(X, GX, w, levels, fc)
-        out = L == 1 ? transition!(methods.refit_prepared; X, GX, w, omega, data = fc.data) :
-                       transition!(methods.refit_prepared; X, GX, w, data = fc.data)
+        out = L == 1 ? transition!(prepared; X, GX, w, omega, data = fc.data) :
+                       transition!(prepared; X, GX, w, data = fc.data)
         (few_control_pack_features(fc.control, out.dl, out.UF, out.e, out.B, out.m, out.Lp, out.DF), few_refit_trace(out.ec))
     end
-    (; model_rows, frame_rows, sits, model_points, refit)
 end
 
 # ---------------------------------------------------------------- the family as kernels

@@ -47,19 +47,18 @@ The lanes of `lanes` are plain Julia and need only ReactiveKernelsPPL. Everythin
 and the daily update, is in the package extension, which loads once ReactiveKernels and ReactiveKernelMethods are
 loaded beside PreWarmupHMC.
 
-A fresh process compiles the entries of the warm-up, about thirteen minutes on one thread of a loaded host before a
-model's first draw. An environment that runs many fits on one set of versions can compile the model-independent part
-once, while the extension's package image is built: add
+The first use of each warm-up entry includes compilation. If you run many fits with the same package versions,
+you can build the shared part once in the extension's package image. Add the following setting to
+`LocalPreferences.toml` beside the environment's `Project.toml` that lists PreWarmupHMC.
 
 ```toml
 [PreWarmupHMC]
 precompile_workload = true
 ```
 
-to the `LocalPreferences.toml` beside the environment's `Project.toml`, which lists PreWarmupHMC. A fresh process then builds its first
-model's entries in about two minutes instead of thirteen, and each further model in the process in about three. The
-image takes about half an hour and 15 GB of memory to build instead of two minutes, again whenever PreWarmupHMC or a
-dependency changes, so the workload is off by default.
+The workload is off by default. In the 0.1.18 measurements on one thread of a loaded host, it reduced the time
+to build all entries for the first model from about thirteen minutes to two. Building the image took 35 to 40
+minutes and 15 GB of memory. Changing PreWarmupHMC or a dependency rebuilds the image.
 
 Gradients are taken with Enzyme. The tests run with the `dogfood` branch of
 [nsiccha/Enzyme.jl](https://github.com/nsiccha/Enzyme.jl), which carries repairs that no registered Enzyme release
@@ -163,8 +162,12 @@ end
 state, draws = warmup(entries, seeds, PreWarmupHMC.online_start(entries, x0[:, 1:16]))
 ```
 
-Each call's `reports` also hold `progress` and `learning`, how far the run is from its end on either evidence, and
-the look's numbers; `state.ess_bulk`, `state.ess_tail` and `state.rhat` are the last look's. At the end `state.X` holds
+Each call's `reports` also hold `progress`, `learning` and the latest diagnostics. The last look's estimates are
+`state.ess_bulk`, `state.ess_tail` and `state.rhat`. For all kept draws, `state.n_kept_divergent` counts divergences
+and `state.kept_divergent` gives the counts by chain. These include draws beyond the common cut used for
+completion. The separate `state.n_divergent` counts divergences during learning and warm-up.
+
+At the end `state.X` holds
 the chains' last positions and `state.next_control` a chart refitted on the kept draws, which
 `PreWarmupHMC.carried_start` takes to start the next run from where this one ended. The settings, their defaults and
 what each does are in the docstrings of `PreWarmupHMC.OnlineSettings`, `PreWarmupHMC.default_settings` and
@@ -178,9 +181,12 @@ draws `R` and two condition numbers (`PreWarmupHMC.draws_condition`: the square 
 eigenvalue of the draws' covariance, 1 when they are round): `condition` in the chart's frame and `diagonal_condition`
 for a diagonal metric on the same draws. Both are `Inf` when there are no more draws than coordinates, since the
 covariance is then singular; `PreWarmupHMC.draws_condition(R[rows, :])` scores fewer coordinates at a time, such as one
-cell's. The entries compile and prepare each of their parts on its first use, so scoring holds only the two entries it
-uses: per coordinate about 50 kB plus 0.64 kB a row of the window (`rows`, 16,000 by default), against about 1.9 MB
-plus 0.22 kB a row more for a run (`PreWarmupHMC.online_entries`' docstring has the measurements).
+cell's.
+
+With a native target, `entries = PreWarmupHMC.online_entries(t; chains, rows)` defers setup until first use.
+Fitting and mapping saved draws prepare only the refit, map and validity check. Use the same `entries` to sample
+later. The first step, grouped run or explicit read of `entries.bindings` prepares the sampler. When timing scoring,
+include construction, fitting and mapping. The `PreWarmupHMC.online_entries` docstring gives memory measurements.
 
 ## With WarmupHMC
 
@@ -196,11 +202,15 @@ completion.n_completed, completion.ess_bulk, completion.lockstep_gradient_calls
 ```
 
 `init` holds the first stage's starting points, one a column and at least one a chain. Each counted chain's result
-holds its draws (`posterior_position`), their gradients and log densities, and its bulk ESS per coordinate;
-`completion` adds the run's ESS and R-hat, the chart and each chain's status. Its costs count the warm-up in lockstep
-(`lockstep_gradient_calls`: `chains` gradients a round), so WarmupHMC's `gradient_calls`, which counts actual
-gradient requests, is `nothing`. `min_completed` sets how many chains
-must count, and `settings`, `family` and `first_stage` pass through to the route. WarmupHMC's own keywords that the
+holds its draws (`posterior_position`), their gradients and log densities, and its bulk ESS per coordinate.
+`completion` adds the run's ESS, R-hat, chart and each chain's status. Its `divergent_fraction` counts divergences
+among returned draws. When the run ends on evidence above `warn_divergent_fraction` (default `0.01`), it logs a
+warning and sets `completion.selection_warning`. Pass `1.0` to silence it. The threshold does not affect the draws
+or when the run stops.
+
+The route counts the warm-up in lockstep (`lockstep_gradient_calls`, with `chains` gradients a round).
+WarmupHMC's `gradient_calls`, which counts actual gradient requests, is `nothing`. `min_completed` sets how many
+chains must count. The route takes `settings`, `family` and `first_stage`. WarmupHMC's own keywords that the
 route cannot honour, such as `n_draws` or `checkpoint_dir`, are refused by name.
 
 ### What kept the chains running?

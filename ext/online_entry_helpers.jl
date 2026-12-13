@@ -736,6 +736,21 @@ end
     out
 end
 
+# Accumulate kept divergent draws from a batch's merged `kept_chain` and `kept_div` (first `kept_count` entries)
+# into per-chain `kept_divergent` and return `(next_kept_divergent, added_total)`.
+@traceable function online_add_kept_div(kept_divergent, kept_chain, kept_div, kept_count)
+    out = copy(kept_divergent)
+    added = 0
+    for k in 1:kept_count
+        if kept_div[k]
+            c = kept_chain[k]
+            out[c] = out[c] + 1
+            added = added + 1
+        end
+    end
+    (out, added)
+end
+
 # The round in which the earliest trajectory of a chain in `mine` ends (a group's next round), or `none` if none does.
 @traceable function online_lowest_end_in(start, Pn, mine, none)
     out = none

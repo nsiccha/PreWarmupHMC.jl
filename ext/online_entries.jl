@@ -40,10 +40,11 @@
 # The state the entries carry, in the order `start` and `carried` return it and `step` takes it.
 const ONLINE_STATE = (:phase, :R, :F, :G, :X, :LP, :GX, :log_step, :next_t, :control, :next_control, :WX, :WGX, :WS,
     :WLP, :wnext, :wfilled, :lp_now, :learning_reference, :in_since, :ring, :losses, :mark, :since, :learned, :transitions, :segments,
-    :learned_at, :n_nuts, :n_first_step, :n_model_evaluations, :n_divergent, :n_kept_nuts, :step, :pool_count,
+    :learned_at, :n_nuts, :n_first_step, :n_model_evaluations, :n_divergent, :n_kept_divergent, :n_kept_nuts, :step, :pool_count,
     :metric_since, :step_count, :step_weight, :inverse_step, :pool_log_step, :step_lag, :step_since, :own_reports,
     :own_steps, :own_metric_since, :own_step_since, :own_start, :completed, :own_step, :anchor, :pool_settled,
-    :warming, :pool_change, :pool_error, :settled_pooled, :start, :PR, :PF, :PG, :Pacc, :Pn, :Pdiv, :ended_round, :kept, :records,
+    :warming, :pool_change, :pool_error, :settled_pooled, :start, :PR, :PF, :PG, :Pacc, :Pn, :Pdiv, :ended_round, :kept,
+    :kept_divergent, :records,
     :first_batch, :rounds, :pool_round, :counted, :cut, :status, :KS, :kstored, :kstride, :look_mark, :ess_bulk, :ess_tail, :rhat, :stopped)
 
 # The state's end of the stream (online_ess.jl): `KS` holds up to `capacity` kept draws a chain (model coordinates,
@@ -129,6 +130,7 @@ end
     n_first_step = 0
     n_model_evaluations = C + 0
     n_divergent = 0
+    n_kept_divergent = 0
     n_kept_nuts = 0
     step = online_zeros(C)
     pool_count = 0.0
@@ -161,6 +163,7 @@ end
     Pdiv = online_bools(C, false)
     ended_round = online_int_zeros(C)
     kept = online_int_zeros(C)
+    kept_divergent = online_int_zeros(C)
     records = 0
     first_batch = true
     rounds = 0
@@ -190,10 +193,10 @@ end
     look_row = online_nan_fill(8)
     return phase, R, F, G, X, LP, GX, log_step, next_t, control, next_control, WX, WGX, WS, WLP, wnext, wfilled,
            lp_now, learning_reference, in_since, ring, losses, mark, since, learned, transitions, segments, learned_at, n_nuts, n_first_step,
-           n_model_evaluations, n_divergent, n_kept_nuts, step, pool_count, metric_since, step_count, step_weight,
+           n_model_evaluations, n_divergent, n_kept_divergent, n_kept_nuts, step, pool_count, metric_since, step_count, step_weight,
            inverse_step, pool_log_step, step_lag, step_since, own_reports, own_steps, own_metric_since, own_step_since,
            own_start, completed, own_step, anchor, pool_settled, warming, pool_change, pool_error, settled_pooled, start, PR, PF, PG,
-           Pacc, Pn, Pdiv, ended_round, kept, records, first_batch, rounds, pool_round, counted, cut, status, KS,
+           Pacc, Pn, Pdiv, ended_round, kept, kept_divergent, records, first_batch, rounds, pool_round, counted, cut, status, KS,
            kstored, kstride, look_mark, ess_bulk, ess_tail, rhat, stopped, finished, progress, learning, trace,
            kept_count, kept_X, kept_chain, kept_round, kept_acc, kept_steps, kept_div, look_row
 end
@@ -280,6 +283,7 @@ end
     n_first_step = 0
     n_model_evaluations = C + 0
     n_divergent = 0
+    n_kept_divergent = 0
     n_kept_nuts = 0
     step = online_zeros(C)
     pool_count = 0.0
@@ -312,6 +316,7 @@ end
     Pdiv = online_bools(C, false)
     ended_round = online_int_zeros(C)
     kept = online_int_zeros(C)
+    kept_divergent = online_int_zeros(C)
     records = 0
     first_batch = true
     rounds = 0
@@ -340,10 +345,10 @@ end
     look_row = online_nan_fill(8)
     return phase, R, F, G, X, LP, GX, log_step, next_t, control, next_control, WX, WGX, WS, WLP, wnext, wfilled,
            lp_now, learning_reference, in_since, ring, losses, mark, since, learned, transitions, segments, learned_at, n_nuts, n_first_step,
-           n_model_evaluations, n_divergent, n_kept_nuts, step, pool_count, metric_since, step_count, step_weight,
+           n_model_evaluations, n_divergent, n_kept_divergent, n_kept_nuts, step, pool_count, metric_since, step_count, step_weight,
            inverse_step, pool_log_step, step_lag, step_since, own_reports, own_steps, own_metric_since, own_step_since,
            own_start, completed, own_step, anchor, pool_settled, warming, pool_change, pool_error, settled_pooled, start, PR, PF, PG,
-           Pacc, Pn, Pdiv, ended_round, kept, records, first_batch, rounds, pool_round, counted, cut, status, KS,
+           Pacc, Pn, Pdiv, ended_round, kept, kept_divergent, records, first_batch, rounds, pool_round, counted, cut, status, KS,
            kstored, kstride, look_mark, ess_bulk, ess_tail, rhat, stopped, finished, progress, learning, trace,
            kept_count, kept_X, kept_chain, kept_round, kept_acc, kept_steps, kept_div, look_row
 end
@@ -467,7 +472,7 @@ const COORD_PARAMS = (STEP_FIXED..., ONLINE_STATE..., GROUP_OUT..., ONLINE_REPOR
 # `KS`, a segment's `NX`, a batch's `r_*` and `g_*`) are sized by run-time settings and left to the bounds checks.
 const CHAIN_ENTRIES = (:seeds, :mine, :F, :LP, :log_step, :next_t, :lp_now, :step, :own_reports, :own_steps,
     :own_metric_since, :own_step_since, :own_start, :completed, :own_step, :warming, :settled_pooled, :start, :PF,
-    :Pacc, :Pn, :Pdiv, :ended_round, :kept, :counted, :kstored, :acceptance, :steps_taken, :seg_div, :r_n, :g_n, :w_div,
+    :Pacc, :Pn, :Pdiv, :ended_round, :kept, :kept_divergent, :counted, :kstored, :acceptance, :steps_taken, :seg_div, :r_n, :g_n, :w_div,
     :ran)
 const CHAIN_COLUMNS = (:R, :G, :X, :GX, :PR, :PG)
 
@@ -880,6 +885,9 @@ end
 # coordinates, the window (for the `next_control` refresh) and the store.
 const KEPT_POST = quote
     if kept_count > 0
+        kd_add = online_add_kept_div(kept_divergent, kept_chain, kept_div, kept_count)
+        kept_divergent = online_copy(kd_add[1])
+        n_kept_divergent = n_kept_divergent + kd_add[2]
         if control[1] != 0.0
             fc = online_frame_control(control, effects, shared, form, data)
             k_padded_R = online_pad_columns(kept_X, kept_count)

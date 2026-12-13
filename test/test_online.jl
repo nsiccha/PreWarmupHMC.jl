@@ -422,6 +422,13 @@ end
             @test_skip "ReactiveKernelMethods is not in this environment"
         else
             @eval using ReactiveKernelMethods
+            @testset "kept divergence reports" begin
+                ext = Base.get_extension(P_ONLINE, :PreWarmupHMCReactiveKernelMethodsExt)
+                # Two chains contribute three divergences. The last slot is padding left by a previous batch.
+                counts = [2, 0, 1]
+                updated, added = ext.online_add_kept_div(counts, [2, 1, 2, 3, 0], [true, false, true, true, true], 4)
+                @test counts == [2, 0, 1] && updated == [2, 2, 2] && added == 3
+            end
             rel(a, b) = maximum(abs.(a .- b) ./ max.(abs.(b), 1.0))
             for (noisy, form) in ((false, [1.0, 1.0, 0.0, 1.0, 0.0]), (true, [0.0, 1.0, 1.0, 0.0, 1.0]))
                 t = toy_target(y, s, c, form; noisy)
@@ -689,7 +696,9 @@ end
             E = Base.invokelatest(P_ONLINE.online_entries, t; chains = 4, settings, groups = true)
             seeds = Int64[1001, 1002, 1003, 1004]
             s = Base.invokelatest(P_ONLINE.online_start, E, x0)
+            @test s.n_kept_divergent == 0 && s.kept_divergent == zeros(Int, 4)
             looks, progress, draws = Vector{Float64}[], Float64[], [Vector{Float64}[] for _ in 1:4]
+            kept_div_count, kept_div_per_chain = 0, zeros(Int, 4)
             pushes = Any[]
             while s.phase != 4
                 s, rep = Base.invokelatest(P_ONLINE.online_step, E, seeds, s)
@@ -697,9 +706,14 @@ end
                 push!(progress, rep.progress)
                 for j in 1:rep.kept_count
                     push!(draws[rep.kept_chain[j]], rep.kept_X[:, j])
+                    if rep.kept_div[j]
+                        kept_div_count += 1
+                        kept_div_per_chain[rep.kept_chain[j]] += 1
+                    end
                 end
                 rep.kept_count > 0 && push!(pushes, (copy(s.kept), rep.kept_X[:, 1:rep.kept_count], rep.kept_chain[1:rep.kept_count]))
             end
+            @test s.n_kept_divergent == kept_div_count && s.kept_divergent == kept_div_per_chain
             @test s.control[1] == 1.0 && s.next_control[1] == 1.0 && all(isfinite, s.next_control) && all(isfinite, s.X)
             @test !s.stopped && s.status == 0 && s.ess_bulk >= 100 && s.ess_tail >= 100 && s.rhat < 1.01
             @test !isempty(looks) && looks[end][4:6] == [s.ess_bulk, s.ess_tail, s.rhat] && looks[end][1] == s.cut
@@ -901,18 +915,24 @@ end
             # more draws than the window's rows, or draws of another model's dimension, are refused before the entry
             @test_throws ArgumentError Base.invokelatest(P_ONLINE.draws_chart, E, zeros(d, rows + 1), zeros(d, rows + 1))
             @test_throws DimensionMismatch Base.invokelatest(P_ONLINE.draws_chart, E, zeros(d + 1, 8), zeros(d + 1, 8))
-            # Each entry is compiled and prepared on its first use (0.1.20), so entries that only score charts on draws
-            # hold only what `draws_chart` and `frame_draws` read: fresh entries hold no entry, and the two calls build
-            # `draws` and `frame` alone, with the numbers of entries that have run. The step is compiled for the cold
-            # start's layout without running it, and the empty reports are the cold start's.
+            # Scoring from draws prepares only the refit and maps. A later start adds the density and a step
+            # completes the bindings, reusing those same functions. Compare with the entries already run above.
             El = Base.invokelatest(P_ONLINE.online_entries, t; chains = 4, settings)
             built(k, part = :compiled) = Base.invokelatest(EXT_N.entry_built, El, k, part)
+            binding_kinds(e) = filter(k -> Base.invokelatest(EXT_N.entry_built, e, k, :binding),
+                                      (:refit, :maps, :density, :bindings))
+            @test_throws ArgumentError Base.invokelatest(P_ONLINE.online_entries, t; chains = 4, settings, rows = -1)
+            @test hasproperty(El, :bindings) && isempty(binding_kinds(El))
             @test !any(built, EXT_N.ENTRY_KINDS) && !built(:state0, :value) && !built(:groups, :value)
             @test isequal(Base.invokelatest(P_ONLINE.draws_chart, El, Dk, GDk), fitk)
+            @test binding_kinds(El) == (:refit,)
             @test isequal(Base.invokelatest(P_ONLINE.frame_draws, El, fitk.control, Dk),
                           Base.invokelatest(P_ONLINE.frame_draws, E, fitk.control, Dk))
             @test filter(built, EXT_N.ENTRY_KINDS) == (:draws, :frame) && built(:draws, :prepared) &&
                   built(:frame, :prepared) && !built(:state0, :value)
+            @test binding_kinds(El) == (:refit, :maps)
+            from_draws = Base.invokelatest(EXT_N.entry_part, El, :refit, :binding)
+            from_frame = Base.invokelatest(EXT_N.entry_part, El, :maps, :binding)
             layout(x) = x isa AbstractArray ? (typeof(x), size(x)) : typeof(x)
             plan = getfield(El, :plan)
             @test keys(El.state0) == EXT_N.ONLINE_STATE && map(layout, El.state0) == map(layout, EXT_N.plan_state(plan))
@@ -921,6 +941,16 @@ end
             s_l = Base.invokelatest(P_ONLINE.online_start, El, x0)
             @test isequal(El.reports0, NamedTuple{EXT_N.ONLINE_REPORTS}(map(k -> s_l[k], EXT_N.ONLINE_REPORTS)))
             @test isequal(s_l, Base.invokelatest(P_ONLINE.online_start, E, x0))
+            @test binding_kinds(El) == (:refit, :maps, :density)
+            @test isequal(Base.invokelatest(P_ONLINE.carried_start, El, fitk.X0, fitk.control, log.(s.step)),
+                          Base.invokelatest(P_ONLINE.carried_start, E, fitk.X0, fitk.control, log.(s.step)))
+            @test !built(:bindings, :binding)
+            @test isequal(Base.invokelatest(P_ONLINE.online_step, El, seeds, s_l),
+                          Base.invokelatest(P_ONLINE.online_step, E, seeds, s_l))
+            @test built(:bindings, :binding) && keys(El.bindings) == EXT_N.STEP_BINDINGS
+            @test El.bindings === El.bindings
+            @test El.bindings.refit === from_draws.refit && El.bindings.frame_rows === from_frame.frame_rows &&
+                  El.bindings.sits === from_frame.sits
             # Draws in a chart's frame (`frame`): the effects chart's own map, `model_to_frame` (src/online/chart.jl),
             # draw by draw. More draws than the window's rows are mapped a window at a time.
             Je, pe = length(t.effects), length(t.shared)
@@ -964,9 +994,40 @@ end
                                       EXT_N.few_omega(Jc, min(3 + 8, Jc)))
             control_c = EXT_N.few_control_pack(vcat(1.0, zeros(length(Ec.frame_inputs.control) - 1)), cf.dl, cf.UF, cf.e,
                                                cf.B, cf.m, cf.Lp)
+            @test Ec.draws_prepared === nothing && isempty(binding_kinds(Ec))
             frc = Base.invokelatest(P_ONLINE.frame_draws, Ec, control_c, Dk)
+            @test binding_kinds(Ec) == (:maps,)
             want_c = reduce(hcat, [Base.invokelatest(EXT_N.few_inverse, mf, cf, Dk[:, i]) for i in 1:N])
             @test frc.holds && maximum(abs.(frc.R .- want_c)) < 1e-12 && frc.diagonal_condition == fr.diagonal_condition
+            # Fit one window and score it and a held-out set crossing a window boundary. Supplying only these
+            # bindings must suffice. The second pass through the same entries reuses both prepared entries.
+            train = 0.3 .* randn(Xoshiro(11), d, 400)
+            held_out = 0.3 .* randn(Xoshiro(12), d, 402)
+            grads = similar(train)
+            foreach(i -> t.density(view(grads, :, i), train[:, i]), axes(train, 2))
+            no_density(g, x) = error("scoring saved gradients must not evaluate the density")
+            scoring_target = Target(t.names, t.effects, t.form, no_density, t.prior, t.pullback)
+            function score(e)
+                fit = Base.invokelatest(P_ONLINE.draws_chart, e, train, grads)
+                training = Base.invokelatest(P_ONLINE.frame_draws, e, fit.control, train)
+                validation = Base.invokelatest(P_ONLINE.frame_draws, e, fit.control, held_out)
+                @test fit.used == 400 && training.holds && validation.holds && size(validation.R) == size(held_out)
+                (; fit, training, validation)
+            end
+            for family in (P_ONLINE.EffectChartFamily(), few3)
+                make_entries(b) = Base.invokelatest(P_ONLINE.online_entries, scoring_target; chains = 4, settings,
+                                                    family, rows = 400, bindings = b)
+                native = make_entries(nothing)
+                got = score(native)
+                prepared = (native.draws_prepared, native.frame_prepared)
+                @test isequal(got, score(native))
+                @test prepared === (native.draws_prepared, native.frame_prepared)
+                @test binding_kinds(native) == (:refit, :maps)
+                chart_only = Base.invokelatest(EXT_N.online_chart_bindings, t, family; rows = 400, settings)
+                partial = (; chart_only.refit, chart_only.frame_rows, chart_only.sits)
+                supplied = make_entries(partial)
+                @test supplied.bindings === partial && isequal(got, score(supplied))
+            end
             # The daily update. Its Pareto smoothing is arviz_stats' to rounding, on the stored reference
             # (psis_reference.jl): with yesterday's log weights 0 and today's log density minus yesterday's the
             # reference's log ratios, and no pruning (the entry's `lw` is renormalized over the draws it keeps; the

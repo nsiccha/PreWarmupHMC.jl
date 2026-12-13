@@ -299,6 +299,10 @@ end
             @test e isa ArgumentError && occursin("at least 4 points", e.msg)
             e = refusal(() -> complete(rngs, t8; adaptation = :chart, init = pool8, min_completed = 5))
             @test e isa ArgumentError && occursin("min_completed", e.msg)
+            for bad_w in (-0.1, 1.5, NaN)
+                e = refusal(() -> complete(rngs, t8; adaptation = :chart, init = pool8, warn_divergent_fraction = bad_w))
+                @test e isa ArgumentError && occursin("warn_divergent_fraction", e.msg)
+            end
             e = refusal(() -> complete(rngs, t8; adaptation = :chart, init = pool8, first_stage = (; level = 1)))
             @test e isa ArgumentError && occursin("`level`", e.msg)
             # a start from draws: what it takes, checked before any RNG is read
@@ -393,6 +397,48 @@ end
             @test isempty(e.outcome.results)
             @test e.outcome.completion.checks ==
                   (; n = 0, first_ess = nothing, waiting_for_rhat = 0, waiting_for_rhat_all = 0)
+            @test e.outcome.completion.divergent_fraction === nothing
+        end
+
+        @testset "divergent_fraction and warn_divergent_fraction on end-on-evidence completion" begin
+            c8 = cold8[].completion
+            @test c8.divergent_fraction == c8.n_divergent_samples / c8.n_samples
+            # A strictly log-concave 3D target with a steep exponential wall mixes fast to R-hat < 1.01, yet at low
+            # target acceptance (0.3) without chart adaptation produces kept divergences: end-on-evidence still
+            # completes, reports divergent_fraction, and warns above warn_divergent_fraction.
+            function wall_density(g, x)
+                3.5 * x[1] > 60.0 && (fill!(g, NaN); return -Inf)
+                w = 0.05 * exp(3.5 * x[1])
+                lp = -0.5 * (x[1]^2 + x[2]^2 + x[3]^2) - w
+                g[1] = -x[1] - 3.5 * w
+                g[2] = -x[2]
+                g[3] = -x[3]
+                lp
+            end
+            tw = Target(["v", "x[1]", "x[2]"], [2, 3], ones(2), wall_density,
+                        (mu, ls, q) -> (mu .= 0.0; ls .= 0.0; 0.0),
+                        (out, q, cmu, cls, cl) -> (fill!(out, 0.0); nothing))
+            pool_w = 0.3 .* randn(Xoshiro(5), 3, 8)
+            s_low = PreWarmupHMC.OnlineSettings(chains = 4, cap = 0, ess = 30, look = 15, capacity = 64, target = 0.3)
+            wall_events = Any[]
+            out_w = @test_logs (:warn, r"returned draws diverged") match_mode = :any complete(
+                [Xoshiro(i) for i in 1:4], tw; adaptation = :chart, init = pool_w,
+                settings = s_low, warn_divergent_fraction = 0.0, on_progress = e -> push!(wall_events, e))
+            @test out_w.completion.checks.n == count(e -> e.look !== nothing, wall_events)
+            @test wall_events[end].phase === :results
+            @test wall_events[end - 1].look.cut == out_w.completion.cut
+            @test out_w.completion.n_divergent_samples == sum(r.n_divergent_samples for r in out_w.results)
+            @test out_w.completion.n_samples == sum(r.n_samples for r in out_w.results)
+            @test out_w.completion.quorum_met && out_w.completion.n_divergent_samples > 0
+            @test out_w.completion.divergent_fraction == out_w.completion.n_divergent_samples / out_w.completion.n_samples
+            @test occursin("returned draws diverged", out_w.completion.selection_warning)
+            out_s = complete([Xoshiro(i) for i in 1:4], tw; adaptation = :chart, init = pool_w,
+                             settings = s_low, warn_divergent_fraction = out_w.completion.divergent_fraction)
+            @test isempty(out_s.completion.selection_warning)
+            @test out_s.completion.cut == out_w.completion.cut
+            @test out_s.completion.checks == out_w.completion.checks
+            @test out_s.completion.divergent_fraction == out_w.completion.divergent_fraction
+            @test map(r -> r.posterior_position, out_s.results) == map(r -> r.posterior_position, out_w.results)
         end
     end
 end

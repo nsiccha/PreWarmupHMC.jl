@@ -209,13 +209,15 @@ end
 
 function run_chart(p, rngs::AbstractVector, t::Target; init = missing, draws = nothing, min_completed = nothing,
                    settings = nothing, family = nothing, first_stage::NamedTuple = (;),
-                   stop_requested = nothing, kwargs...)
+                   stop_requested = nothing, warn_divergent_fraction::Real = 0.01, kwargs...)
     refuse(kwargs)
     n, d = length(rngs), length(t.names)
     Base.require_one_based_indexing(rngs)
     n > 0 || throw(ArgumentError("At least one RNG is required."))
     min_completed === nothing || min_completed isa Integer && !(min_completed isa Bool) && 1 <= min_completed <= n ||
         throw(ArgumentError("`min_completed` must be an integer in 1:$n."))
+    (isfinite(warn_divergent_fraction) && 0 <= warn_divergent_fraction <= 1) ||
+        throw(ArgumentError("`warn_divergent_fraction` must be finite and in [0, 1]; pass 1.0 to suppress the warning"))
     stop_requested === nothing || applicable(stop_requested) ||
         throw(ArgumentError("stop_requested must be a callable with no arguments"))
     for k in keys(first_stage)
@@ -338,12 +340,22 @@ function run_chart(p, rngs::AbstractVector, t::Target; init = missing, draws = n
     sampling_gradients = sum(costs.all; init = 0)
     retained_gradients = sum(costs.retained; init = 0)
     lockstep = initialization + online_lockstep + result_gradients
+    n_samples_total = cut * length(counted)
+    n_divergent_total = sum(r -> r.n_divergent_samples, results; init = 0)
+    divergent_fraction = n_samples_total > 0 ? n_divergent_total / n_samples_total : nothing
+    selection_warning = ""
+    if ended_on_evidence && divergent_fraction !== nothing && divergent_fraction > warn_divergent_fraction
+        pct = round(100 * divergent_fraction; digits = 2)
+        selection_warning = "$(n_divergent_total) of $(n_samples_total) returned draws diverged ($(pct)%). " *
+            "The warning threshold is $(100 * warn_divergent_fraction)%. Inspect the draws before using this fit."
+        @warn selection_warning
+    end
     completion = (; policy = :chart_route, adaptation = :chart, min_completed = floor,
         n_requested = n, n_started = n, n_completed = length(counted), n_failed = 0, n_stuck = length(left),
         n_omitted = length(left), requested_chain_indices = collect(1:n), started_chain_indices = collect(1:n),
         completed_chain_indices = counted, failed_chain_indices = Int[], stuck_chain_indices = left,
         omitted_chain_indices = left, chains, quorum_met, stop_reason, elapsed_seconds = elapsed,
-        n_samples = cut * length(counted), n_divergent_samples = sum(r -> r.n_divergent_samples, results; init = 0),
+        n_samples = n_samples_total, n_divergent_samples = n_divergent_total, divergent_fraction,
         # WarmupHMC's `gradient_calls` and `attempt_gradient_calls` count actual gradient requests, which the route
         # does not count (above): `nothing`. The route's total is `lockstep_gradient_calls`.
         gradient_calls = nothing, attempt_gradient_calls = nothing, lockstep_gradient_calls = lockstep,
@@ -362,7 +374,7 @@ function run_chart(p, rngs::AbstractVector, t::Target; init = missing, draws = n
                       (; gradients = Int(stage.gradients), below = stage.below, level = stage.level,
                        timed = stage.timed, status = stage.status),
         seeds = (; first_stage = stage === nothing ? nothing : first_seeds, warmup = warmup_seeds), settings,
-        selection_warning = "", checks)
+        selection_warning, checks)
     outcome = (; results, completion)
     update_progress!(p.node, string(stop_reason); result_gradients, online_lockstep_gradients = online_lockstep)
     quorum_met || throw(WarmupHMC.CompletionQuorumError(outcome))
