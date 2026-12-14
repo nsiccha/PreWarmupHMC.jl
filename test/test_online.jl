@@ -715,6 +715,21 @@ end
             # A segment can score a candidate only if it stayed out of that candidate's fit.
             @test all(t -> all(<(t), used[t]), keys(used))
             @test all(r -> !r["learned"] || haskey(r, "new_effect_loss_max"), learning)
+            # The chart is refitted once the transitions have grown by `refit_growth` since its last refit, so that
+            # all refits together cost a fixed multiple of the last and learning's own work is linear in its length
+            # (the user's rule against quadratic cost, snag chart-learning-w-a810138b). Between refits the incumbent
+            # is scored. `refit_growth = 0` refits after every segment, the former rule.
+            refits(growth) = (at = Int[];
+                              Base.invokelatest(P_ONLINE.online_warmup, t, x0, nuts, Xoshiro(2);
+                                                settings = P_ONLINE.OnlineSettings(; chains = 4, segment = 5, cap = 600,
+                                                                                   final = 20, draws = 40, flat_tol = -1.0,
+                                                                                   refit_growth = growth),
+                                                on_segment = s -> push!(at, s.transitions));
+                              at)
+            spaced, every = refits(0.1), refits(0.0)
+            @test length(spaced) >= 3 && all(k -> spaced[k+1] >= 1.1 * spaced[k], 1:length(spaced)-1)
+            @test any(k -> every[k] >= 60 && every[k+1] - every[k] == 5, 1:length(every)-1)
+            @test length(spaced) < length(every)
             # post-sampling chart refresh and carried-chart refit (plain Julia + resumable entries)
             @test run.next_chart !== nothing && all(isfinite, run.next_chart)
             @test size(run.final_x) == (length(t.names), 4) && all(isfinite, run.final_x)

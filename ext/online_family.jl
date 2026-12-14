@@ -21,8 +21,9 @@
 #                                                           `control[1] == 0` (a native target's functions take no
 #                                                           runtime data)
 #   online_chart_maps(t, family; data)                     the four native maps below, prepared by kind and row count
-#   online_chart_refit(t, family; rows, settings, data)     the native refit, prepared for the window's row count
-#                                                           (`data` an exemplar of the runtime data, for the layouts)
+#   online_chart_refit(t, family; rows, settings, data)     the native refit of a window of `rows` rows (the effects
+#                                                           chart's reads only its weighted rows); `data` an exemplar
+#                                                           of the runtime data, for the layouts
 #   online_closed_chart_bindings(t, family, model; rows, settings, data)
 #                                                           the same as ReactiveKernels kernels (`PureKernel`s, their
 #                                                           inputs in the order below), for a model written as graphs
@@ -168,13 +169,34 @@ function online_chart_maps(t::Target, ::EffectChartFamily; data::NamedTuple, bin
     (; model_rows, frame_rows, sits, model_points)
 end
 
+# The rows of a window with weights `w` that the native refit reads: those of positive weight, in their order, then
+# copies of the last of them with weight 0 up to the next power of two (at least 64, at most the window's length),
+# so that a refit costs what its weighted rows cost, not what the whole window does, from a few prepared sizes. A row
+# of weight 0 adds nothing to the refit but rounding (its sums run over fewer terms). With no row of positive weight
+# the window is read whole.
+function online_weighted_rows(w::AbstractVector)
+    N = length(w)
+    on = findall(>(0.0), w)
+    m = length(on)
+    n = m == 0 ? N : min(N, max(64, nextpow(2, m)))
+    n == N && return (; rows = collect(1:N), w = collect(Float64, w))
+    (; rows = vcat(on, fill(on[end], n - m)), w = vcat(Float64.(w[on]), zeros(n - m)))
+end
+
 function online_chart_refit(t::Target, ::EffectChartFamily; rows::Integer, settings::OnlineSettings, data::NamedTuple)
     J, p = length(t.effects), length(t.shared)
-    prepared = prepare_with_data(online_refit_method(t, online_bindings(t), Int(rows), settings.levels, data))
+    b = online_bindings(t)
+    # prepared for each number of rows a refit has read, the window's own first (its rows unweighted or all weighted)
+    prepared = Dict{Int,Any}(Int(rows) => prepare_with_data(online_refit_method(t, b, Int(rows), settings.levels, data)))
+    guard = ReentrantLock()
+    prepared_for(n) = lock(() -> get!(() -> prepare_with_data(online_refit_method(t, b, n, settings.levels, data)),
+                                      prepared, n), guard)
     function refit(X, GX, w, levels, fc)
         c = online_chart_unpack(fc.control, J, p)
-        out = transition!(prepared; X, GX, w, od = c[1], obeta = c[2], orho = c[3], om = c[4], oL = c[5],
-                          levels = Int(levels), data = fc.data)
+        read = online_weighted_rows(w)
+        out = transition!(prepared_for(length(read.rows)); X = X[read.rows, :], GX = GX[read.rows, :], w = read.w,
+                          od = c[1], obeta = c[2], orho = c[3], om = c[4], oL = c[5], levels = Int(levels),
+                          data = fc.data)
         (online_chart_pack(fc.control, out.nd, out.nbeta, out.nrho, out.nm, out.nL),
          online_refit_trace(out.effect_loss, out.pop_loss, out.effects_kept, out.gaussian_kept, out.nrho))
     end

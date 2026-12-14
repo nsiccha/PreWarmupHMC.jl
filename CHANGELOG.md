@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.1.32
+
+- **Chart learning's own work is linear in its length.** The chart is now refitted once the transitions so far
+  have grown by `refit_growth` (default 0.1) since its last refit, not after every segment. A refit costs about what
+  its weighted draws cost, and those grow with the transitions, so refitting after every segment cost time quadratic
+  in the learning length. On the new schedule all refits together cost a fixed multiple of the last one. A segment
+  without a refit scores the incumbent on its new draws (the current chart, or before the first chart the diagonal
+  metric), so the evidence that ends learning is updated every segment. Pass `refit_growth = 0` in the settings to
+  refit after every segment as before. Regenerate emitted entries and start a fresh state: the step takes
+  `refit_growth`, and the state carries `refit_at`.
+- **Chart learning with few chains ends on its evidence.** The learning-shift test now compares its paired
+  statistic with Student's t quantile at the paired chains' degrees of freedom, computed exactly. The former
+  bound was too small at 2 to 4 degrees of freedom: with 4 chains and 31 shared values it was 16.0 instead of
+  30.1, so the test reset the evidence 6.5 times as often as its 1% design and learning could run to its cap.
+  At 16 chains the bound grows by about 2% (5.3 to 5.4 at 31 shared values). Learning can end at a different
+  transition at every chain count.
+- **The effects chart's native refit reads only the rows that carry weight.** It no longer reads the whole
+  16,000-row window. The rows are padded to the next power of two, so the refit is prepared for a few row
+  counts. The population Gaussian now computes each row's terms once for all shared values, not once per pair.
+  Native refits change only by rounding (about 1e-11 relative). Emitted C++ and JAX entries keep the window's
+  static size.
+
 ## 0.1.31
 
 - Cold starts and cold fallbacks now use a diagonal inverse mass from the first transition.

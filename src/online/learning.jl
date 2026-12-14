@@ -10,6 +10,12 @@ using ReactiveKernels: @traceable
     out
 end
 
+# Whether the chart is refitted after the segment that ends at transition `now`, its last refit at transition `at` (0
+# before the first): once the transitions have grown by the share `growth` since then (`OnlineSettings`'
+# `refit_growth`), so after every segment while that share is less than a segment, and always with `growth = 0`. The
+# refits' rows grow with the transitions, so their total cost stays a fixed multiple of the last one's.
+@traceable online_refit_due(now, at, growth) = (growth <= 0.0) | (now >= (1.0 + growth) * at)
+
 # Score the selected chart on the held-out segment, including a retained
 # incumbent. Pass NaNs for an absent incumbent. Ties go to the candidate.
 @traceable function online_select_chart(effect, population, old_effect, old_population)
@@ -92,6 +98,41 @@ end
     out
 end
 
+# Student's t quantile with upper tail `upper` at `df` degrees of freedom, `df` a whole number from 1 to `C` (`C` only
+# bounds the loops, for the traced forms). The t distribution's tail at whole degrees of freedom has a closed form in
+# the angle `phi` with `t = sqrt(df) cot(phi)` (Abramowitz and Stegun 26.7.3 and 26.7.4), increasing in `phi`; the
+# quantile is that `phi`'s, by bisection to the last bit: StatsFuns' `tdistinvccdf(df, upper)` to 2e-12.
+@traceable function online_t_quantile(upper, df, C)
+    odd = false
+    for j in 1:C
+        odd = ifelse(1.0 * j <= df, !odd, odd)
+    end
+    lo = 0.0
+    hi = 0.5 * 3.141592653589793
+    for iteration in 1:100
+        phi = 0.5 * (lo + hi)
+        c = sin(phi)
+        s = cos(phi)
+        # odd df: c + (2/3) c^3 + (2 4)/(3 5) c^5 + ... up to c^(df - 2); even df: 1 + (1/2) c^2 + (1 3)/(2 4) c^4 + ...
+        # up to c^(df - 2)
+        odd_sum = 0.0
+        odd_term = c
+        even_sum = 0.0
+        even_term = 1.0
+        for j in 1:C
+            odd_sum = odd_sum + ifelse(2.0 * j + 1.0 <= df, odd_term, 0.0)
+            even_sum = even_sum + ifelse(2.0 * j <= df, even_term, 0.0)
+            odd_term = odd_term * c * c * (2.0 * j) / (2.0 * j + 1.0)
+            even_term = even_term * c * c * (2.0 * j - 1.0) / (2.0 * j)
+        end
+        tail = ifelse(odd, (phi - s * odd_sum) / 3.141592653589793, 0.5 * (1.0 - s * even_sum))
+        hi = ifelse(tail > upper, phi, hi)
+        lo = ifelse(tail > upper, lo, phi)
+    end
+    phi = 0.5 * (lo + hi)
+    sqrt(df) * cos(phi) / sin(phi)
+end
+
 # Compare to the last reference block, keeping it until exploration changes.
 # Paired chain differences estimate the uncertainty of a change. Spreads
 # around the common mean are compared as log ratios: raw second-moment
@@ -112,11 +153,10 @@ end
     tested = (q == 0) | (paired >= 2.0)
     shifted = new_chain
     upper = 0.01 / (4.0 * max(1, q))
-    z = online_normal_quantile(1.0 - upper, upper)
-    # Small numbers of independent chains need a wider threshold than the
-    # normal limit. These are the first two Student-t quantile corrections.
+    # The paired differences' t statistic against Student's t at paired - 1
+    # degrees of freedom, exact however few the chains (`online_t_quantile`).
     df = max(1.0, paired - 1.0)
-    critical = z + (z^3 + z) / (4.0 * df) + (5.0 * z^5 + 16.0 * z^3 + 3.0 * z) / (96.0 * df * df)
+    critical = online_t_quantile(upper, df, C)
     for k in 1:q
         anchor = 0.0
         for c in 1:C

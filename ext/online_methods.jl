@@ -528,53 +528,76 @@ end
     (QE, GE, CMU, CLS, CL, TB)
 end
 
-# Shared value `k`'s gradient at every row: the model's, the prior's pullback and the part through the location
-# (`online_gaussian`'s `gz`).
-@traceable function online_gz(GX, PULLED, TB, shared, k)
-    GX[:, shared[k]] .+ PULLED[:, shared[k]] .+ TB[:, k]
+# The shared values' gradients at every row, one column a shared value: the model's, the prior's pullback and the
+# part through the location (`online_gaussian`'s `gz`).
+@traceable function online_gz_rows(GX, PULLED, TB, shared)
+    [GX[b, shared[k]] + PULLED[b, shared[k]] + TB[b, k] for b in 1:size(GX, 1), k in 1:length(shared)]
 end
 
-# Row `b`'s term of the population loss of shared value `k`: its shared values whitened by the new Gaussian
-# (`online_forward`), plus their gradient lifted by its factor, squared.
-@traceable function online_pop_term(theta, GX, PULLED, TB, shared, nm, nL, b, k)
-    p = length(shared)
-    centred = zeros(p)
-    for l in 1:p
-        centred[l] = theta[b, l] - nm[l]
+# `online_forward(L, c)` for every row `c` of `C` at once, one column of the result a coordinate: the forward
+# substitution's operations in `online_forward`'s order, each over all the rows, so every row's result is
+# `online_forward`'s to the bit.
+@traceable function online_forward_rows(L, C)
+    N = size(C, 1)
+    n = size(C, 2)
+    Z = zeros(N, n)
+    for i in 1:n
+        s = C[:, i]
+        for k in 1:i-1
+            s = s .- L[i, k] .* Z[:, k]
+        end
+        Z[:, i] = s ./ L[i, i]
     end
-    zeta = online_forward(nL, centred)
-    lifted = 0.0
-    for l in 1:p
-        lifted = lifted + nL[l, k] * (GX[b, shared[l]] + PULLED[b, shared[l]] + TB[b, l])
+    Z
+end
+
+# Every row's term of the population loss of every shared value, one column a shared value: the row's shared values
+# whitened by the new Gaussian (`online_forward_rows`), plus their gradients `GZ` (`online_gz_rows`) lifted by its
+# factor, squared. Each row is whitened once for all shared values, so this costs N p² rather than N p³.
+@traceable function online_pop_terms(theta, GZ, nm, nL)
+    N = size(theta, 1)
+    p = size(theta, 2)
+    centred = [theta[b, l] - nm[l] for b in 1:N, l in 1:p]
+    zeta = online_forward_rows(nL, centred)
+    T = zeros(N, p)
+    for k in 1:p
+        lifted = zeros(N)
+        for l in 1:p
+            lifted = lifted .+ nL[l, k] .* GZ[:, l]
+        end
+        T[:, k] = (lifted .+ zeta[:, k]) .^ 2
     end
-    (lifted + zeta[k])^2
+    T
 end
 
 # The shared values' Gaussian by Batch-and-Match's full step on the weighted rows (`bam_full_step`), its Cholesky
 # factor (the old Gaussian where it is not finite), and the chart's losses on the rows. Sums over the rows are array
-# reductions of the same terms, so they round in another order than `bam_full_step`'s.
+# reductions of the same terms, so they round in another order than `bam_full_step`'s. The rows' gradients, their
+# centred values and their whitened values are computed once for all shared values (`online_gz_rows`,
+# `online_pop_terms`), each term in the same operations as when it was computed per pair.
 @traceable function online_gaussian(theta, GX, PULLED, TB, QE, GE, w, om, oL, shared, lambda_bam, sigma)
     N = size(theta, 1)
     p = size(theta, 2)
     J = size(QE, 2)
     W = sum(w)
     wn = w ./ W
+    GZ = online_gz_rows(GX, PULLED, TB, shared)
     zbar = zeros(p)
     gbar = zeros(p)
     for k in 1:p
         zbar[k] = sum(wn .* theta[:, k])
-        gbar[k] = sum(wn .* online_gz(GX, PULLED, TB, shared, k))
+        gbar[k] = sum(wn .* GZ[:, k])
     end
+    TC = [theta[b, k] - zbar[k] for b in 1:N, k in 1:p]
+    GC = [GZ[b, k] - gbar[k] for b in 1:N, k in 1:p]
     U = zeros(p, p)
     V = zeros(p, p)
     for k in 1:p
-        gk = online_gz(GX, PULLED, TB, shared, k)
         for l in 1:p
-            gl = online_gz(GX, PULLED, TB, shared, l)
             # off the diagonal shrunk by the rows' support `sigma` (`online_support`)
             shrink = ifelse(k == l, 1.0, sigma)
-            ckl = shrink * sum(wn .* (theta[:, k] .- zbar[k]) .* (theta[:, l] .- zbar[l]))
-            gkl = shrink * sum(wn .* (gk .- gbar[k]) .* (gl .- gbar[l]))
+            ckl = shrink * sum(wn .* TC[:, k] .* TC[:, l])
+            gkl = shrink * sum(wn .* GC[:, k] .* GC[:, l])
             U[k, l] = lambda_bam * gkl + (lambda_bam / (1 + lambda_bam)) * gbar[k] * gbar[l]
             V[k, l] = ckl + lambda_bam * ckl
         end
@@ -679,9 +702,10 @@ end
     for j in 1:J
         effect_loss[j] = sum(wn .* (GE[:, j] .+ QE[:, j]) .^ 2)
     end
+    terms = online_pop_terms(theta, GZ, nm, nL)
     pop_loss = zeros(p)
     for k in 1:p
-        pop_loss[k] = sum(wn .* [online_pop_term(theta, GX, PULLED, TB, shared, nm, nL, b, k) for b in 1:N])
+        pop_loss[k] = sum(wn .* terms[:, k])
     end
     (nm, nL, effect_loss, pop_loss, !fine)
 end

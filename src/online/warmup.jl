@@ -1,6 +1,6 @@
-# The warm-up loop: NUTS in segments of a few transitions at a fixed chart, the chart refitted after each segment on
-# the latest draws of the chains that have arrived, a step size per chain; then dual averaging of the step size with
-# the chart frozen, then the kept draws.
+# The warm-up loop: NUTS in segments of a few transitions at a fixed chart, the chart refitted (once the transitions
+# have grown by `refit_growth` since its last refit) on the latest draws of the chains that have arrived, a step size
+# per chain; then dual averaging of the step size with the chart frozen, then the kept draws.
 #
 # Learning has no fixed length: the chart is learned until it has stopped improving ([`online_end`](@ref)). Its clock
 # starts once more than half of the chains are in the posterior's bulk, and the loss it watches is on the new draws of
@@ -16,7 +16,7 @@
     OnlineSettings(; chains = 16, segment = 5, ending = :evidence, flat_segments = 8, flat_tol = 0.1, cap = 4000,
                    bulk = 10.0, learn = :bulk, tolerance = 1.1, warm = 500, final = 100, draws = 500, keep = 0.5,
                    forget = 1.0, levels = 4, window = 0, max_depth = 10, rounds_per_batch = 64, ess = 400.0,
-                   rhat = 1.01, look = 50, capacity = 1000)
+                   rhat = 1.01, look = 50, capacity = 1000, refit_growth = 0.1)
 
 The settings of the warm-up, with their defaults. The chart is learned in segments of
 `segment` transitions per chain. With `ending = :evidence` no warm-up count is set:
@@ -43,6 +43,14 @@ in the bulk, draws made before that are no longer learned from. The newest segme
 `window` draws are held for the fit. With 0, `:count`
 holds as many as the latest `keep` of the learning part can be (whole segments), and `:evidence` holds 16,000.
 `levels` zooms of the search for each effect's `rho`.
+
+The chart is refitted once the transitions so far have grown by the share `refit_growth` since its last refit, and
+after every segment while that share of them is less than a segment. A refit costs about what its weighted draws do,
+and those grow with the transitions, so refits after every segment would cost learning time quadratic in its length;
+on this schedule all of them together cost a fixed multiple of the last, and learning's own work stays linear in its
+length. A segment without a refit scores the incumbent on its new draws for the evidence: the current chart, or
+before the first chart the diagonal metric (`initial_diagonal`). `refit_growth = 0` refits after every segment, the
+former rule.
 
 The resumable entries ([`online_entries`](@ref)) check the stream at batch boundaries every `look` kept draws of the
 median chain. The standard rule requires the minimum bulk and tail effective sample sizes (ESS) across coordinates
@@ -87,6 +95,7 @@ Base.@kwdef struct OnlineSettings
     look::Int = 50
     capacity::Int = 1000
     target::Float64 = ONLINE_TARGET
+    refit_growth::Float64 = 0.1
 end
 
 window_size(s::OnlineSettings) =
@@ -422,7 +431,8 @@ After each segment of `segment` transitions of every chain:
    segment in which it is weighed decides;
 3. a draw is learned from while it is among the latest share `keep` of the transitions so far, with weight
    `(s / now)^forget` ([`online_weights`](@ref));
-4. once at least `max(32, 2 (p + 1))` training draws have weight, the chart is refitted ([`refit_chart`](@ref)).
+4. once at least `max(32, 2 (p + 1))` training draws have weight, the chart is refitted ([`refit_chart`](@ref)) when
+   a refit is due (`refit_growth`, `online_refit_due`); otherwise the incumbent is scored on the watched draws.
    Every chain must map into the candidate and back ([`chart_sits`](@ref)). With `ending = :evidence` the newest
    segment is excluded from training and the candidate must score a finite loss on its watched draws, at most
    the current chart's loss if that is finite. The selected chart supplies the loss even if the current chart wins.
@@ -528,6 +538,7 @@ function online_warmup(t::Target, x0::AbstractMatrix, nuts::OnlineTransition, rn
     learn_until = s.warm - s.final
     E = OnlineEnd(; s.flat_segments, s.flat_tol)
     learning_reference = evidence ? zeros(C, 4 * p + 1) : nothing
+    refit_at = 0.0                                                          # the transitions at the last refit
     capped = false
     transitions = segments = 0
     if carried
@@ -604,7 +615,18 @@ function online_warmup(t::Target, x0::AbstractMatrix, nuts::OnlineTransition, rn
         train_w = evidence ? online_training_weights(w, W.S, transitions) : w
         found_anew = scored = false
         can_fit = count(>(0), train_w) >= min_rows
-        if can_fit
+        due = online_refit_due(Float64(transitions), refit_at, s.refit_growth)
+        if can_fit && !due && evidence && (chart !== nothing || initial_diagonal)
+            # no refit due: the incumbent, the chart or before it the diagonal, scored on the new draws
+            current = chart !== nothing ? new_draw_loss(t, chart, watched) :
+                rules.loss(stack(first, new_rows; dims = 1), stack(r -> r[2], new_rows; dims = 1),
+                           mask, diagonal[1], diagonal[2], t.effects, t.shared)
+            _, scored, effect, population = online_select_chart(NaN, NaN, current...)
+            if scored
+                row["new_effect_loss_max"], row["new_population_loss_max"] = effect, population
+            end
+        elseif can_fit && due
+            refit_at = Float64(transitions)
             X = reduce(hcat, [ch.x for ch in chains])
             previous = chart === nothing ? old : chart
             new_chart, info = fit_window(W, train_w, previous)
@@ -678,7 +700,7 @@ function online_warmup(t::Target, x0::AbstractMatrix, nuts::OnlineTransition, rn
         push!(trace, row)
         if on_report !== nothing
             report = (; segment = segments, transitions, chains, log_step, chart, window = W, lp_now,
-                       evidence = E, learning_reference, capped, counts, row)
+                       evidence = E, learning_reference, refit_at, capped, counts, row)
             if initial_diagonal
                 report = merge(report, (; uncharted_centre = diagonal[1], uncharted_var = diagonal[2],
                                           uncharted_rows = diagonal[3]))

@@ -40,7 +40,7 @@
 # The state the entries carry, in the order `start` and `carried` return it and `step` takes it.
 const ONLINE_STATE = (:phase, :R, :F, :G, :X, :LP, :GX, :log_step, :next_t, :control, :next_control, :uncharted_centre,
     :uncharted_var, :uncharted_rows, :WX, :WGX, :WS,
-    :WLP, :wnext, :wfilled, :lp_now, :learning_reference, :in_since, :ring, :losses, :mark, :since, :learned, :transitions, :segments,
+    :WLP, :wnext, :wfilled, :lp_now, :learning_reference, :refit_at, :in_since, :ring, :losses, :mark, :since, :learned, :transitions, :segments,
     :learned_at, :n_nuts, :n_first_step, :n_model_evaluations, :n_divergent, :n_kept_divergent, :n_kept_nuts, :step, :pool_count,
     :metric_since, :step_count, :step_weight, :inverse_step, :pool_log_step, :step_lag, :step_since, :own_reports,
     :own_steps, :own_metric_since, :own_step_since, :own_start, :completed, :own_step, :anchor, :pool_settled,
@@ -124,6 +124,7 @@ end
     wfilled = 0
     lp_now = online_lowest_fill(C)
     learning_reference = online_zeros_matrix(C, 4 * length(shared) + 1)
+    refit_at = 0.0
     in_since = -1.0
     ring = online_zeros(flat_segments)
     losses = 0.0
@@ -202,7 +203,7 @@ end
     look_row = online_nan_fill(8)
     return phase, R, F, G, X, LP, GX, log_step, next_t, control, next_control, uncharted_centre, uncharted_var,
            uncharted_rows, WX, WGX, WS, WLP, wnext, wfilled,
-           lp_now, learning_reference, in_since, ring, losses, mark, since, learned, transitions, segments, learned_at, n_nuts, n_first_step,
+           lp_now, learning_reference, refit_at, in_since, ring, losses, mark, since, learned, transitions, segments, learned_at, n_nuts, n_first_step,
            n_model_evaluations, n_divergent, n_kept_divergent, n_kept_nuts, step, pool_count, metric_since, step_count, step_weight,
            inverse_step, pool_log_step, step_lag, step_since, own_reports, own_steps, own_metric_since, own_step_since,
            own_start, completed, own_step, anchor, pool_settled, warming, pool_change, pool_error, settled_pooled, start, PR, PF, PG,
@@ -294,6 +295,7 @@ end
     wfilled = 0
     lp_now = online_lowest_fill(C)
     learning_reference = online_zeros_matrix(C, 4 * length(shared) + 1)
+    refit_at = 0.0
     in_since = -1.0
     ring = online_zeros(flat_segments)
     losses = 0.0
@@ -368,7 +370,7 @@ end
     look_row = online_nan_fill(8)
     return phase, R, F, G, X, LP, GX, log_step, next_t, control, next_control, uncharted_centre, uncharted_var,
            uncharted_rows, WX, WGX, WS, WLP, wnext, wfilled,
-           lp_now, learning_reference, in_since, ring, losses, mark, since, learned, transitions, segments, learned_at, n_nuts, n_first_step,
+           lp_now, learning_reference, refit_at, in_since, ring, losses, mark, since, learned, transitions, segments, learned_at, n_nuts, n_first_step,
            n_model_evaluations, n_divergent, n_kept_divergent, n_kept_nuts, step, pool_count, metric_since, step_count, step_weight,
            inverse_step, pool_log_step, step_lag, step_since, own_reports, own_steps, own_metric_since, own_step_since,
            own_start, completed, own_step, anchor, pool_settled, warming, pool_change, pool_error, settled_pooled, start, PR, PF, PG,
@@ -486,6 +488,7 @@ end
 # What the step takes that is the same on every call.
 const STEP_FIXED = (:seeds, :n_seg, :max_depth, :effects, :shared, :form, :default_control, :band, :bulk_band,
     :learn_bulk, :keep, :forget, :target, :gain, :floor_log_step, :flat_segments, :flat_tol, :cap, :min_rows, :levels,
+    :refit_growth,
     :tolerance, :growth, :own_gain, :ess_target, :rhat_below, :look_every, :rounds_per_batch, :buffer,
     :log_first_step,
     # the daily update's carried draws: the effective size they count for (0: none, the standard
@@ -729,7 +732,24 @@ const LEARN_BARRIER = quote
     new_population = online_nan(0.0)
     train_w = online_training_weights(w, WS, t_now)
     can_fit = online_count_positive(train_w) >= min_rows
-    if can_fit
+    refit_now = online_refit_due(t_now, refit_at, refit_growth)
+    if can_fit & !refit_now
+        # no refit due (`online_refit_due`): the incumbent, the chart or before it the diagonal, scored on the new
+        # draws for the evidence (no candidate: `new_effect` and `new_population` are still NaN)
+        if charted
+            previous = online_frame_control(control, effects, shared, form, data)
+            fresh_old = frame_rows(NX, NGX, NLP, previous)
+            losses_old = online_new_draw_loss(fresh_old[1], fresh_old[3], watched, effects, shared)
+        else
+            losses_old = online_diagonal_loss(NX, NGX, watched, uncharted_centre, uncharted_var, effects, shared)
+        end
+        selected = online_select_chart(new_effect, new_population, losses_old[1], losses_old[2])
+        scored = selected[2] & true
+        new_effect = selected[3] + 0.0
+        new_population = selected[4] + 0.0
+    end
+    if can_fit & refit_now
+        refit_at = t_now + 0.0
         if charted
             previous = online_frame_control(control, effects, shared, form, data)
         else

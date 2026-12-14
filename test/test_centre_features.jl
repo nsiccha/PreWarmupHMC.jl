@@ -37,6 +37,14 @@ isdefined(@__MODULE__, :CENTRE_MODEL) || include("centre_model.jl")
     @test first(ext.online_learning_shift(narrow_normal, wide_normal))
     one = ext.online_learning_moments(reshape([1.0], 1, 1), reshape([-1.0], 1, 1), [true], [1], 1, 1)
     @test !last(ext.online_learning_shift(one, one))
+    # The bound is Student's t quantile at the paired chains' degrees of freedom, however few the chains: at 1 and 2
+    # degrees of freedom it has closed forms. With 4 chains and 40 shared values (upper 0.01 / 320) it is 32.8, where
+    # the normal quantile's first two t corrections gave 16.8 and the test reset the evidence 7 times its 1% design.
+    tq = PreWarmupHMC.online_t_quantile
+    @test tq(1e-4, 1.0, 4) ≈ cot(pi * 1e-4) rtol = 1e-12
+    u = 0.01 / 320
+    @test tq(u, 2.0, 3) ≈ (1 - 2u) / sqrt(2u * (1 - u)) rtol = 1e-12
+    @test round(tq(u, 3.0, 4); digits = 1) == 32.8
     repeated = ext.online_learning_moments(repeat(X; inner = (2, 1)), repeat(G; inner = (2, 1)),
                                             trues(2C*n), [1], 2n, C)
     @test repeated[:, 1:4] ≈ reference[:, 1:4]
