@@ -859,6 +859,41 @@ end
             @test rep.finished && barriers > length(groupings) && gdraws == draws && isequal(glooks, looks)
             @test chart_updates > 0
             @test all(k -> isequal(record[k], s[k]), EXT_ONLINE.ONLINE_STATE)
+            # A kept draw is mapped alone where its trajectory ends, never with the rest of the batch's buffer: the
+            # entries have used the map on single rows and on a segment's, whatever `rounds_per_batch` is
+            mapped_rows = [n for (kind, n) in keys(E.bindings.model_rows.maps.prepared) if kind === :model_rows]
+            @test 1 in mapped_rows && issubset(mapped_rows, (1, E.inputs.n_seg))
+            # and it reaches the window in model coordinates: the newest row is the last kept draw, and every row's
+            # log density and gradient are the model's there
+            newest = s.wnext == 0 ? size(s.WX, 1) : s.wnext
+            @test s.WX[newest, :] == pushes[end][2][:, end]
+            @test all(1:s.wfilled) do b
+                g_b = zeros(length(t.names))
+                lp_b = t.density(g_b, s.WX[b, :])
+                isapprox(s.WLP[b], lp_b; rtol = 1e-8, atol = 1e-8) && isapprox(s.WGX[b, :], g_b; rtol = 1e-8, atol = 1e-8)
+            end
+            # The coordinator's replay uses each chain's records once, in order: the same as reading all of them for
+            # every round
+            let rng_r = Xoshiro(21), width = 16, C_r = 5, first_r = 33, last_r = 48
+                rounds_of = [sort(shuffle(rng_r, first_r:last_r)[1:k]) for k in (0, 1, 5, 16, 9)]
+                n_of, flat = length.(rounds_of), zeros(Int, width * C_r)
+                for c in 1:C_r
+                    flat[(c - 1) * width .+ (1:n_of[c])] = rounds_of[c]
+                end
+                place(c, r) = (k = findfirst(==(r), rounds_of[c]); k === nothing ? 0 : (c - 1) * width + k)
+                order_r, count_r = EXT_ONLINE.online_kept_order(flat, n_of, width, first_r, last_r, width * C_r)
+                @test count_r == sum(n_of)
+                @test order_r[1:count_r] == [place(c, r) for r in first_r:last_r for c in 1:C_r if place(c, r) > 0]
+                acc_r, step_r, now_r = rand(rng_r, width * C_r), rand(rng_r, width * C_r), fill(0.5, C_r)
+                used = zeros(Int, C_r)
+                for r in first_r:last_r
+                    mask, acc, at, any_r, used = EXT_ONLINE.online_reports_at(flat, acc_r, step_r, n_of, used, width, r, now_r)
+                    places = place.(1:C_r, r)
+                    @test mask == (places .> 0) && any_r == any(>(0), places)
+                    @test acc == [k > 0 ? acc_r[k] : 0.0 for k in places] && at == [k > 0 ? step_r[k] : 0.5 for k in places]
+                end
+                @test used == n_of
+            end
             # Before the first chart every chain's segment runs on the diagonal metric, not only
             # the first chain a call runs: each chain's position after the next step is its segment's on
             # `uncharted_var`, which differs from its segment's on the unit metric

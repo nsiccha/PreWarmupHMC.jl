@@ -369,10 +369,20 @@ end
 # every chain keeps every other stored draw (the odd ones) and the stride doubles; the draw is then stored if it is
 # still due. `kept` is each chain's number of kept draws after the call.
 @traceable function online_store_push(KS, stored, stride, kept, kept_X, kept_chain, count)
+    placed = online_store_places(stored, stride, kept, kept_chain, count, size(KS, 2))
+    (online_store_fill(KS, placed[1], kept_X), placed[2], placed[3])
+end
+
+# Where each of the store's `columns` columns comes from: a stored draw's column (its own, if it stays), or, beyond
+# `columns`, kept draw `i` as `columns + i`. With each chain's number of stored draws and the stride after the call.
+# The entries call this and `online_store_fill` apart, so that the store, their largest array, is written once.
+@traceable function online_store_places(stored, stride, kept, kept_chain, count, columns)
     C = length(stored)
-    d = size(KS, 1)
-    capacity = div(size(KS, 2), C)
-    S = copy(KS)
+    capacity = div(columns, C)
+    source = fill(0, columns)
+    for q in 1:columns
+        source[q] = q
+    end
     st = copy(stored)
     s = stride
     seen = fill(0, C)
@@ -392,11 +402,7 @@ end
                 for cc in 1:C
                     h = div(st[cc] + 1, 2)
                     for q in 1:h
-                        from = (cc - 1) * capacity + 2 * q - 1
-                        to = (cc - 1) * capacity + q
-                        for jj in 1:d
-                            S[jj, to] = S[jj, from]
-                        end
+                        source[(cc - 1) * capacity + q] = source[(cc - 1) * capacity + 2 * q - 1]
                     end
                     st[cc] = h
                 end
@@ -404,14 +410,30 @@ end
             end
             if (k - 1) % s == 0
                 st[c] = st[c] + 1
-                col = (c - 1) * capacity + st[c]
-                for jj in 1:d
-                    S[jj, col] = kept_X[jj, i]
+                source[(c - 1) * capacity + st[c]] = columns + i
+            end
+        end
+    end
+    (source, st, s)
+end
+@traceable function online_store_fill(KS, source, kept_X)
+    S = copy(KS)
+    columns = size(KS, 2)
+    for q in 1:columns
+        from = source[q]
+        if from > columns
+            for j in 1:size(KS, 1)
+                S[j, q] = kept_X[j, from - columns]
+            end
+        else
+            if from != q
+                for j in 1:size(KS, 1)
+                    S[j, q] = KS[j, from]
                 end
             end
         end
     end
-    (S, st, s)
+    S
 end
 
 # Whether the stream looks now (once the median chain's kept draws, the median rounded toward zero, have reached

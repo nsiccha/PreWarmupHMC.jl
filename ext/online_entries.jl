@@ -507,7 +507,7 @@ const GROUP_CHAINS = (:R, :F, :G, :X, :LP, :GX, :next_t, :step, :start, :PR, :PF
 #   in rows `(c - 1) n + 1 ..`), its mean acceptance, leapfrog steps and divergences;
 # - after a stretch of the stream, in blocks of `rounds_per_batch` entries a chain, in the order of their rounds: each
 #   warming chain's reports (the round, the acceptance, the step size it ran at; `r_n` a chain) and the divergences of
-#   its trajectories (`w_div`), each sampling chain's kept draws (`g_*`, chart coordinates; `g_n` a chain);
+#   its trajectories (`w_div`), each sampling chain's kept draws (`g_*`, model coordinates; `g_n` a chain);
 # - `ran`: the chains that have run since the last barrier.
 const GROUP_OUT = (:NX, :NGX, :NLP, :acceptance, :steps_taken, :seg_div, :r_round, :r_acc, :r_step, :r_n, :g_X, :g_F,
     :g_G, :g_round, :g_acc, :g_steps, :g_div, :g_n, :w_div, :ran)
@@ -973,41 +973,49 @@ const POOL_TAKE = quote
     end
 end
 
-# The kept draws of a call (`kept_X`, `kept_G`, `kept_F` in chart coordinates, `kept_count` of them) into model
-# coordinates, the window (for the `next_control` refresh) and the store.
+# A kept draw: chain c's ended trajectory in model coordinates (`new_kept_X`, its gradient `new_kept_G` and its log
+# density `new_kept_F`), from the chart `fc` if there is one (`charted`). Each draw is mapped alone, where its trajectory
+# ends. So the maps cost what the kept draws cost, however many rounds a batch has, on arrays of one size (which JAX
+# and a natively prepared map need), and chains stepped in groups map their own draws at the same time.
+const KEPT_DRAW = quote
+    if charted
+        one_R = online_column_rows(PR, c)
+        one_G = online_column_rows(PG, c)
+        one_F = online_entry_vector(PF, c)
+        mapped_one = model_rows(one_R, one_G, one_F, fc)
+        one_X = online_copy(mapped_one[1])
+        one_GX = online_copy(mapped_one[2])
+        one_LP = online_copy(mapped_one[3])
+        new_kept_X = online_row(one_X, 1)
+        new_kept_G = online_row(one_GX, 1)
+        new_kept_F = online_first(one_LP)
+    else
+        new_kept_X = online_column(PR, c)
+        new_kept_G = online_column(PG, c)
+        new_kept_F = PF[c]
+    end
+end
+
+# The kept draws of a call (`kept_X`, `kept_G`, `kept_F` in model coordinates, `kept_count` of them) into the window (for
+# the `next_control` refresh) and the store.
 const KEPT_POST = quote
     if kept_count > 0
         kd_add = online_add_kept_div(kept_divergent, kept_chain, kept_div, kept_count)
         kept_divergent = online_copy(kd_add[1])
         n_kept_divergent = n_kept_divergent + kd_add[2]
-        if control[1] != 0.0
-            fc = online_frame_control(control, effects, shared, form, data)
-            k_padded_R = online_pad_columns(kept_X, kept_count)
-            k_padded_G = online_pad_columns(kept_G, kept_count)
-            k_padded_F = online_pad_entries(kept_F, kept_count)
-            KT = online_transpose(k_padded_R)
-            KGT = online_transpose(k_padded_G)
-            kmapped = model_rows(KT, KGT, k_padded_F, fc)
-            KMX = online_copy(kmapped[1])
-            KMGX = online_copy(kmapped[2])
-            KMLP = online_copy(kmapped[3])
-            KMXT = online_transpose(KMX)
-            kept_X = online_zero_tail_columns(KMXT, kept_count)
-        else
-            KMX = online_transpose(kept_X)
-            KMGX = online_transpose(kept_G)
-            KMLP = online_copy(kept_F)
-        end
         kstamp = 1.0
-        kpushed = online_window_push_n(WX, WGX, WS, WLP, wnext, wfilled, KMX, KMGX, KMLP, kept_count, kstamp)
+        kpushed = online_window_push_columns(WX, WGX, WS, WLP, wnext, wfilled, kept_X, kept_G, kept_F, kept_count,
+                                             kstamp)
         WX = online_copy(kpushed[1])
         WGX = online_copy(kpushed[2])
         WS = online_copy(kpushed[3])
         WLP = online_copy(kpushed[4])
         wnext = kpushed[5] + 0
         wfilled = kpushed[6] + 0
-        stored_now = online_store_push(KS, kstored, kstride, kept, kept_X, kept_chain, kept_count)
-        KS = online_copy(stored_now[1])
+        store_columns = size(KS, 2)
+        stored_now = online_store_places(kstored, kstride, kept, kept_chain, kept_count, store_columns)
+        store_source = online_copy(stored_now[1])
+        KS = online_store_fill(KS, store_source, kept_X)
         kstored = online_copy(stored_now[2])
         kstride = stored_now[3] + 0
     end
@@ -1161,11 +1169,9 @@ const GROUP_STREAM = quote
                     step[c] = new_step
                 else
                     slot = (c - 1) * rounds_per_batch + g_n[c] + 1
-                    new_kept_X = online_column(PR, c)
+                    $(online_statements(KEPT_DRAW)...)
                     g_X[:, slot] = new_kept_X
-                    new_kept_F = PF[c]
                     g_F[slot] = new_kept_F
-                    new_kept_G = online_column(PG, c)
                     g_G[:, slot] = new_kept_G
                     g_round[slot] = now_round
                     new_kept_acc = Pacc[c]
@@ -1213,6 +1219,8 @@ end
         kept_F = online_zeros(buf)
         kept_G = online_zeros_matrix(dim, buf)
         nobody_arrived = online_zeros(C)
+        charted = control[1] != 0.0
+        fc = online_frame_control(control, effects, shared, form, data)
         yielded = false
         while !yielded
             lowest = online_lowest_end(start, Pn)
@@ -1250,12 +1258,10 @@ end
                             n_divergent = n_divergent + ifelse(Pdiv[c], 1, 0)
                         else
                             kept_count = kept_count + 1
-                            new_kept_X = online_column(PR, c)
+                            $(online_statements(KEPT_DRAW)...)
                             kept_X[:, kept_count] = new_kept_X
-                            new_kept_F = PF[c]
-                            kept_F = online_with_entry(kept_F, kept_count, new_kept_F)
-                            new_kept_G = online_column(PG, c)
-                            kept_G = online_with_column(kept_G, kept_count, new_kept_G)
+                            kept_F[kept_count] = new_kept_F
+                            kept_G[:, kept_count] = new_kept_G
                             kept_chain[kept_count] = c
                             kept_round[kept_count] = now_round
                             new_kept_acc = Pacc[c]
@@ -1353,15 +1359,16 @@ end
 end
 
 # A group's chains, copied from its record (`b_` and the name) into the coordinator's: chain `c`'s columns, entries or
-# rows of every field a group returns (`GROUP_CHAINS`, `GROUP_OUT`).
+# rows of every field a group returns (`GROUP_CHAINS`, `GROUP_OUT`). Of the kept draws' positions and gradients
+# (`ABSORB_KEPT`), `rounds_per_batch` columns a chain, only the columns that hold draws are copied, one by one.
 const ABSORB_FIELDS = (GROUP_CHAINS..., GROUP_OUT...)
+const ABSORB_KEPT = (:g_X, :g_G)
 online_absorbed(f::Symbol) = Symbol(:b_, f)
 const ABSORB_PARAMS = (:mine, :n_seg, :rounds_per_batch, ABSORB_FIELDS..., map(online_absorbed, ABSORB_FIELDS)...)
 online_absorb_part(f::Symbol) =
     f in (:R, :G, :X, :GX, :PR, :PG) ? (:online_take_columns, :one) :
     f in (:NX, :NGX) ? (:online_take_rows, :n) :
     f === :NLP ? (:online_take_entries, :n) :
-    f in (:g_X, :g_G) ? (:online_take_columns, :W) :
     f in (:r_round, :r_acc, :r_step, :g_F, :g_round, :g_acc, :g_steps, :g_div) ? (:online_take_entries, :W) :
     (:online_take_entries, :one)
 
@@ -1371,8 +1378,21 @@ online_absorb_part(f::Symbol) =
         one = 1
         n = n_seg + 0
         W = rounds_per_batch + 0
+        C = length(mine)
+        for c in 1:C
+            if mine[c]
+                taken = b_g_n[c] + 0
+                for j in 1:taken
+                    slot = (c - 1) * W + j
+                    new_kept_X = online_column(b_g_X, slot)
+                    g_X[:, slot] = new_kept_X
+                    new_kept_G = online_column(b_g_G, slot)
+                    g_G[:, slot] = new_kept_G
+                end
+            end
+        end
         $(map(f -> (h = online_absorb_part(f); :($f = $(h[1])($f, $(online_absorbed(f)), mine, $(h[2])))),
-              ABSORB_FIELDS)...)
+              filter(f -> !(f in ABSORB_KEPT), ABSORB_FIELDS))...)
     end
 end
 
@@ -1401,13 +1421,15 @@ end
         next_batch = rounds + rounds_per_batch - rounds % rounds_per_batch
         first_round = rounds + 1
         span = next_batch - rounds
+        r_used = online_int_zeros(C)
         for j in 1:span
             r = rounds + j
-            at = online_reports_at(r_round, r_acc, r_step, r_n, rounds_per_batch, r, step)
+            at = online_reports_at(r_round, r_acc, r_step, r_n, r_used, rounds_per_batch, r, step)
             if at[4]
                 ended_mask = online_copy(at[1])
                 ended_acc = online_copy(at[2])
                 step_at = online_copy(at[3])
+                r_used = online_copy(at[5])
                 was_settled = pool_settled & true
                 pooled = book_pooled(ended_mask, ended_acc, step_at, pool_count, metric_since, step_count, step_weight,
                                      inverse_step, pool_log_step, step_lag, step_since, own_reports, own_steps,

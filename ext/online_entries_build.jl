@@ -361,20 +361,22 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol)
         nobody_arrived = zeros(C), was_settled = false, nobody_done = bC, before = zeros(C), after_round = 0,
         got = 0, new_kept_X = v, new_kept_F = 0.0, new_kept_G = v, new_kept_acc = 0.0, new_kept_steps = 0,
         new_kept_div = false, new_kept = 0, kd_add = (zeros(Int, C), 0), new_step = 0.0, warm_over = false, at_batch = false,
-        k_padded_R = zeros(d, B), k_padded_G = zeros(d, B), k_padded_F = zeros(B), KT = zeros(B, d), KGT = zeros(B, d),
-        kmapped = (zeros(B, d), zeros(B, d), zeros(B)), KMX = zeros(B, d), KMGX = zeros(B, d), KMLP = zeros(B),
-        KMXT = zeros(d, B), kstamp = 0.0, kpushed = (zeros(N, d), zeros(N, d), zeros(N), zeros(N), 0, 0),
+        one_R = zeros(1, d), one_G = zeros(1, d), one_F = zeros(1), mapped_one = (zeros(1, d), zeros(1, d), zeros(1)),
+        one_X = zeros(1, d), one_GX = zeros(1, d), one_LP = zeros(1), kstamp = 0.0,
+        kpushed = (zeros(N, d), zeros(N, d), zeros(N), zeros(N), 0, 0),
         firsts = (0, 0.0), which = (bC, 0, 0.0), ffc = fc, RT = zeros(C, d), fpoints = zeros(C, d), kw = zeros(N),
         kprev = fc, kfit = refitted, knew = zeros(L), knfc = fc, FXT = zeros(C, d), ktaken = false, everyone = bC,
         # the store and the look (online_ess.jl)
-        stored_now = (zeros(d, K * C), zeros(Int, C), 0), due = (false, 0.0), reached = false, lwhich = (bC, 0, 0.0),
+        store_columns = 0, stored_now = (zeros(Int, K * C), zeros(Int, C), 0), store_source = zeros(Int, K * C),
+        due = (false, 0.0), reached = false, lwhich = (bC, 0, 0.0),
         lcounted = bC, lcut = 0, lstored = 0, diag = (0.0, 0.0, 0.0, false),
         rhat_all = 0.0, awhich = (bC, 0), acounted = bC, acut = 0, astored = 0, adiag = (0.0, 0.0, 0.0, false),
         afinite = false, gradients = 0.0, z_agree = 0.0, need = 0.0, agreement = (0.0, false), z_cut = 0.0, reached_b = false,
         # chains in groups: a segment's chains and divergences, a group's stretch of the stream, the
         # coordinator's replay and merge, the absorb entry's widths
         mine = bC, chain_div = 0, seg_div = zeros(Int, C), none = 0, slot = 0, acc_c = 0.0, acc_r = 0.0, step_r = 0.0,
-        raw = 0.0, own_c = 0.0, own_now = 0.0, new_w = 0, new_n = 0, at = (zeros(C), zeros(C), zeros(C), false),
+        raw = 0.0, own_c = 0.0, own_now = 0.0, new_w = 0, new_n = 0,
+        at = (zeros(C), zeros(C), zeros(C), false, zeros(Int, C)), r_used = zeros(Int, C),
         step_at = zeros(C), order_count = (zeros(Int, B), 0), order = zeros(Int, B), all_ran = false, one = 0, W = 0,
         span = 0, r = 0,
         # every point: its chain count, checked
@@ -383,7 +385,7 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol)
     hints_for(params) = NamedTuple(k => v for (k, v) in pairs(step) if !(k in params))
     kind === :step ? hints_for(STEP_PARAMS) :
     (; group = hints_for(GROUP_PARAMS), coord = hints_for(COORD_PARAMS),
-       absorb = (; chains_checked = 0, one = 0, n = 0, W = 0))
+       absorb = (; chains_checked = 0, C = 0, one = 0, n = 0, W = 0, taken = 0, slot = 0, new_kept_X = v, new_kept_G = v))
 end
 
 # An exemplar of what a group leaves for the barrier (`GROUP_OUT`), for `d` coordinates, `C` chains, segments of `n`
@@ -821,10 +823,9 @@ function PreWarmupHMC.online_step(E::OnlineEntries, seeds::AbstractVector{<:Inte
     names = (ONLINE_STATE..., ONLINE_REPORTS...)
     rule = online_carried_rule(E, carried)
     out = transition!(E.step_prepared; seeds = collect(Int64, seeds), stop, data, rule...,
-                      NamedTuple{names}(map(k -> copy_value(record[k]), names))...)
+                      NamedTuple{names}(map(k -> record[k], names))...)
     outputs_of(out, ONLINE_STATE), outputs_of(out, ONLINE_REPORTS)
 end
-copy_value(x) = x isa AbstractArray ? copy(x) : x
 
 # The daily update's carried draws (rule B), or none: the standard end.
 function online_carried_rule(E::OnlineEntries, carried)
@@ -860,10 +861,10 @@ function online_group_inputs(E::OnlineEntries, seeds, record::NamedTuple, mine::
     r = merge(E.groups.out0, record)
     fixed = map(GROUP_FIXED) do k
         k === :seeds ? collect(Int64, seeds) : k === :data ? data : k === :mine ? collect(Bool, mine) :
-        haskey(E.inputs, k) ? E.inputs[k] : copy_value(r[k])
+        haskey(E.inputs, k) ? E.inputs[k] : r[k]
     end
     names = (GROUP_CHAINS..., GROUP_OUT...)
-    merge(NamedTuple{GROUP_FIXED}(fixed), NamedTuple{names}(map(k -> copy_value(r[k]), names)))
+    merge(NamedTuple{GROUP_FIXED}(fixed), NamedTuple{names}(map(k -> r[k], names)))
 end
 
 function PreWarmupHMC.online_absorb(E::OnlineEntries, record::NamedTuple, part::NamedTuple,
@@ -878,8 +879,8 @@ function online_absorb_inputs(E::OnlineEntries, record::NamedTuple, part::NamedT
     length(mine) == E.chains || throw(DimensionMismatch("`mine` has $(length(mine)) entries for $(E.chains) chains"))
     r = merge(E.groups.out0, record)
     merge((; mine = collect(Bool, mine), n_seg = E.inputs.n_seg, rounds_per_batch = E.inputs.rounds_per_batch),
-          NamedTuple{ABSORB_FIELDS}(map(k -> copy_value(r[k]), ABSORB_FIELDS)),
-          NamedTuple{map(online_absorbed, ABSORB_FIELDS)}(map(k -> copy_value(part[k]), ABSORB_FIELDS)))
+          NamedTuple{ABSORB_FIELDS}(map(k -> r[k], ABSORB_FIELDS)),
+          NamedTuple{map(online_absorbed, ABSORB_FIELDS)}(map(k -> part[k], ABSORB_FIELDS)))
 end
 
 function PreWarmupHMC.online_coordinate(E::OnlineEntries, seeds::AbstractVector{<:Integer}, record::NamedTuple;
@@ -888,7 +889,7 @@ function PreWarmupHMC.online_coordinate(E::OnlineEntries, seeds::AbstractVector{
     r = merge(E.reports0, G.out0, record)
     names = (ONLINE_STATE..., GROUP_OUT..., ONLINE_REPORTS...)
     out = transition!(G.coordinate_prepared; seeds = collect(Int64, seeds), stop, data,
-                      online_carried_rule(E, carried)..., NamedTuple{names}(map(k -> copy_value(r[k]), names))...)
+                      online_carried_rule(E, carried)..., NamedTuple{names}(map(k -> r[k], names))...)
     reports = outputs_of(out, ONLINE_REPORTS)
     merge(r, outputs_of(out, (ONLINE_STATE..., :ran)), reports), reports
 end

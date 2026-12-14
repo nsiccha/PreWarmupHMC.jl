@@ -19,6 +19,22 @@ end
     v
 end
 
+# Column `j` of a matrix as a matrix of one row, and entry `j` of a vector as a vector of one entry: one ended
+# transition's position, gradient and log density, as the chart's `model_rows` takes rows.
+@traceable function online_column_rows(A, j)
+    n = size(A, 1)
+    M = zeros(1, n)
+    for i in 1:n
+        M[1, i] = A[i, j]
+    end
+    M
+end
+@traceable function online_entry_vector(v, j)
+    out = zeros(1)
+    out[1] = v[j]
+    out
+end
+
 # A copy of `A` with row `c` replaced by `v`.
 @traceable function online_with_row(A, c, v)
     B = copy(A)
@@ -122,9 +138,18 @@ end
     (X, GX, S, LP, nxt, fil, pushed)
 end
 
-# The window after the first `count` rows of `NX`, `NGX`, `NLP` that are finite have been pushed, oldest overwritten
-# first, each stamped `now`.
-@traceable function online_window_push_n(WX, WGX, WS, WLP, next, filled, NX, NGX, NLP, count, now)
+# Whether column `b` of `A`, of `B` and entry `b` of `v` are all finite.
+@traceable function online_column_finite(A, B, v, b)
+    ok = isfinite(v[b])
+    for i in 1:size(A, 1)
+        ok = ok & isfinite(A[i, b]) & isfinite(B[i, b])
+    end
+    ok
+end
+
+# The window after the first `count` columns of `NX`, `NGX` and entries of `NLP` that are finite have been pushed as
+# rows, oldest overwritten first, each stamped `now`.
+@traceable function online_window_push_columns(WX, WGX, WS, WLP, next, filled, NX, NGX, NLP, count, now)
     N = length(WS)
     X = copy(WX)
     GX = copy(WGX)
@@ -133,11 +158,11 @@ end
     nxt = next
     fil = filled
     for b in 1:count
-        if online_row_finite(NX, NGX, NLP, b)
+        if online_column_finite(NX, NGX, NLP, b)
             i = nxt + 1
-            for k in 1:size(NX, 2)
-                X[i, k] = NX[b, k]
-                GX[i, k] = NGX[b, k]
+            for k in 1:size(NX, 1)
+                X[i, k] = NX[k, b]
+                GX[i, k] = NGX[k, b]
             end
             S[i] = now
             LP[i] = NLP[b]
@@ -900,39 +925,46 @@ end
 #
 # The warming chains' reports in round `round`: as the stream's round would hand them to the pooled step size, the
 # reporting chains (1/0), their acceptance (0 elsewhere) and the step size each trajectory ran at (`step` elsewhere,
-# which the pooled step size does not read there), and whether any chain reported.
-@traceable function online_reports_at(r_round, r_acc, r_step, r_n, width, round, step)
+# which the pooled step size does not read there), whether any chain reported, and how many of each chain's reports are
+# now used. `used` is that number before the round. The rounds are asked for in order and a chain ends at most one
+# trajectory a round, so only a chain's next report can be this round's: a batch costs its rounds times the chains.
+@traceable function online_reports_at(r_round, r_acc, r_step, r_n, used, width, round, step)
     C = length(r_n)
     mask = zeros(C)
     acc = zeros(C)
     at = copy(step)
+    now_used = copy(used)
     any = false
     for c in 1:C
-        for j in 1:width
-            k = (c - 1) * width + j
-            if (j <= r_n[c]) & (r_round[k] == round)
+        if used[c] < r_n[c]
+            k = (c - 1) * width + used[c] + 1
+            if r_round[k] == round
                 mask[c] = 1.0
                 acc[c] = r_acc[k]
                 at[c] = r_step[k]
+                now_used[c] = used[c] + 1
                 any = true
             end
         end
     end
-    (mask, acc, at, any)
+    (mask, acc, at, any, now_used)
 end
 
-# The kept draws in (round, chain) order, rounds `first .. last`: their places in the groups' records and how many.
+# The kept draws in (round, chain) order, rounds `first .. last`: their places in the groups' records and how many. As
+# in `online_reports_at`, each chain's records are used once, in order.
 @traceable function online_kept_order(g_round, g_n, width, first, last, B)
     C = length(g_n)
     order = fill(0, B)
+    used = fill(0, C)
     count = 0
     for r in first:last
         for c in 1:C
-            for j in 1:width
-                k = (c - 1) * width + j
-                if (j <= g_n[c]) & (g_round[k] == r)
+            if used[c] < g_n[c]
+                k = (c - 1) * width + used[c] + 1
+                if g_round[k] == r
                     count = count + 1
                     order[count] = k
+                    used[c] = used[c] + 1
                 end
             end
         end
@@ -1161,36 +1193,6 @@ end
         end
     end
     out
-end
-
-# Columns `count + 1 .. end` of `A` filled with column 1 (so unused buffer slots carry a real draw into `model_rows`),
-# and the same for entries of a vector `v`. Requires `count >= 1`.
-@traceable function online_pad_columns(A, count)
-    B = copy(A)
-    for c in count+1:size(A, 2)
-        for i in 1:size(A, 1)
-            B[i, c] = A[i, 1]
-        end
-    end
-    B
-end
-@traceable function online_pad_entries(v, count)
-    u = copy(v)
-    for c in count+1:length(v)
-        u[c] = v[1]
-    end
-    u
-end
-
-# Columns `count + 1 .. end` of `A` zeroed (the unused tail of a report buffer).
-@traceable function online_zero_tail_columns(A, count)
-    B = copy(A)
-    for c in count+1:size(A, 2)
-        for i in 1:size(A, 1)
-            B[i, c] = 0.0
-        end
-    end
-    B
 end
 
 # A value as a new one (RKM assigns a local from a call), and the constants RKM cannot take as bare names.

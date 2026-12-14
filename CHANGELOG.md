@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.33
+
+- **A stream barrier's maps cost what the kept draws cost, not what the buffer holds.** The coordinator mapped all
+  `chains * rounds_per_batch` columns of its buffer into model coordinates however few draws had been kept. Each kept
+  draw is now mapped alone when its trajectory ends, by `online_group` (so in parallel, if the groups run so) and by
+  `online_step`, and the coordinator maps none. A larger `rounds_per_batch` now spreads a barrier's fixed work over
+  more rounds.
+- **Fewer copies of the buffers and the store.** `online_step`, `online_group`, `online_absorb` and
+  `online_coordinate` no longer copy every array they are given (they read them and return new ones, as before), the
+  store of kept draws is written once a barrier, and putting the groups' records in round order no longer reads every
+  record for every round.
+- `online_step` and every grouping still give the same draws, bit for bit. Draws can differ from 0.1.31's in the last
+  bits, as a map of one row may round differently from a map of many.
+- **Regenerate emitted entries together.** A group's record now holds its kept draws in model coordinates, so a
+  group, absorb or coordinate entry from an earlier version must not be mixed with these. The state is unchanged.
+
 ## 0.1.32
 
 - **Chart learning's own work is linear in its length.** The chart is now refitted once the transitions so far
