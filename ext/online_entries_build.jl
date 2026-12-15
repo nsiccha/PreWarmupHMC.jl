@@ -382,9 +382,10 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol)
                             anchor = 1, live = zeros(N, d), fc, holds = false, zero_lp = zeros(N), into = frame(N),
                             scales = (v, v, valid)))
     end
-    # draws in a chart's frame: the window's `N` rows
-    kind === :frame && return (; D = zeros(d, N), control = zeros(L), fc, DT = zeros(N, d), holds = false,
-                                 R = zeros(d, N), zero_gradients = zeros(N, d), zero_lp = zeros(N), into = frame(N))
+    # draws and their gradients in a chart's frame: the window's `N` rows
+    kind === :frame && return (; D = zeros(d, N), GD = zeros(d, N), control = zeros(L), fc, DT = zeros(N, d),
+                                 GDT = zeros(N, d), holds = false, R = zeros(d, N), G = zeros(d, N),
+                                 zero_lp = zeros(N), into = frame(N))
     # the day's result (online_daily.jl): the window's `N` columns, the step's store of `K` draws a chain
     kind === :result && return (; X = zeros(d, N), lw = zeros(N), lpc = zeros(N), ncarried = 0, ess_c = 0.0,
                                   KS = zeros(d, K * C), kstride = 0, counted = fill(false, C), cut = 0, ess_f = 0.0,
@@ -570,7 +571,7 @@ function build_entry_part(E::OnlineEntries, kind::Symbol, ::Val{:inputs})
                           capacity = K, data) :
     kind in (:draws, :scaled_draws) ? (; D = zeros(d, N), GD = zeros(d, N), logw = zeros(N), ndraws = N, chains = C, default_control,
                         effects, shared, form, q.min_rows, levels = q.levels, data) :
-    kind === :frame ? (; D = zeros(d, N), control = zeros(L), effects, shared, form, data) :
+    kind === :frame ? (; D = zeros(d, N), GD = zeros(d, N), control = zeros(L), effects, shared, form, data) :
     kind === :weigh ? weigh_inputs_of(d, N, q.ess) :
     kind === :result ? (; X = zeros(d, N), lw = fill(-Inf, N), lpc = zeros(N), ncarried = 0, ess_c = 0.0,
                          KS = zeros(d, K * C), kstride = 1, counted = fill(false, C), cut = 0, ess_f = 0.0) :
@@ -627,7 +628,7 @@ function build_entry_part(E::OnlineEntries, kind::Symbol, ::Val{:compiled})
                               hints, outputs = SCALED_DRAW_OUTPUTS) :
     kind === :frame ? compile_state_transition(online_frame_phase, online_frame_map!, inputs;
                                                bindings = frame_bindings(E),
-                                               hints, outputs = (:R, :holds)) :
+                                               hints, outputs = (:R, :G, :holds)) :
     kind === :weigh ? compile_state_transition(online_weigh_phase, online_daily_weigh!, inputs;
                                                hints, outputs = DAILY_WEIGH_OUTPUTS) :
     kind === :result ? compile_state_transition(online_result_phase, online_daily_result!, inputs;
@@ -855,8 +856,8 @@ function PreWarmupHMC.draws_start(E::OnlineEntries, D::AbstractMatrix, GD::Abstr
     PreWarmupHMC.carried_start(E, fit, log_step; data)
 end
 
-function PreWarmupHMC.frame_draws(E::OnlineEntries, control::AbstractVector, D::AbstractMatrix;
-                                  data::NamedTuple = E.frame_inputs.data)
+function map_frame_draws(E::OnlineEntries, control::AbstractVector, D::AbstractMatrix,
+                         GD::Union{AbstractMatrix,Nothing}, data::NamedTuple)
     L = length(E.frame_inputs.control)
     length(control) == L || throw(DimensionMismatch(
         "a control of $(length(control)) numbers, but these entries' chart takes $L: a chart of another family, or " *
@@ -868,22 +869,64 @@ function PreWarmupHMC.frame_draws(E::OnlineEntries, control::AbstractVector, D::
     size(D, 1) == d || throw(DimensionMismatch("the draws have $(size(D, 1)) coordinates, the model $d"))
     M = size(D, 2)
     M > 0 || throw(ArgumentError("no draws to map"))
+    if GD !== nothing
+        size(GD) == size(D) || throw(DimensionMismatch("the gradients GD are $(size(GD)), the draws D $(size(D))"))
+    end
     prepared = E.frame_prepared
     c = collect(Float64, control)
     R, holds = fill(NaN, d, M), true
+    G = GD === nothing ? nothing : fill(NaN, d, M)
+    zero_GD = GD === nothing ? zeros(d, N) : nothing
     # the window's shape, a batch at a time: the batch's draws first, then copies of its last
     for lo in 1:N:M
         hi = min(lo + N - 1, M)
+        len = hi - lo + 1
         Dp = repeat(Float64.(D[:, hi]), 1, N)
-        Dp[:, 1:hi-lo+1] .= D[:, lo:hi]
-        out = outputs_of(transition!(prepared; D = Dp, control = c, data), (:R, :holds))
+        Dp[:, 1:len] .= D[:, lo:hi]
+        GDp = if GD === nothing
+            zero_GD
+        else
+            gp = repeat(Float64.(GD[:, hi]), 1, N)
+            gp[:, 1:len] .= GD[:, lo:hi]
+            gp
+        end
+        out = outputs_of(transition!(prepared; D = Dp, GD = GDp, control = c, data), (:R, :G, :holds))
         holds &= out.holds
         holds || break
-        R[:, lo:hi] .= out.R[:, 1:hi-lo+1]
+        R[:, lo:hi] .= out.R[:, 1:len]
+        if G !== nothing
+            G[:, lo:hi] .= out.G[:, 1:len]
+        end
     end
-    holds || fill!(R, NaN)
+    if !holds
+        fill!(R, NaN)
+        G !== nothing && fill!(G, NaN)
+    end
+    R, G, holds
+end
+
+function PreWarmupHMC.frame_draws(E::OnlineEntries, control::AbstractVector, D::AbstractMatrix;
+                                  data::NamedTuple = E.frame_inputs.data)
+    R, _, holds = map_frame_draws(E, control, D, nothing, data)
     (; R, holds, condition = holds ? PreWarmupHMC.draws_condition(R) : NaN,
      diagonal_condition = PreWarmupHMC.diagonal_condition(D))
+end
+
+function PreWarmupHMC.frame_draws(E::OnlineEntries, control::AbstractVector, D::AbstractMatrix, GD::AbstractMatrix;
+                                  data::NamedTuple = E.frame_inputs.data)
+    R, G, holds = map_frame_draws(E, control, D, GD, data)
+    loss = holds ? PreWarmupHMC.frame_loss(R, G) : fill(NaN, size(R, 1))
+    (; R, G, holds, loss)
+end
+
+function PreWarmupHMC.frame_draws(E::OnlineEntries, fit::NamedTuple, D::AbstractMatrix, GD::AbstractMatrix;
+                                  data::NamedTuple = E.frame_inputs.data)
+    haskey(fit, :control) || throw(ArgumentError("expected a chart fit with a `control` field"))
+    d = size(E.frame_inputs.D, 1)
+    metric = PreWarmupHMC.resolve_frame_loss_metric(d, fit)
+    R, G, holds = map_frame_draws(E, fit.control, D, GD, data)
+    loss = holds ? online_metric_column_loss(R, G, metric...) : fill(NaN, d)
+    (; R, G, holds, loss)
 end
 
 """

@@ -1199,28 +1199,133 @@ end
             @test El.bindings === El.bindings
             @test El.bindings.refit === from_draws.refit && El.bindings.frame_rows === from_frame.frame_rows &&
                   El.bindings.sits === from_frame.sits
-            # Draws in a chart's frame (`frame`): the effects chart's own map, `model_to_frame` (src/online/chart.jl),
-            # draw by draw. More draws than the window's rows are mapped a window at a time.
+            # Draws (and gradients) in a chart's frame (`frame`): the effects chart's own map (`chart_point`,
+            # `whiten`, `frame_gradient`, src/online/chart.jl), draw by draw. More draws than the window's rows are
+            # mapped a window at a time.
             Je, pe = length(t.effects), length(t.shared)
             chart_k = P_ONLINE.chart_from_vector(fitk.control[2:end], Je, pe)
             fr = Base.invokelatest(P_ONLINE.frame_draws, E, fitk.control, Dk)
-            want_R = reduce(hcat, [P_ONLINE.model_to_frame(t, chart_k, Dk[:, i]) for i in 1:N])
+            want_pts = [P_ONLINE.chart_point(t, chart_k, Dk[:, i], GDk[:, i]) for i in 1:N]
+            want_R = reduce(hcat, [P_ONLINE.whiten(t, chart_k, pt[1]) for pt in want_pts])
+            want_G = reduce(hcat, [P_ONLINE.frame_gradient(t, chart_k, pt[2]) for pt in want_pts])
             @test fr.holds && size(fr.R) == size(Dk) && maximum(abs.(fr.R .- want_R)) < 1e-12
             @test fr.condition == P_ONLINE.draws_condition(fr.R) &&
                   fr.diagonal_condition == P_ONLINE.draws_condition(Dk ./ std(Dk; dims = 2))
             @test 1 <= fr.condition < Inf && 1 <= fr.diagonal_condition < Inf
+            frg = Base.invokelatest(P_ONLINE.frame_draws, E, fitk.control, Dk, GDk)
+            @test keys(frg) == (:R, :G, :holds, :loss) && frg.holds
+            @test frg.R == fr.R && maximum(abs.(frg.G .- want_G)) < 1e-12
+            @test length(frg.loss) == d && frg.loss == P_ONLINE.frame_loss(frg.R, frg.G)
+            ref_loss = EXT_N.online_new_draw_loss(permutedims(frg.R), permutedims(frg.G), trues(N), t.effects, t.shared)
+            @test maximum(frg.loss[t.effects]) ≈ ref_loss[1] && maximum(frg.loss[t.shared]) ≈ ref_loss[2]
             copies = cld(rows + 1, N)
             fr_many = Base.invokelatest(P_ONLINE.frame_draws, E, fitk.control, repeat(Dk, 1, copies))
             @test fr_many.holds && size(fr_many.R, 2) == copies * N > rows && isequal(fr_many.R, repeat(fr.R, 1, copies))
-            # a control whose chart does not sit (its factor's last diagonal 0): `holds` false, `R` and `condition` NaN
+            frg_many = Base.invokelatest(P_ONLINE.frame_draws, E, fitk.control, repeat(Dk, 1, copies), repeat(GDk, 1, copies))
+            @test frg_many.holds && isequal(frg_many.R, repeat(frg.R, 1, copies)) &&
+                  isequal(frg_many.G, repeat(frg.G, 1, copies)) && frg_many.loss ≈ frg.loss
+            # a control whose chart does not sit (its factor's last diagonal 0): `holds` false, `R`, `G`, `loss` NaN
             fr_bad = Base.invokelatest(P_ONLINE.frame_draws, E, bad_control, Dk)
             @test !fr_bad.holds && all(isnan, fr_bad.R) && isnan(fr_bad.condition) &&
                   fr_bad.diagonal_condition == fr.diagonal_condition
-            # no chart (flag 0, as `draws_chart` gives from too few draws), a control of another length, draws of another
-            # dimension: refused before the entry
+            frg_bad = Base.invokelatest(P_ONLINE.frame_draws, E, bad_control, Dk, GDk)
+            @test !frg_bad.holds && all(isnan, frg_bad.R) && all(isnan, frg_bad.G) &&
+                  length(frg_bad.loss) == d && all(isnan, frg_bad.loss)
+            # no chart (flag 0, as `draws_chart` gives from too few draws), wrong lengths, mismatched GD, bad fit
             @test_throws ArgumentError Base.invokelatest(P_ONLINE.frame_draws, E, fitf.control, Dk)
+            @test_throws ArgumentError Base.invokelatest(P_ONLINE.frame_draws, E, fitf.control, Dk, GDk)
             @test_throws DimensionMismatch Base.invokelatest(P_ONLINE.frame_draws, E, fitk.control[1:end-1], Dk)
             @test_throws DimensionMismatch Base.invokelatest(P_ONLINE.frame_draws, E, fitk.control, zeros(d + 1, 8))
+            @test_throws DimensionMismatch Base.invokelatest(P_ONLINE.frame_draws, E, fitk.control, Dk, zeros(d, N - 1))
+            @test_throws ArgumentError Base.invokelatest(P_ONLINE.frame_draws, E, (; inverse_mass = ones(d)), Dk, GDk)
+            @test_throws DimensionMismatch Base.invokelatest(P_ONLINE.frame_draws, E,
+                                                             (; control = bad_control, inverse_mass = ones(d + 1)), Dk, GDk)
+            # Standalone `frame_loss`: unit, diagonal (with and without `metric_valid` / `centre`), and low-rank metric
+            # against dense oracle, exact zero on a matching Gaussian, NamedTuple dispatch, edge cases, and single-source
+            # ReactiveKernels C++ emission.
+            @test P_ONLINE.frame_loss(zeros(3, 0), zeros(3, 0)) |> v -> length(v) == 3 && all(isnan, v)
+            @test P_ONLINE.frame_loss(zeros(0, 4), zeros(0, 4)) == Float64[]
+            lrng = Xoshiro(77)
+            ld, lM, lk = 6, 40, 2
+            c_lr = randn(lrng, ld)
+            D_lr = exp.(0.6 .* randn(lrng, ld))
+            U_lr = Matrix(qr(randn(lrng, ld, lk)).Q)[:, 1:lk]
+            S_lr = [0.25, 4.0]
+            A_lr = Diagonal(sqrt.(D_lr)) * (I + U_lr * Diagonal(sqrt.(S_lr) .- 1.0) * U_lr')
+            M_inv = A_lr * A_lr'
+            Z_std = randn(lrng, ld, lM)
+            R_gauss = c_lr .+ A_lr * Z_std
+            G_gauss = -(M_inv \ (R_gauss .- c_lr))
+            @test maximum(P_ONLINE.frame_loss(R_gauss, G_gauss; inverse_mass = D_lr, directions = U_lr,
+                                              variances = S_lr, centre = c_lr)) < 1e-26
+            # Padded inactive zero column with variance 1 gives the exact same loss.
+            U_pad = hcat(U_lr, zeros(ld))
+            S_pad = vcat(S_lr, 1.0)
+            R_arb, G_arb = randn(lrng, ld, lM), randn(lrng, ld, lM)
+            Z_oracle = A_lr \ (R_arb .- c_lr)
+            GZ_oracle = A_lr' * G_arb
+            loss_oracle = vec(mean((Z_oracle .+ GZ_oracle) .^ 2; dims = 2))
+            loss_lr = P_ONLINE.frame_loss(R_arb, G_arb; inverse_mass = D_lr, directions = U_lr,
+                                          variances = S_lr, centre = c_lr)
+            @test loss_lr ≈ loss_oracle rtol = 1e-12
+            @test P_ONLINE.frame_loss(R_arb, G_arb; inverse_mass = D_lr, directions = U_pad,
+                                      variances = S_pad, centre = c_lr) ≈ loss_lr rtol = 1e-13
+            @test P_ONLINE.frame_loss(R_arb, G_arb,
+                                      (; inverse_mass = D_lr, metric_directions = U_pad,
+                                         metric_variances = S_pad, centre = c_lr)) ≈ loss_lr rtol = 1e-13
+            # Diagonal + centre matches internal `online_diagonal_loss`.
+            loss_diag = P_ONLINE.frame_loss(R_arb, G_arb; inverse_mass = D_lr, centre = c_lr)
+            od_loss = EXT_N.online_diagonal_loss(permutedims(R_arb), permutedims(G_arb), trues(lM), c_lr, D_lr,
+                                                 [1, 2, 3], [4, 5, 6])
+            @test maximum(loss_diag[1:3]) ≈ od_loss[1] && maximum(loss_diag[4:6]) ≈ od_loss[2]
+            # `metric_valid` follows `online_carried_metric`: invalid entries fall back to mass 1.0.
+            mv = Bool[true, false, true, true, false, true]
+            bad_mass = copy(D_lr)
+            bad_mass[2] = Inf
+            bad_mass[4] = -2.0
+            eff_mass = [D_lr[1], 1.0, D_lr[3], 1.0, 1.0, D_lr[6]]
+            @test P_ONLINE.frame_loss(R_arb, G_arb; inverse_mass = bad_mass, metric_valid = mv) ≈
+                  P_ONLINE.frame_loss(R_arb, G_arb; inverse_mass = eff_mass) rtol = 1e-14
+            @test P_ONLINE.frame_loss(R_arb, G_arb, (; inverse_mass = bad_mass, metric_valid = mv)) ≈
+                  P_ONLINE.frame_loss(R_arb, G_arb; inverse_mass = eff_mass) rtol = 1e-14
+            # Refusal checks on malformed `frame_loss` arguments.
+            @test_throws DimensionMismatch P_ONLINE.frame_loss(R_arb, G_arb[:, 1:end-1])
+            @test_throws DimensionMismatch P_ONLINE.frame_loss(R_arb, G_arb; inverse_mass = ones(ld + 1))
+            @test_throws DimensionMismatch P_ONLINE.frame_loss(R_arb, G_arb; centre = zeros(ld + 1))
+            @test_throws ArgumentError P_ONLINE.frame_loss(R_arb, G_arb; inverse_mass = bad_mass)
+            @test_throws ArgumentError P_ONLINE.frame_loss(R_arb, G_arb; metric_valid = mv)
+            @test_throws ArgumentError P_ONLINE.frame_loss(R_arb, G_arb; directions = U_lr)
+            @test_throws ArgumentError P_ONLINE.frame_loss(R_arb, G_arb; variances = S_lr)
+            @test_throws ArgumentError P_ONLINE.frame_loss(R_arb, G_arb; directions = 2.0 .* U_lr, variances = S_lr)
+            @test_throws ArgumentError P_ONLINE.frame_loss(R_arb, G_arb; directions = hcat(U_lr, zeros(ld)),
+                                                           variances = vcat(S_lr, 2.0))
+            @test_throws ArgumentError P_ONLINE.frame_loss(R_arb, G_arb; centre = [NaN; zeros(ld - 1)])
+            # Traceability check: `online_metric_column_loss` compiles cleanly through ReactiveKernels (k = 0 and k = 2)
+            # and emits portable C++ (via ReactiveKernelMethods' matrix ABI) and JAX source.
+            @eval ReactiveKernels.@kernel _test_loss_k(R::Matrix{Float64}, G::Matrix{Float64}, centre::Vector{Float64},
+                                                       inverse_mass::Vector{Float64}, directions::Matrix{Float64},
+                                                       variances::Vector{Float64}) = begin
+                loss = P_ONLINE.online_metric_column_loss(R, G, centre, inverse_mass, directions, variances)
+            end
+            prep_l = ReactiveKernels.prepare(_test_loss_k; want = :loss)
+            for (U_t, S_t, want_t) in ((zeros(ld, 0), Float64[], loss_diag), (U_lr, S_lr, loss_lr))
+                @test Base.invokelatest(prep_l, R_arb, G_arb, c_lr, D_lr, U_t, S_t) ≈ want_t rtol = 1e-13
+            end
+            @test !isempty(string(ReactiveKernels.jax_source(_test_loss_k;
+                have = (:R, :G, :centre, :inverse_mass, :directions, :variances), want = :loss)))
+            @eval ReactiveKernelMethods.@kernel _test_loss_phase(R, G, centre, inverse_mass, directions, variances) = begin
+                d = size(R, 1)
+            end
+            @eval ReactiveKernelMethods.@kernel _test_loss_step!(s) = begin
+                loss = P_ONLINE.online_metric_column_loss(s.R, s.G, s.centre, s.inverse_mass, s.directions, s.variances)
+                return loss
+            end
+            loss_ins = (; R = R_arb, G = G_arb, centre = c_lr, inverse_mass = D_lr,
+                        directions = U_lr, variances = S_lr)
+            loss_entry = ReactiveKernelMethods.compile_state_transition(
+                _test_loss_phase, _test_loss_step!, loss_ins;
+                hints = merge(loss_ins, (; loss = zeros(ld))), outputs = (:loss,))
+            @test !isempty(string(ReactiveKernelMethods.cpp_source(loss_entry)))
             # the yardstick: the square root of the covariance's largest over its smallest eigenvalue
             @test P_ONLINE.draws_condition([1.0 -1.0 0.0 0.0; 0.0 0.0 2.0 -2.0]) ≈ 2.0
             @test P_ONLINE.draws_condition([1.0 -1.0 0.0 0.0; 0.0 0.0 1.0 -1.0]) ≈ 1.0
@@ -1247,12 +1352,21 @@ end
             @test binding_kinds(Ec) == (:maps,)
             want_c = reduce(hcat, [Base.invokelatest(EXT_N.few_inverse, mf, cf, Dk[:, i]) for i in 1:N])
             @test frc.holds && maximum(abs.(frc.R .- want_c)) < 1e-12 && frc.diagonal_condition == fr.diagonal_condition
+            frcg = Base.invokelatest(P_ONLINE.frame_draws, Ec, control_c, Dk, GDk)
+            @test frcg.holds && frcg.R == frc.R && frcg.loss == P_ONLINE.frame_loss(frcg.R, frcg.G)
+            # Check FewChartFamily's mapped frame gradients against the target's own frame density gradient at each point.
+            want_cg = reduce(hcat, [Base.invokelatest(EXT_N.few_frame, mf, cf, want_c[:, i]).g for i in 1:N])
+            @test maximum(abs.(frcg.G .- want_cg)) < 1e-11
+            few_ref_loss = EXT_N.online_new_draw_loss(permutedims(frcg.R), permutedims(frcg.G), trues(N), tc.effects, tc.shared)
+            @test maximum(frcg.loss[tc.effects]) ≈ few_ref_loss[1] && maximum(frcg.loss[tc.shared]) ≈ few_ref_loss[2]
             # Fit one window and score it and a held-out set crossing a window boundary. Supplying only these
             # bindings must suffice. The second pass through the same entries reuses both prepared entries.
             train = 0.3 .* randn(Xoshiro(11), d, 400)
             held_out = 0.3 .* randn(Xoshiro(12), d, 402)
             grads = similar(train)
+            held_grads = similar(held_out)
             foreach(i -> t.density(view(grads, :, i), train[:, i]), axes(train, 2))
+            foreach(i -> t.density(view(held_grads, :, i), held_out[:, i]), axes(held_out, 2))
             no_density(g, x) = error("scoring saved gradients must not evaluate the density")
             scoring_target = Target(t.names, t.effects, t.form, no_density, t.prior, t.pullback)
             function score(e)
@@ -1260,11 +1374,18 @@ end
                 training = Base.invokelatest(P_ONLINE.frame_draws, e, fit.control, train)
                 validation = Base.invokelatest(P_ONLINE.frame_draws, e, fit.control, held_out)
                 @test fit.used == 400 && training.holds && validation.holds && size(validation.R) == size(held_out)
+                val_grad = Base.invokelatest(P_ONLINE.frame_draws, e, fit.control, held_out, held_grads)
+                @test val_grad.holds && val_grad.R == validation.R && size(val_grad.G) == size(held_grads)
+                @test val_grad.loss == P_ONLINE.frame_loss(val_grad.R, val_grad.G)
+                @test isequal(Base.invokelatest(P_ONLINE.frame_draws, e, fit, held_out, held_grads), val_grad)
                 scaled_fit = Base.invokelatest(P_ONLINE.draws_chart, e, train, grads; metric = :diagonal)
                 @test isequal(fit, NamedTuple{keys(fit)}(scaled_fit))
                 @test scaled_fit.metric_usable == d && all(scaled_fit.metric_valid)
                 @test scaled_fit.frame_sd ≈ vec(std(training.R; dims = 2))
-                (; fit, training, validation, scaled_fit)
+                val_scaled = Base.invokelatest(P_ONLINE.frame_draws, e, scaled_fit, held_out, held_grads)
+                @test val_scaled.holds && val_scaled.R == val_grad.R && val_scaled.G == val_grad.G
+                @test val_scaled.loss ≈ P_ONLINE.frame_loss(val_grad.R, val_grad.G, scaled_fit) rtol = 1e-14
+                (; fit, training, validation, val_grad, scaled_fit, val_scaled)
             end
             for family in (P_ONLINE.EffectChartFamily(), few3)
                 make_entries(b) = Base.invokelatest(P_ONLINE.online_entries, scoring_target; chains = 4, settings,
@@ -1569,8 +1690,9 @@ end
                         @test rel(fs["5a"], fs["5b"]) > 0.1
                     end
                 end
-                # The frame entry (`frame_draws`): one compiled module maps draws into a chart's frame for J = 5 and
-                # J = 7, as the plain map (`model_to_frame`) does; a chart that does not sit leaves `holds` false, `R` NaN.
+                # The frame entry (`frame_draws`): one compiled module maps draws and gradients into a chart's frame
+                # for J = 5 and J = 7, as the plain map (`chart_point`, `whiten`, `frame_gradient`) does; a chart that
+                # does not sit leaves `holds` false, `R` and `G` NaN.
                 frame_bindings(E) = (; frame_rows = E.bindings.frame_rows, sits = E.bindings.sits)
                 fr5 = string(ReactiveKernelMethods.cpp_source(E5.frame; bindings = frame_bindings(E5)))
                 @test fr5 == string(ReactiveKernelMethods.cpp_source(E7.frame; bindings = frame_bindings(E7)))
@@ -1583,16 +1705,19 @@ end
                         ch = some_chart(Xoshiro(19), J_, p_)
                         ctl = P_ONLINE.online_control(t_, ch)
                         D_ = 0.5 .* randn(Xoshiro(23), d_, E5.rows)
-                        ins = (; D = D_, control = ctl, ds_in.start.effects, ds_in.start.shared, ds_in.start.form,
-                               ds_in.start.data)
-                        sz_fr = (; R = (d_, E5.rows), holds = ())
+                        GD_ = 0.5 .* randn(Xoshiro(29), d_, E5.rows)
+                        ins = (; D = D_, GD = GD_, control = ctl, ds_in.start.effects, ds_in.start.shared,
+                               ds_in.start.form, ds_in.start.data)
+                        sz_fr = (; R = (d_, E5.rows), G = (d_, E5.rows), holds = ())
                         got = abi_call(f_fr, fr_s, ins, sz_fr)
-                        want = reduce(hcat, [P_ONLINE.model_to_frame(t_, ch, D_[:, i]) for i in 1:E5.rows])
-                        @test got[:holds] && rel(got[:R], want) < 1e-13
+                        pts = [P_ONLINE.chart_point(t_, ch, D_[:, i], GD_[:, i]) for i in 1:E5.rows]
+                        want_R = reduce(hcat, [P_ONLINE.whiten(t_, ch, pt[1]) for pt in pts])
+                        want_G = reduce(hcat, [P_ONLINE.frame_gradient(t_, ch, pt[2]) for pt in pts])
+                        @test got[:holds] && rel(got[:R], want_R) < 1e-13 && rel(got[:G], want_G) < 1e-13
                         bad = copy(ctl)
                         bad[end] = 0.0
                         got_bad = abi_call(f_fr, fr_s, merge(ins, (; control = bad)), sz_fr)
-                        @test !got_bad[:holds] && all(isnan, got_bad[:R])
+                        @test !got_bad[:holds] && all(isnan, got_bad[:R]) && all(isnan, got_bad[:G])
                     end
                 end
 
@@ -1720,6 +1845,9 @@ end
                                P_ONLINE.draws_chart(EB, D, GD; metric = :diagonal))
                     fA = P_ONLINE.frame_draws(EA, control_B, D; data = dataB)
                     @test fA.holds && same(fA, P_ONLINE.frame_draws(EB, control_B, D))
+                    fgA = P_ONLINE.frame_draws(EA, control_B, D, GD; data = dataB)
+                    @test fgA.holds && same(fgA, P_ONLINE.frame_draws(EB, control_B, D, GD)) &&
+                          fgA.loss == P_ONLINE.frame_loss(fgA.R, fgA.G)
                     # the first stage's entries, with the model's density as a black box (as a host binds it)
                     EXT_RD = Base.get_extension(P_ONLINE, :PreWarmupHMCReactiveKernelMethodsExt)
                     dens = ReactiveKernels.prepare(mA.density.spec)

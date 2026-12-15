@@ -301,30 +301,39 @@ carried start's `C`, at the starts.
 function draws_start end
 
 """
+    frame_draws(entries, control, D, GD; data = entries.frame_inputs.data) -> (; R, G, holds, loss)
+    frame_draws(entries, fit::NamedTuple, D, GD; data = entries.frame_inputs.data) -> (; R, G, holds, loss)
     frame_draws(entries, control, D; data = entries.frame_inputs.data) -> (; R, holds, condition, diagonal_condition)
 
-The `frame` entry of [`online_entries`](@ref): the draws `D` (one a column, in the model's coordinates) in the frame
-of the chart `control`, the coordinates the sampler runs in. `control` is a chart of the entries' family as the
-entries give it: [`draws_chart`](@ref)'s `control`, a state's `control` or `next_control`. The map is the family's
-own, the one the entries use, so it serves every chart family. It evaluates no density.
+The `frame` entry of [`online_entries`](@ref): maps draws `D` (and with `GD`, the model's gradients at them; each
+coordinates × draws, one draw per column) into the frame of the chart `control`, the coordinates the sampler runs in.
+`control` is a chart of the entries' family as the entries give it: [`draws_chart`](@ref)'s `control`, a state's
+`control` or `next_control`. The map is the family's own (`frame_rows`), so it serves every chart family, including
+[`FewChartFamily`](@ref) with nonlinear `centre_features` and multiple levels. It evaluates no density.
 
-- `R`: the draws in the chart's frame, one a column, the coordinates in the model's order (each effect where the model
-  has it, the shared values whitened by the chart's Gaussian).
+With gradients `GD`:
+
+- `R`, `G`: the draws and their frame-density gradients in the chart's own frame, one a column, in the model's
+  coordinate order (`NaN` when `!holds`). Passing a `fit::NamedTuple` from [`draws_chart`](@ref) keeps `R` and `G` in
+  the chart's frame (matching [`carried_start`](@ref)'s `state.R` and `state.G`) so they can be re-scored under other
+  metrics with [`frame_loss`](@ref) without remapping.
 - `holds`: whether the chart holds every draw, mapping each into its frame and back within the family's tolerance, as
-  [`carried_start`](@ref) checks its starts. When it does not, `R` and `condition` are `NaN`.
-- `condition`: [`draws_condition`](@ref)`(R)`, how far from round the draws are in the frame.
-- `diagonal_condition`: [`draws_condition`](@ref)`(D ./ std(D; dims = 2))`, the same for a diagonal metric fitted to
-  the draws themselves.
+  [`carried_start`](@ref) checks its starts.
+- `loss`: per-coordinate standard score-matching loss from [`frame_loss`](@ref) (`mean((z_i + g_{z,i})^2)` in model
+  coordinate order, `0` for an exact standard normal, `NaN` when `!holds`). With a bare `control`, scored under the
+  unit metric (`frame_loss(R, G)`); with a `fit::NamedTuple` (e.g. from `draws_chart(entries, D, GD; metric = :diagonal)`),
+  scored under the exact metric [`carried_start`](@ref)`(entries, fit)` installs (`frame_loss(R, G, fit)`). Does not
+  compute condition-number SVDs.
 
-A chart that fits the draws gives a `condition` near 1; the ratio to `diagonal_condition` is what the chart gains on a
-diagonal metric. For one cell's effects, take `draws_condition(R[rows, :])` and the same rows of `D`. With no more
-draws than coordinates both numbers are `Inf`, since the draws' covariance is then singular; a cell with fewer effects
-than there are draws still gets a number this way.
+The 3-argument positions-only form `frame_draws(entries, control, D)` remains for compatibility and returns `R`,
+`holds`, `condition` ([`draws_condition`](@ref)`(R)`), and `diagonal_condition`
+([`draws_condition`](@ref)`(D ./ std(D; dims = 2))`).
 
-Any number of draws: the emitted entry takes the learning window's shape, `D` with `entries.rows` columns, and this
-function maps them that many at a time, padding the last batch with copies of its last draw. The entry is prepared
-natively on its first call. A `control` whose flag (`control[1]`) is 0 holds no chart, as [`draws_chart`](@ref)
-returns from too few usable draws, and is refused, as is one of another length than the family's.
+Any number of draws: the emitted entry takes the learning window's shape, `D` and `GD` with `entries.rows` columns
+(returning `R`, `G`, and `holds`), and this function maps them that many at a time, padding the last batch with copies
+of its last draw. The entry is prepared natively on its first call. A `control` whose flag (`control[1]`) is 0 holds no
+chart, as [`draws_chart`](@ref) returns from too few usable draws, and is refused, as is one of another length than the
+family's.
 """
 function frame_draws end
 

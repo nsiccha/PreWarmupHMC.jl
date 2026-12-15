@@ -300,21 +300,6 @@ end
     (mass, sd, valid)
 end
 
-# A host may supply the carried entry's inputs independently of the saved-draw fit.
-@traceable function online_carried_metric(saved_mass, saved_valid, dim)
-    mass = ones(dim)
-    applied = 0
-    if (length(saved_mass) == dim) & (length(saved_valid) == dim)
-        for k in 1:dim
-            if saved_valid[k] & (saved_mass[k] > 0.0) & isfinite(saved_mass[k])
-                mass[k] = saved_mass[k]
-                applied = applied + 1
-            end
-        end
-    end
-    (mass, applied)
-end
-
 # The draws the chains start from: systematic resampling on the weights `w` at the midpoints `(k - 1/2) / chains` of
 # their total, chain `k` taking the first draw whose running weight reaches its point. Equal weights give draws evenly
 # spaced over their order (yesterday's chains one after another: each chain's start from a different stretch). Without

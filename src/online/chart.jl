@@ -173,6 +173,111 @@ end
 # The same for a diagonal metric fitted to the draws: each coordinate divided by its standard deviation.
 diagonal_condition(X::AbstractMatrix) = draws_condition(X ./ std(X; dims = 2))
 
+function resolve_frame_loss_metric(d::Integer;
+                                   inverse_mass::Union{AbstractVector,Nothing} = nothing,
+                                   metric_valid::Union{AbstractVector{Bool},Nothing} = nothing,
+                                   directions::Union{AbstractMatrix,Nothing} = nothing,
+                                   variances::Union{AbstractVector,Nothing} = nothing,
+                                   centre::Union{AbstractVector,Nothing} = nothing)
+    metric_valid !== nothing && inverse_mass === nothing &&
+        throw(ArgumentError("metric_valid requires inverse_mass"))
+    D = if inverse_mass === nothing
+        ones(d)
+    elseif metric_valid !== nothing
+        length(inverse_mass) == d && length(metric_valid) == d ||
+            throw(DimensionMismatch("expected inverse_mass and metric_valid of length $d, got $(length(inverse_mass)) and $(length(metric_valid))"))
+        first(online_carried_metric(collect(Float64, inverse_mass), collect(Bool, metric_valid), d))
+    else
+        length(inverse_mass) == d ||
+            throw(DimensionMismatch("expected inverse_mass of length $d, got $(length(inverse_mass))"))
+        vals = collect(Float64, inverse_mass)
+        all(v -> isfinite(v) && v > 0.0, vals) ||
+            throw(ArgumentError("inverse_mass entries must be finite and positive"))
+        vals
+    end
+    (directions === nothing) == (variances === nothing) ||
+        throw(ArgumentError("directions and variances must be passed together"))
+    U, S = if directions === nothing
+        zeros(d, 0), Float64[]
+    else
+        size(directions, 1) == d && size(directions, 2) == length(variances) ||
+            throw(DimensionMismatch("expected directions of size ($d, k) and variances of length k, got $(size(directions)) and $(length(variances))"))
+        Um = collect(Float64, directions)
+        Sv = collect(Float64, variances)
+        all(isfinite, Um) && all(v -> isfinite(v) && v > 0.0, Sv) ||
+            throw(ArgumentError("expected finite directions and positive finite variances"))
+        for j in axes(Um, 2)
+            u = view(Um, :, j)
+            iszero(u) && Sv[j] == 1.0 && continue
+            abs(dot(u, u) - 1.0) <= 1e-8 && all(i -> abs(dot(u, view(Um, :, i))) <= 1e-8, 1:j-1) ||
+                throw(ArgumentError("active metric directions must be orthonormal (inactive columns must be zero with variance 1)"))
+        end
+        Um, Sv
+    end
+    c = if centre === nothing
+        zeros(d)
+    else
+        length(centre) == d ||
+            throw(DimensionMismatch("expected centre of length $d, got $(length(centre))"))
+        cv = collect(Float64, centre)
+        all(isfinite, cv) || throw(ArgumentError("centre entries must be finite"))
+        cv
+    end
+    (c, D, U, S)
+end
+
+function resolve_frame_loss_metric(d::Integer, metric::NamedTuple;
+                                   centre = get(metric, :centre, nothing))
+    inverse_mass = get(metric, :inverse_mass, nothing)
+    metric_valid = get(metric, :metric_valid, nothing)
+    directions = haskey(metric, :directions) ? metric.directions : get(metric, :metric_directions, nothing)
+    variances = haskey(metric, :variances) ? metric.variances : get(metric, :metric_variances, nothing)
+    resolve_frame_loss_metric(d; inverse_mass, metric_valid, directions, variances, centre)
+end
+
+"""
+    frame_loss(R, G; inverse_mass = nothing, metric_valid = nothing,
+               directions = nothing, variances = nothing, centre = nothing) -> Vector{Float64}
+    frame_loss(R, G, metric::NamedTuple; centre = get(metric, :centre, nothing)) -> Vector{Float64}
+
+Per-coordinate standard score-matching loss of draws `R` and gradients `G` (each coordinates × draws, one draw per
+column, in the model's coordinate order): for each coordinate `i`, the mean over draws of `(z_i + g_{z,i})^2`, which
+is `0` for an exact standard normal.
+
+Without a metric, `z = R` and `g_z = G`, matching the chart loss the warm-up monitors internally. With a diagonal
+`inverse_mass` `D` (and optional origin shift `centre`, defaulting to `0`), `y = (R - centre) ./ sqrt.(D)` and
+`h = G .* sqrt.(D)`. When `metric_valid` is passed alongside `inverse_mass` (as returned by
+[`draws_chart`](@ref)`(...; metric = :diagonal)`), invalid or non-positive coordinates keep mass `1.0`, matching the
+exact diagonal [`carried_start`](@ref) installs.
+
+With low-rank `directions` `U` (`d × k`, orthonormal active columns or zero inactive columns whose `variances` entry
+is `1`) and positive `variances` `S` (length `k`), scores under the inverse mass matrix
+`diag(sqrt.(D)) * (I + U * diag(S .- 1) * U') * diag(sqrt.(D))` in `O(d * k * M)` without forming a `d × d` matrix:
+`z = y + U * ((1 ./ sqrt.(S) .- 1) .* (U' * y))` and `g_z = h + U * ((sqrt.(S) .- 1) .* (U' * h))`.
+
+Passing a `metric::NamedTuple` reads `inverse_mass`, `metric_valid`, `directions` (or `metric_directions`),
+`variances` (or `metric_variances`), and `centre` when present — accepting a [`draws_chart`](@ref) fit, a sampler
+state, or a low-rank metric estimate. Also accepts raw model draws and gradients `(D, GD)` with a training-fitted
+`inverse_mass` and `centre` to score a no-chart baseline. Returns `NaN` per coordinate when `R` has no columns.
+"""
+function frame_loss(R::AbstractMatrix, G::AbstractMatrix;
+                    inverse_mass::Union{AbstractVector,Nothing} = nothing,
+                    metric_valid::Union{AbstractVector{Bool},Nothing} = nothing,
+                    directions::Union{AbstractMatrix,Nothing} = nothing,
+                    variances::Union{AbstractVector,Nothing} = nothing,
+                    centre::Union{AbstractVector,Nothing} = nothing)
+    size(G) == size(R) || throw(DimensionMismatch("the gradients G are $(size(G)), the positions R $(size(R))"))
+    c, D, U, S = resolve_frame_loss_metric(size(R, 1); inverse_mass, metric_valid, directions, variances, centre)
+    online_metric_column_loss(R, G, c, D, U, S)
+end
+
+function frame_loss(R::AbstractMatrix, G::AbstractMatrix, metric::NamedTuple;
+                    centre = get(metric, :centre, nothing))
+    size(G) == size(R) || throw(DimensionMismatch("the gradients G are $(size(G)), the positions R $(size(R))"))
+    c, D, U, S = resolve_frame_loss_metric(size(R, 1), metric; centre)
+    online_metric_column_loss(R, G, c, D, U, S)
+end
+
 Base.copy(c::Chart) = Chart(copy(c.d), copy(c.beta), copy(c.rho), copy(c.m), copy(c.L))
 Base.all(f::typeof(isfinite), c::Chart) = all(f, c.d) && all(f, c.beta) && all(f, c.rho) && all(f, c.m) && all(f, c.L)
 

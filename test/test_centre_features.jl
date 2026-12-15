@@ -116,6 +116,13 @@ end
     @test restored[1] ≈ rows atol = 2e-12
     @test restored[2] ≈ grads atol = 2e-12
     @test bindings.sits(rows, fc)
+    Ef = PreWarmupHMC.online_entries(t; chains = 4, settings = PreWarmupHMC.OnlineSettings(chains = 4),
+                                     family, rows = 8)
+    fd = PreWarmupHMC.frame_draws(Ef, control, reshape(mapped.x, d, 1), reshape(mapped.gx, d, 1))
+    @test fd.holds
+    @test vec(fd.R) ≈ r atol = 2e-12
+    @test vec(fd.G) ≈ mapped.g atol = 2e-12
+    @test fd.loss ≈ (r .+ mapped.g) .^ 2 atol = 2e-12
     for (index, bad) in ((1, 0.0), (2, 0.0), (3, 2.0), (4, -1.0), (length(control), NaN))
         invalid = copy(control)
         invalid[index] = bad
@@ -382,6 +389,13 @@ end
         @test only(back[3]) ≈ mapped.lp
         @test bindings.model_points(permutedims(r), fc) ≈ rows atol = 2e-12
         @test bindings.sits(rows, fc)
+        Ef = PreWarmupHMC.online_entries(t; chains = 4, settings = PreWarmupHMC.OnlineSettings(chains = 4),
+                                         family, rows = 8)
+        fd = PreWarmupHMC.frame_draws(Ef, control, reshape(mapped.x, d, 1), reshape(mapped.gx, d, 1))
+        @test fd.holds
+        @test vec(fd.R) ≈ r atol = 2e-12
+        @test vec(fd.G) ≈ mapped.g atol = 2e-12
+        @test fd.loss ≈ (r .+ mapped.g) .^ 2 atol = 2e-12
 
         # The refit fits each level on its own effects: no direction mixes two levels.
         N = 32

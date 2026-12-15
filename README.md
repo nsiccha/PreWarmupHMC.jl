@@ -183,13 +183,15 @@ what each does are in the docstrings of `PreWarmupHMC.OnlineSettings`, `PreWarmu
 `PreWarmupHMC.daily_result`; the first stage is `PreWarmupHMC.prewarmup`.
 
 How well would a chart fit a posterior you already have draws of? `PreWarmupHMC.draws_chart(entries, D, GD)` fits
-one from draws `D` and the gradients `GD` at them, and `PreWarmupHMC.frame_draws(entries, chart.control, D)` maps the
-draws into its frame, the coordinates the sampler would run in, without evaluating the model. It returns the mapped
-draws `R` and two condition numbers (`PreWarmupHMC.draws_condition`: the square root of the largest over the smallest
-eigenvalue of the draws' covariance, 1 when they are round): `condition` in the chart's frame and `diagonal_condition`
-for a diagonal metric on the same draws. Both are `Inf` when there are no more draws than coordinates, since the
-covariance is then singular; `PreWarmupHMC.draws_condition(R[rows, :])` scores fewer coordinates at a time, such as one
-cell's.
+one from draws `D` and the gradients `GD` at them, and `PreWarmupHMC.frame_draws(entries, fit, D_held, GD_held)` maps
+held-out draws and their model gradients into the chart's frame without evaluating the model. It returns the frame
+positions `R`, frame gradients `G`, `holds`, and the per-coordinate standard score-matching `loss`
+(`mean((z_i + g_{z,i})^2)` in model coordinate order, `0` for a standard normal, scored under `fit`'s installed metric,
+or unit mass when a bare `control` is passed). `PreWarmupHMC.frame_loss(R, G; inverse_mass, metric_valid, directions,
+variances, centre)` (or `frame_loss(R, G, metric)`) re-scores the mapped `(R, G)` under any diagonal or low-rank metric
+in `O(d k M)`, or scores raw `(D, GD)` without a chart. The 3-argument `PreWarmupHMC.frame_draws(entries, control, D)`
+form remains for compatibility and returns `R`, `holds`, and the two covariance condition numbers
+(`PreWarmupHMC.draws_condition`).
 
 To measure the scale left in each coordinate, even with fewer draws than coordinates, use
 

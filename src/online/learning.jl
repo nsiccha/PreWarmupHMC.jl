@@ -185,3 +185,80 @@ end
     end
     (shifted, tested)
 end
+
+# A host may supply the carried entry's inputs independently of the saved-draw fit.
+@traceable function online_carried_metric(saved_mass, saved_valid, dim)
+    mass = ones(dim)
+    applied = 0
+    if (length(saved_mass) == dim) & (length(saved_valid) == dim)
+        for k in 1:dim
+            if saved_valid[k] & (saved_mass[k] > 0.0) & isfinite(saved_mass[k])
+                mass[k] = saved_mass[k]
+                applied = applied + 1
+            end
+        end
+    end
+    (mass, applied)
+end
+
+# Per-coordinate standard score-matching loss `mean((z_i + g_{z,i})^2)` on coordinates × draws (`d × M`)
+# under the inverse mass matrix `diag(√D) * (I + U * diag(S - 1) * U') * diag(√D)` and origin shift `centre`:
+# `y = (r - centre) / √D`, `h = √D * g`, `z = y + U ((S^(-1/2) - 1) .* (U' y))`,
+# `g_z = h + U ((S^(1/2) - 1) .* (U' h))`. `directions` (`d × k`, `k = 0` for diagonal/unit) has orthonormal
+# active columns and zero inactive columns whose `variances` entry is 1. Returns `NaN` per coordinate when `M == 0`.
+@traceable function online_metric_column_loss(R, G, centre, inverse_mass, directions, variances)
+    d = size(R, 1)
+    M = size(R, 2)
+    k = size(directions, 2)
+    loss = zeros(d)
+    if M == 0
+        for i in 1:d
+            loss[i] = NaN
+        end
+    else
+        sd = zeros(d)
+        inv_sd = zeros(d)
+        for i in 1:d
+            s = sqrt(inverse_mass[i])
+            sd[i] = s
+            inv_sd[i] = 1.0 / s
+        end
+        cz = zeros(k)
+        cg = zeros(k)
+        for l in 1:k
+            sv = sqrt(variances[l])
+            cz[l] = 1.0 / sv - 1.0
+            cg[l] = sv - 1.0
+        end
+        y = zeros(d)
+        h = zeros(d)
+        w = zeros(k)
+        for b in 1:M
+            for i in 1:d
+                y[i] = (R[i, b] - centre[i]) * inv_sd[i]
+                h[i] = G[i, b] * sd[i]
+            end
+            for l in 1:k
+                ay = 0.0
+                ah = 0.0
+                for i in 1:d
+                    u = directions[i, l]
+                    ay = ay + u * y[i]
+                    ah = ah + u * h[i]
+                end
+                w[l] = cz[l] * ay + cg[l] * ah
+            end
+            for i in 1:d
+                v = y[i] + h[i]
+                for l in 1:k
+                    v = v + directions[i, l] * w[l]
+                end
+                loss[i] = loss[i] + v * v
+            end
+        end
+        for i in 1:d
+            loss[i] = loss[i] / M
+        end
+    end
+    loss
+end

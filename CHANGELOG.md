@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.37
+
+- **Held-out frame gradients and per-coordinate chart loss for every chart family (`frame_draws`, `frame_loss`).**
+  - The `frame` entry (`online_frame_map!`, `entries.frame`) now takes model gradients `GD` alongside positions `D` and
+    returns frame gradients `G` alongside frame positions `R` and `holds` through the family's own `frame_rows` (for
+    `EffectChartFamily`, single-level `FewChartFamily`, and multi-level `FewChartFamily` with nonlinear `centre_features`).
+    Regenerate emitted `E.frame` modules to pass `GD` and read `G`.
+  - `frame_draws(entries, control, D, GD; data)` and `frame_draws(entries, fit, D, GD; data)` map draws and gradients
+    into the chart's own frame without evaluating the density and return `(; R, G, holds, loss)`, skipping the two
+    `O(d²M)` condition-number SVDs. Passing a `draws_chart` `fit` tuple scores `loss` under the exact metric
+    `carried_start(entries, fit)` installs while keeping `R` and `G` in the chart's frame for re-scoring. The 3-argument
+    `frame_draws(entries, control, D; data)` form remains backward-compatible.
+  - Added `PreWarmupHMC.frame_loss(R, G; inverse_mass, metric_valid, directions, variances, centre)` and
+    `PreWarmupHMC.frame_loss(R, G, metric::NamedTuple)`, backed by a single-source `@traceable` kernel
+    (`online_metric_column_loss`), returning the per-coordinate standard score-matching loss `mean((z_i + g_{z,i})^2)` in
+    model coordinate order in `O(d k M)` for unit, `metric_valid`-gated diagonal, and diagonal-plus-low-rank metrics
+    (`diag(√D) (I + U (S - I) U') diag(√D)`), as well as raw model-coordinate baselines with an optional training-fitted
+    `centre`.
+
 ## 0.1.36
 
 - **Native entries compile once across models, cell sets, dimensions, row counts and chart families.** Previously,

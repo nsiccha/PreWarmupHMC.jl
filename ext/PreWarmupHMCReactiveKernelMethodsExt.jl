@@ -11,7 +11,8 @@ module PreWarmupHMCReactiveKernelMethodsExt
 using PreWarmupHMC
 using PreWarmupHMC: Target, StandIns, MEMORY, GRADIENT_TOLERANCE, GAIN_TOLERANCE, dimension
 using PreWarmupHMC: online_training_weights, online_select_chart, online_normal_quantile,
-                    online_learning_moments, online_learning_shift, online_refit_due
+                    online_learning_moments, online_learning_shift, online_refit_due,
+                    online_carried_metric, online_metric_column_loss
 import ReactiveKernels
 using ReactiveKernels: @traceable
 using ReactiveKernelMethods
