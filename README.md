@@ -215,7 +215,7 @@ include construction, fitting and mapping. The `PreWarmupHMC.online_entries` doc
 
 ## With WarmupHMC
 
-With [WarmupHMC](https://github.com/nsiccha/WarmupHMC.jl) 0.3.36 or later loaded as well, its quorum sampler runs this
+With [WarmupHMC](https://github.com/nsiccha/WarmupHMC.jl) 0.3.45 or later loaded as well, its quorum sampler runs this
 package's route, the first stage and then the warm-up above, and returns what it returns for its own adaptation:
 
 ```julia

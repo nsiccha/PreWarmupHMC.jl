@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.38
+
+- The optional chart sampler now requires WarmupHMC 0.3.45 or later. Its error message explains whether an omitted
+  chain ended with a nonfinite log density, was still warming up or kept too few draws. When enough chains completed,
+  the message identifies a stop request or a nonzero status without reporting a shortfall. The rules for counting
+  chains and stopping the run are unchanged.
+
 ## 0.1.37
 
 - **Held-out frame gradients and per-coordinate chart loss for every chart family (`frame_draws`, `frame_loss`).**
