@@ -198,9 +198,11 @@ fit = PreWarmupHMC.draws_chart(entries, D, GD; metric = :diagonal)
 state = PreWarmupHMC.carried_start(entries, fit)
 ```
 
-`fit.frame_sd` gives sample standard deviations in the fitted frame. Each positive finite variance contributes
-to `fit.metric_usable`. For `n` equally weighted draws, its diagonal inverse mass is
-`((n - 1) * variance + 1) / n`. Invalid coordinates keep one and have `fit.metric_valid[i] == false`.
+`fit.frame_sd` gives sample standard deviations of frame positions in the fitted frame. `fit.inverse_mass` is the
+gradient-aware balanced diagonal `sd(r) / sd(g)` (sharing the online diagonal rule, without an additive `1 / n_eff`
+floor), reusing the chart map's frame gradients at zero extra density cost. Each coordinate with positive finite
+spread in both frame position and frame gradient (when `n_eff > 1`) contributes to `fit.metric_usable`; invalid
+coordinates keep one and have `fit.metric_valid[i] == false`.
 `state.metric_applied` counts corrections actually installed. The chart and `state.inverse_mass` stay fixed
 from step-size search through sampling. Passing only `fit.X0` and `fit.control` drops the correction.
 

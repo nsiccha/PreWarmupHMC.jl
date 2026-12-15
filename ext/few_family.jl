@@ -490,7 +490,8 @@ end
 end
 
 # One map (`kind`) of the few chart with K directions compiled for `N` points.
-function few_map_method(t::Target, bindings, kind::Symbol, N::Int, K::Int, data::NamedTuple = NamedTuple())
+function few_map_method(@nospecialize(t::Target), bindings, kind::Symbol, N::Int, K::Int,
+                        data::NamedTuple = NamedTuple())
     J, p, d = length(t.effects), length(t.shared), dimension(t)
     nf = PreWarmupHMC.centre_width(t)
     effects, shared, form = collect(Int, t.effects), collect(Int, t.shared), collect(Float64, t.form)
@@ -562,54 +563,137 @@ online_chart_rule(family::FewChartFamily) = family.levels == 1 ?
 
 few_chart_of(control, J, K, p) = FewChart(few_control_unpack(control, J, K, p)...)
 
-function online_frame_function(t::Target, family::FewChartFamily)
-    J, p, d, Kb = length(t.effects), length(t.shared), dimension(t), few_family_directions(t, family)
-    K = few_family_width(t, family)
-    prepared = prepare_with_data(few_frame_method(few_method_inputs(t, Kb), (;)))
-    function frame(control, r)
-        if control[1] == 0
-            g = zeros(d)
-            lp = Float64(t.density(g, r))
-            return lp, g, collect(Float64, r), lp, copy(g)
+struct FewFrameState
+    target::Any
+    J::Int
+    p::Int
+    d::Int
+    Kb::Int
+    K::Int
+    prepared::Base.RefValue{Any}
+    guard::ReentrantLock
+end
+
+function _few_frame_prepared(s::FewFrameState)
+    lock(s.guard) do
+        p = s.prepared[]
+        if p === nothing
+            p = prepare_with_data(few_frame_method(few_method_inputs(s.target, s.Kb), (;)))
+            s.prepared[] = p
         end
-        out = few_frame_values(prepared, few_chart_of(control, J, K, p), r, (;))
-        out.f, out.g, out.x, out.lp, out.gx
+        p
     end
 end
 
-function online_chart_maps(t::Target, family::FewChartFamily; data::NamedTuple, bindings = online_bindings(t))
+function (s::FewFrameState)(control, r)
+    if control[1] == 0
+        g = zeros(s.d)
+        lp = Float64(s.target.density(g, r))
+        return lp, g, collect(Float64, r), lp, copy(g)
+    end
+    out = few_frame_values(_few_frame_prepared(s), few_chart_of(control, s.J, s.K, s.p), r, (;))
+    out.f, out.g, out.x, out.lp, out.gx
+end
+
+function online_frame_function(@nospecialize(t::Target), family::FewChartFamily)
+    J, p, d, Kb = length(t.effects), length(t.shared), dimension(t), few_family_directions(t, family)
+    K = few_family_width(t, family)
+    NativeFrameFunction(FewFrameState(t, J, p, d, Kb, K, Ref{Any}(nothing), ReentrantLock()))
+end
+
+struct FewChartMaps
+    target::Any
+    bindings::Any
+    J::Int
+    p::Int
+    K::Int
+    L::Int
+    nf::Int
+    data::Any
+    prepared::Dict{Tuple{Symbol,Int},Any}
+    guard::ReentrantLock
+end
+
+function _few_map_prepared(maps::FewChartMaps, kind::Symbol, N::Int)
+    lock(maps.guard) do
+        get!(maps.prepared, (kind, N)) do
+            prepare_with_data(few_map_method(maps.target, maps.bindings, kind, N, maps.K, maps.data))
+        end
+    end
+end
+
+function _few_map_chart(maps::FewChartMaps, fc)
+    c = few_control_unpack(fc.control, maps.J, maps.K, maps.p)
+    (; dl = c[1], UF = c[2], e = c[3], B = c[4], cm = c[5], cL = c[6], DF = c[7], data = fc.data)
+end
+
+function _native_model_rows(maps::FewChartMaps, RR, GR, FR, fc)
+    tuple_of(transition!(_few_map_prepared(maps, :model_rows, size(RR, 1)); RR, GR, FR, _few_map_chart(maps, fc)...),
+             MAPS_OUTPUTS.model_rows)
+end
+function _native_frame_rows(maps::FewChartMaps, X, GX, LP, fc)
+    tuple_of(transition!(_few_map_prepared(maps, :frame_rows, size(X, 1)); X, GX, LP, _few_map_chart(maps, fc)...),
+             MAPS_OUTPUTS.frame_rows)
+end
+function _native_sits(maps::FewChartMaps, X, fc)
+    valid = maps.L == 1 ? few_control_valid_features(fc.control, maps.J, maps.p, maps.nf) :
+                          few_control_valid_levels(fc.control, maps.J, maps.p, maps.nf, maps.L)
+    valid && outputs_of(transition!(_few_map_prepared(maps, :sits, size(X, 1)); X, _few_map_chart(maps, fc)...),
+                        MAPS_OUTPUTS.sits)
+end
+function _native_model_points(maps::FewChartMaps, RR, fc)
+    outputs_of(transition!(_few_map_prepared(maps, :model_points, size(RR, 1)); RR, _few_map_chart(maps, fc)...),
+               MAPS_OUTPUTS.model_points)
+end
+
+function online_chart_maps(@nospecialize(t::Target), family::FewChartFamily; data::NamedTuple,
+                           bindings = online_bindings(t))
     J, p = length(t.effects), length(t.shared)
     K, L = few_family_width(t, family), family.levels
     nf = PreWarmupHMC.centre_width(t)
-    prepared = Dict{Tuple{Symbol,Int},Any}()
-    map_of(kind, N) = get!(() -> prepare_with_data(few_map_method(t, bindings, kind, Int(N), K, data)), prepared,
-                           (kind, Int(N)))
-    chart(fc) = (c = few_control_unpack(fc.control, J, K, p); (; dl = c[1], UF = c[2], e = c[3], B = c[4], cm = c[5],
-                                                                  cL = c[6], DF = c[7], data = fc.data))
-    model_rows(RR, GR, FR, fc) = tuple_of(transition!(map_of(:model_rows, size(RR, 1)); RR, GR, FR, chart(fc)...),
-                                          MAPS_OUTPUTS.model_rows)
-    frame_rows(X, GX, LP, fc) = tuple_of(transition!(map_of(:frame_rows, size(X, 1)); X, GX, LP, chart(fc)...),
-                                         MAPS_OUTPUTS.frame_rows)
-    valid(control) = L == 1 ? few_control_valid_features(control, J, p, nf) :
-                              few_control_valid_levels(control, J, p, nf, L)
-    sits(X, fc) = valid(fc.control) &&
-                  outputs_of(transition!(map_of(:sits, size(X, 1)); X, chart(fc)...), MAPS_OUTPUTS.sits)
-    model_points(RR, fc) = outputs_of(transition!(map_of(:model_points, size(RR, 1)); RR, chart(fc)...),
-                                      MAPS_OUTPUTS.model_points)
-    (; model_rows, frame_rows, sits, model_points)
+    maps = FewChartMaps(t, bindings, J, p, K, L, nf, data, Dict{Tuple{Symbol,Int},Any}(), ReentrantLock())
+    (; model_rows = NativeModelRows(maps),
+       frame_rows = NativeFrameRows(maps),
+       sits = NativeSits(maps),
+       model_points = NativeModelPoints(maps))
 end
 
-function online_chart_refit(t::Target, family::FewChartFamily; rows::Integer, settings::OnlineSettings, data::NamedTuple)
+struct FewChartRefit
+    q::Any
+    rows::Int
+    data::Any
+    L::Int
+    omega::Any
+    prepared::Base.RefValue{Any}
+    guard::ReentrantLock
+end
+
+function _few_refit_prepared(state::FewChartRefit)
+    lock(state.guard) do
+        p = state.prepared[]
+        if p === nothing
+            p = prepare_with_data(few_refit_method(state.q, state.rows, state.data))
+            state.prepared[] = p
+        end
+        p
+    end
+end
+
+# `levels` is the effects chart's setting: the few chart's refit has no zoom search to read it
+function _native_refit(state::FewChartRefit, X, GX, w, levels, fc)
+    prepared = _few_refit_prepared(state)
+    out = state.L == 1 ? transition!(prepared; X, GX, w, omega = state.omega, data = fc.data) :
+                         transition!(prepared; X, GX, w, data = fc.data)
+    (few_control_pack_features(fc.control, out.dl, out.UF, out.e, out.B, out.m, out.Lp, out.DF), few_refit_trace(out.ec))
+end
+
+function online_chart_refit(@nospecialize(t::Target), family::FewChartFamily; rows::Integer, settings::OnlineSettings,
+                            data::NamedTuple, tasks::Integer = 1)
+    tasks >= 1 || throw(ArgumentError("tasks must be at least 1, got $tasks"))
     q = few_method_inputs(t, few_family_directions(t, family))
-    prepared = prepare_with_data(few_refit_method(q, Int(rows), data))
     L = q.L
     omega = L == 1 ? few_omega(q.J, min(q.K + 8, q.J)) : nothing
-    # `levels` is the effects chart's setting: the few chart's refit has no zoom search to read it
-    function refit(X, GX, w, levels, fc)
-        out = L == 1 ? transition!(prepared; X, GX, w, omega, data = fc.data) :
-                       transition!(prepared; X, GX, w, data = fc.data)
-        (few_control_pack_features(fc.control, out.dl, out.UF, out.e, out.B, out.m, out.Lp, out.DF), few_refit_trace(out.ec))
-    end
+    NativeRefit(FewChartRefit(q, Int(rows), data, L, omega, Ref{Any}(nothing), ReentrantLock()))
 end
 
 # ---------------------------------------------------------------- the family as kernels
@@ -617,8 +701,8 @@ end
 # The few chart's bindings as kernels, for a model written as graphs (`online_closed_bindings`): `model` holds its
 # kernels as they take `data`. The record is `few_record`'s; the refit draws the range finder's matrix inside the kernel
 # (`few_omega`, the same numbers as natively).
-function online_closed_chart_bindings(t::Target, family::FewChartFamily, model; rows::Integer, settings::OnlineSettings,
-                                      data::NamedTuple = NamedTuple())
+function online_closed_chart_bindings(@nospecialize(t::Target), family::FewChartFamily, model; rows::Integer,
+                                      settings::OnlineSettings, data::NamedTuple = NamedTuple())
     J, Kb = length(t.effects), few_family_directions(t, family)
     K, L = few_family_width(t, family), family.levels
     nf = PreWarmupHMC.centre_width(t)

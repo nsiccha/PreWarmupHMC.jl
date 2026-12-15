@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.1.36
+
+- **Native entries compile once across models, cell sets, dimensions, row counts and chart families.** Previously,
+  `Target(built, plan; cells)` exposed each ReactiveKernelsPPL model's prepared sampler, query and pullback types in
+  its type parameters, and the native bindings of `online_entries`, `segment_online_nuts`, `reactive_online_nuts` and
+  `online_native_search` captured `Target` and chart-family closures directly in their workspace types. Each new model,
+  cell set or chart family therefore built a distinct `JuliaWorkspace` type and recompiled the entries (often 10 to 20
+  minutes on large models). The `Target` wrappers and native entry bindings are now concrete non-parametric callables
+  behind function barriers, and native NUTS and step-size search drive their gradient sites through
+  `ReactiveKernelMethods.bind_julia_oracle`. Across synthetic and `@rkppl` models on `ReactiveKernelMethods 0.1.69`
+  with `ReactiveKernels 0.2.16`, `draws_chart` + `frame_draws` for a second model or cell set drops from minutes (or
+  multi-minute hangs) to ~1–2 s, and `online_start` to ~0.2 s; cold first-use compilation also shrinks with
+  `ReactiveKernelMethods >= 0.1.68`, and with `ReactiveKernelMethods >= 0.1.70` `online_step` drivers also share across
+  models and families (dropping a new model's first `online_step` from ~27–31 s to ~2–3 s, `0.1–0.9 s` compile).
+- **The effects chart's native refit prepares each power-of-two row bucket lazily on first use.** `online_chart_refit`
+  for `EffectChartFamily` no longer eagerly prepares a full-window workspace of size `rows` when a scoring call only
+  uses fewer draws.
+- Public APIs, emitted C++/wasm/JAX entries, state layouts and numerical results are unchanged (no regeneration needed).
+
+## 0.1.35
+
+- **Gradient-aware balanced diagonal metric for saved draws (`draws_chart`, `draws_start`, `online_scaled_draws_fit!`).**
+  - `draws_chart(…; metric = :diagonal)` (and `draws_start` / `completion_warmup_mcmc(…; adaptation = :chart, draws = …)`)
+    now passes the chart map's already-computed frame gradients (`into[3]`) alongside frame positions (`into[1]`) to
+    `online_frame_metric`, setting `inverse_mass[k] = sd(r_k) / sd(g_k)` via a shared `@traceable` helper
+    `online_diagonal_scale` also used by `online_diagonal_fit`.
+  - Drops 0.1.29's asymmetric linear `1 / n_eff` variance floor toward one; the `(1 - 1 / n_eff)` factor cancels in
+    `sd(r) / sd(g)`.
+  - Preserves `frame_sd` as the frame position sample standard deviation, requires `n_eff > 1` and positive finite
+    spread in both frame position and frame gradient for `metric_valid[k]` (leaving `1.0` and `false` otherwise),
+    keeps `SCALED_DRAW_OUTPUTS`, `ONLINE_STATE`, `carried_start`, and the emitted C++ entry ABI unchanged, and
+    requires zero extra density evaluations or `frame_rows` passes.
+
+## 0.1.34
+
+- **Faster per-effect chart refits across all targets (`online_refit_effects`, `refit_effects`).**
+  - Effects whose prior log scale and noise log scale are constant across active rows factor the shared weighted normal
+    matrix once per refit, batch the regressor products, and evaluate all zoom candidates in scalar arithmetic.
+  - Varying-scale effects group identical prior log-scale columns (contiguous or interleaved), project candidate weight
+    matrices through an adaptive orthonormal basis with an exact fallback (and a memory-bounded direct path for very
+    large shared-parameter counts), factor normal matrices with column-major right-looking Cholesky (forward-only
+    during zoom levels), and cache Level-1 and Level-2 Cholesky factors per group.
+  - Companion per-row loops in `online_rows_cotangents` and `online_gaussian` now use matrix products, and the plain
+    reference `effect_profile` uses BLAS and Cholesky instead of walking columns in a triple loop.
+  - Single-source `@traceable` implementation emits to Julia, JAX, portable C++, and wasm32; results agree with 0.1.33
+    at rounding level (`~1e-14` relative).
+- **Opt-in multi-threading for native effects refits.** `draws_chart`, `draws_start`, `refit_chart`, and
+  `refit_effects` accept `tasks` (`1` by default, or `entries`'s `refit_tasks` for `draws_chart` / `draws_start`), and
+  `online_entries` accepts `refit_tasks = 1`, to spread varying-scale effects across Julia threads using the same
+  single-source refit per block. Stays single-threaded by default so callers already parallelizing chains or fits do
+  not oversubscribe.
+
 ## 0.1.33
 
 - **A stream barrier's maps cost what the kept draws cost, not what the buffer holds.** The coordinator mapped all

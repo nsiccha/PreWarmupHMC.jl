@@ -106,10 +106,10 @@ function segment_online_nuts end
 """
     online_entries(t; chains, settings = default_settings(t; chains), max_depth = settings.max_depth,
                    rows = window_size(settings), family = default_family(t), nuts = nothing, bindings = nothing,
-                   data = NamedTuple(), layout = nothing, prepare = true, groups = false)
+                   data = NamedTuple(), layout = nothing, prepare = true, groups = false, refit_tasks = 1)
     online_entries(model; chains, settings = default_settings(model; chains), max_depth = settings.max_depth,
                    rows = window_size(settings), family = default_family(model), bindings = nothing,
-                   data = get(model, :data, NamedTuple()), prepare = true, groups = false)
+                   data = get(model, :data, NamedTuple()), prepare = true, groups = false, refit_tasks = 1)
 
 The warm-up that learns its chart (`ending = :evidence`) and its kept draws as resumable ReactiveKernelMethods
 entries over all chains: `start` (cold start from the chains' starting points to the first state), `carried` (carried
@@ -143,6 +143,8 @@ another dimension or other cells, use the emitted module and `entry_inputs`). Us
 C++/WASM builds to skip native `prepare_julia`.
 
 With a native target `t` and `bindings = nothing`, the result caches the supporting functions on first use.
+Pass `refit_tasks > 1` (default `1`) to spread the native effects chart's refit over blocks of effects across Julia
+threads; keep `1` when chains or concurrent fits already use the threads.
 [`draws_chart`](@ref) prepares the refit. The diagonal option and [`frame_draws`](@ref) also prepare the map and its validity check. Both
 skip sampler setup. You can then sample with the same entries. A start needs the model density. The first step,
 first use of `entries.groups` with `groups = true` or explicit read of `entries.bindings` builds the complete set,
@@ -243,9 +245,12 @@ pooled step-size stream directly; on any failure falls back cleanly to the cold 
 function carried_start end
 
 """
-    draws_chart(entries, D, GD, logw = zeros(size(D, 2)); metric = :unit, data = entries.draws_inputs.data)
+    draws_chart(entries, D, GD, logw = zeros(size(D, 2)); metric = :unit, data = entries.draws_inputs.data,
+                tasks = default_refit_tasks(entries))
 
 The `draws` entry of [`online_entries`](@ref): today's chart fitted from carried draws before the first transition.
+Pass `tasks > 1` to spread the native effects chart's refit across `tasks` Julia threads (`entries`'s `refit_tasks`,
+default `1`, when omitted).
 `D` holds the draws (one a column, in today's model coordinates), `GD` the gradients at them (today's density's, or
 yesterday's posterior's: the entry evaluates no density, so what they cost is the caller's to count) and `logw` a log
 weight a draw (equal by default). The fit is the learning's own refit, from the family's default chart, on the draws
@@ -260,12 +265,17 @@ over their order). With fewer usable draws than the family's `min_rows`, `contro
 refit's seven trace numbers (`NaN` without a refit) and `used` the number of draws it weighed.
 
 By default the result is `(; control, X0, numbers, used)`. With `metric = :diagonal` the `scaled_draws` entry
-also maps the same weighted rows into the fitted frame and returns their sample standard deviations `frame_sd`,
-a `metric_valid` mask, its count `metric_usable` and a diagonal `inverse_mass`, all in frame order.
-For weights normalized to sum to one let `u = sum(abs2, weights)`. Divide the weighted second central moment
-by `1 - u` for the sample variance. The inverse mass is `(1 - u) * variance + u`, shrinking by one effective
-degree of freedom toward one. Unmeasurable, zero or nonfinite variances leave one and a false flag.
-This needs no density evaluations or covariance matrix, even with more coordinates than draws.
+also maps the same weighted rows and their gradients into the fitted frame and returns the position sample
+standard deviations `frame_sd`, a `metric_valid` mask, its count `metric_usable` and a diagonal `inverse_mass`,
+all in frame order.
+For weights normalized to sum to one let `u = sum(abs2, weights)`. With `u < 1` (effective sample size above one),
+`frame_sd` is the square root of the weighted second central moment of frame positions divided by `1 - u`, and
+`inverse_mass` is the gradient-aware balanced diagonal `sd(r) / sd(g)` (the square root of frame-position spread
+over frame-gradient spread, matching the online diagonal rule without an additive variance floor; `1 - u` cancels
+in the ratio). Coordinates without positive finite spread in both frame position and frame gradient leave one and
+a false flag.
+This reuses the chart map's frame gradients and needs no extra density evaluations or covariance matrix, even with
+more coordinates than draws.
 Use [`carried_start`](@ref)`(entries, fit, log_step)` to check and install the fit or [`draws_start`](@ref) to do both.
 """
 function draws_chart end
@@ -278,9 +288,11 @@ end
 
 """
     draws_start(entries, D, GD, logw = zeros(size(D, 2)); metric = :diagonal,
-                log_step = fill(NaN, entries.chains), data = entries.draws_inputs.data) -> state
+                log_step = fill(NaN, entries.chains), data = entries.draws_inputs.data,
+                tasks = default_refit_tasks(entries)) -> state
 
-[`draws_chart`](@ref) then [`carried_start`](@ref) from the whole fit. The diagonal inverse mass stays fixed
+[`draws_chart`](@ref) then [`carried_start`](@ref) from the whole fit. Pass `tasks > 1` to spread the native effects
+chart's refit across Julia threads (`entries`'s `refit_tasks`, default `1`, when omitted). The diagonal inverse mass stays fixed
 through step-size search, warm-up and sampling. Pass `metric = :unit` for chart-only trajectories.
 Returns a `phase = 2` state
 when the fitted chart holds the starts, the cold start from them otherwise. The model evaluations it spends are the

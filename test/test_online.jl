@@ -104,6 +104,66 @@ end
             @test m ≈ Sg * gbar .+ zbar rtol = 1e-6
             new, info = P_ONLINE.refit_chart(t, X, GX, w, P_ONLINE.Chart(t))
             @test all(isfinite, new) && info.effects_kept == 0 && !info.gaussian_kept
+            # Multi-threading and structured-scale paths in `refit_effects` / `refit_chart`
+            @test_throws ArgumentError P_ONLINE.refit_effects(E, w; tasks = 0)
+            @test_throws ArgumentError P_ONLINE.refit_chart(t, X, GX, w, P_ONLINE.Chart(t); tasks = 0)
+            for nt in (3, 8)
+                dt, bt, rt, lt = P_ONLINE.refit_effects(E, w; tasks = nt)
+                @test rt == rho
+                @test dt ≈ d_ rtol = 1e-12 atol = 1e-12
+                @test bt ≈ beta rtol = 1e-12 atol = 1e-12
+                @test lt ≈ loss rtol = 1e-12 atol = 1e-12
+                ct, it = P_ONLINE.refit_chart(t, X, GX, w, P_ONLINE.Chart(t); tasks = nt)
+                @test ct.rho == new.rho
+                @test ct.d ≈ new.d rtol = 1e-12 atol = 1e-12
+                @test ct.beta ≈ new.beta rtol = 1e-12 atol = 1e-12
+                @test ct.m ≈ new.m rtol = 1e-12 atol = 1e-12
+                @test ct.L ≈ new.L rtol = 1e-12 atol = 1e-12
+                @test it.effects_kept == info.effects_kept && it.gaussian_kept == info.gaussian_kept
+            end
+            # Synthetic structured scales: constant, contiguous groups, stride-interleaved groups, and unique varying + lambda
+            let rng2 = Xoshiro(91), Ns = 50, ps = 4, Js = 16
+                th = randn(rng2, Ns, ps)
+                xc_s = randn(rng2, Ns, Js)
+                gl_s = randn(rng2, Ns, Js)
+                ws = [i <= 6 ? 0.0 : 0.5 + rand(rng2) for i in 1:Ns]
+                g2 = 0.25 .* randn(rng2, Ns, 2) .- 0.3
+                ls_const = zeros(Ns, Js)
+                ls_mix = hcat(zeros(Ns, 6), repeat(g2[:, 1:1], 1, 5), repeat(g2[:, 2:2], 1, 5))
+                ls_inter = reduce(hcat, [g2[:, mod1(j, 2)] for j in 1:Js])
+                ls_uniq = 0.3 .* randn(rng2, Ns, Js) .- 0.2
+                lam_v = 0.15 .* randn(rng2, Ns)
+                for (ls_case, lam_case) in ((ls_const, zeros(Ns)), (ls_mix, zeros(Ns)),
+                                            (ls_inter, zeros(Ns)), (ls_uniq, lam_v))
+                    Es = P_ONLINE.EffectInputs(xc_s, gl_s, ls_case, lam_case, th)
+                    Ss = P_ONLINE.effect_sums(Es, ws)
+                    d1, b1, r1, l1 = P_ONLINE.refit_effects(Es, ws; tasks = 1)
+                    d4, b4, r4, l4 = P_ONLINE.refit_effects(Es, ws; tasks = 4)
+                    @test r4 == r1
+                    @test d4 ≈ d1 rtol = 1e-12 atol = 1e-12
+                    @test b4 ≈ b1 rtol = 1e-12 atol = 1e-12
+                    @test l4 ≈ l1 rtol = 1e-12 atol = 1e-12
+                    for j in 1:Js
+                        lo, hi = extrema(ls_case[ws .> 0, j] .- lam_case[ws .> 0])
+                        lo -= 6.0; hi += 6.0
+                        best = 0.5 * (lo + hi)
+                        for _ in 1:4
+                            grid_j = lo .+ (hi - lo) .* P_ONLINE.ONLINE_GRID
+                            vals = [(lv = P_ONLINE.effect_profile(g, Ss, Es, j)[2]; isfinite(lv) ? lv : Inf) for g in grid_j]
+                            at = argmin(vals)
+                            best = grid_j[at]
+                            lo, hi = grid_j[max(at - 1, 1)], grid_j[min(at + 1, length(grid_j))]
+                        end
+                        coef_ref, loss_ref = P_ONLINE.effect_profile(best, Ss, Es, j)
+                        beta_ref = coef_ref[2:end] ./ Ss.scale
+                        d_ref = coef_ref[1] - dot(beta_ref, Ss.centre)
+                        @test r1[j] == best
+                        @test d1[j] ≈ d_ref rtol = 1e-10 atol = 1e-12
+                        @test b1[j, :] ≈ beta_ref rtol = 1e-10 atol = 1e-12
+                        @test l1[j] ≈ loss_ref rtol = 1e-10 atol = 1e-12
+                    end
+                end
+            end
         end
     end
 
@@ -1039,9 +1099,14 @@ end
             live = wv .> 0
             p_live = wv[live] ./ sum(wv)
             mapped = Base.invokelatest(P_ONLINE.frame_draws, E, fitw.control, Dk[:, live])
+            R_live, _, G_live = Base.invokelatest(E.bindings.frame_rows, permutedims(Dk[:, live]),
+                                                  permutedims(GDk[:, live]), zeros(count(live)), record(fitw.control))
             v = ((mapped.R .- mapped.R * p_live) .^ 2) * p_live
-            @test mapped.holds && fitmw.frame_sd ≈ sqrt.(v ./ (1 - sum(abs2, p_live)))
-            @test fitmw.inverse_mass ≈ v .+ sum(abs2, p_live)
+            G_live_t = permutedims(G_live)
+            vg = ((G_live_t .- G_live_t * p_live) .^ 2) * p_live
+            @test mapped.holds && R_live ≈ permutedims(mapped.R)
+            @test fitmw.frame_sd ≈ sqrt.(v ./ (1 - sum(abs2, p_live)))
+            @test fitmw.inverse_mass ≈ sqrt.(v ./ vg)
             # systematic resampling: chain k's start is the first draw whose running weight reaches (k - 1/2) / 4
             run_w = cumsum(wv)
             @test fitw.X0 == Dbad[:, [findfirst(>=((k - 0.5) / 4 * run_w[end]), run_w) for k in 1:4]]
@@ -1055,6 +1120,49 @@ end
             # more draws than the window's rows, or draws of another model's dimension, are refused before the entry
             @test_throws ArgumentError Base.invokelatest(P_ONLINE.draws_chart, E, zeros(d, rows + 1), zeros(d, rows + 1))
             @test_throws DimensionMismatch Base.invokelatest(P_ONLINE.draws_chart, E, zeros(d + 1, 8), zeros(d + 1, 8))
+            # Opt-in native multi-threading for the effects refit (`tasks` on `draws_chart`, `refit_tasks` on `online_entries`)
+            @test_throws ArgumentError Base.invokelatest(P_ONLINE.draws_chart, E, Dk, GDk; tasks = 0)
+            @test_throws ArgumentError Base.invokelatest(P_ONLINE.online_entries, t; chains = 4, settings, refit_tasks = 0)
+            fit_t3 = Base.invokelatest(P_ONLINE.draws_chart, E, Dk, GDk; tasks = 3)
+            @test fit_t3.used == fitk.used && fit_t3.X0 == fitk.X0
+            @test fit_t3.control ≈ fitk.control rtol = 1e-11 atol = 1e-12
+            @test fit_t3.numbers ≈ fitk.numbers rtol = 1e-11 atol = 1e-12
+            E_rt3 = Base.invokelatest(P_ONLINE.online_entries, t; chains = 4, settings, refit_tasks = 3)
+            fit_rt3 = Base.invokelatest(P_ONLINE.draws_chart, E_rt3, Dk, GDk)
+            @test fit_rt3.control ≈ fitk.control rtol = 1e-11 atol = 1e-12
+            @test fit_rt3.numbers ≈ fitk.numbers rtol = 1e-11 atol = 1e-12
+            # Direct parity check of `online_refit_effects` and `online_refit_effects_threaded` with ridge > 0 and
+            # zero-`Pt` fallback (`use_pt = false`)
+            let rng3 = Xoshiro(93), N3 = 48, p3 = 4, J3 = 12
+                th3 = randn(rng3, N3, p3); xc3 = randn(rng3, N3, J3); gl3 = randn(rng3, N3, J3)
+                w3 = [i <= 4 ? 0.0 : 1.0 for i in 1:N3]
+                g3 = 0.25 .* randn(rng3, N3, 2) .- 0.3
+                ls3 = hcat(zeros(N3, 4), reduce(hcat, [g3[:, mod1(j, 2)] for j in 1:6]), 0.3 .* randn(rng3, N3, 2))
+                lam3 = zeros(N3)
+                grid3 = collect(P_ONLINE.ONLINE_GRID)
+                for ridge3 in (0.0, 2.5)
+                    r_seq = Base.invokelatest(EXT_N.online_refit_effects, xc3, gl3, ls3, lam3, th3, w3, grid3, 4, ridge3)
+                    r_thr = Base.invokelatest(EXT_N.online_refit_effects_threaded, xc3, gl3, ls3, lam3, th3, w3, grid3, 4, ridge3, 4)
+                    @test r_thr[3] == r_seq[3]
+                    @test r_thr[1] ≈ r_seq[1] rtol = 1e-12 atol = 1e-12
+                    @test r_thr[2] ≈ r_seq[2] rtol = 1e-12 atol = 1e-12
+                    @test r_thr[4] ≈ r_seq[4] rtol = 1e-12 atol = 1e-12
+                end
+                # Verify zero-Pt fallback (`use_pt = false`) agrees with prebuilt `Pt` (`use_pt = true`)
+                reg3 = Base.invokelatest(EXT_N.online_regressors, th3, w3)
+                Xv3 = reg3[1]; live3 = w3 .> 0; wl3 = ifelse.(live3, w3, 0.0); elv3 = ifelse.(live3, exp.(-2.0 .* lam3), 0.0)
+                sc3 = Base.invokelatest(EXT_N.online_scan_effect_scales, ls3, lam3, live3)
+                Pt3 = Base.invokelatest(EXT_N.online_build_pt, Xv3, wl3)
+                v_pt = Base.invokelatest(EXT_N.online_refit_varying, xc3, gl3, ls3, sc3[1], sc3[2], sc3[3], Xv3,
+                                         reg3[2], reg3[3], reg3[4], w3, live3, wl3, elv3, Pt3, true, 36, grid3, 4, 0.0,
+                                         zeros(J3), zeros(J3, p3), zeros(J3), zeros(J3))
+                v_direct = Base.invokelatest(EXT_N.online_refit_varying, xc3, gl3, ls3, sc3[1], sc3[2], sc3[3], Xv3,
+                                             reg3[2], reg3[3], reg3[4], w3, live3, wl3, elv3, zeros(1, 1), false, 36,
+                                             grid3, 4, 0.0, zeros(J3), zeros(J3, p3), zeros(J3), zeros(J3))
+                @test v_direct[3] == v_pt[3]
+                @test v_direct[1] ≈ v_pt[1] rtol = 1e-11 atol = 1e-12
+                @test v_direct[2] ≈ v_pt[2] rtol = 1e-11 atol = 1e-12
+            end
             # Scoring from draws prepares only the refit and maps. A later start adds the density and a step
             # completes the bindings, reusing those same functions. Compare with the entries already run above.
             El = Base.invokelatest(P_ONLINE.online_entries, t; chains = 4, settings)
@@ -1156,7 +1264,6 @@ end
                 @test isequal(fit, NamedTuple{keys(fit)}(scaled_fit))
                 @test scaled_fit.metric_usable == d && all(scaled_fit.metric_valid)
                 @test scaled_fit.frame_sd ≈ vec(std(training.R; dims = 2))
-                @test scaled_fit.inverse_mass ≈ (399 .* scaled_fit.frame_sd .^ 2 .+ 1) ./ 400
                 (; fit, training, validation, scaled_fit)
             end
             for family in (P_ONLINE.EffectChartFamily(), few3)
@@ -1172,6 +1279,11 @@ end
                 partial = (; chart_only.refit, chart_only.frame_rows, chart_only.sits)
                 supplied = make_entries(partial)
                 @test supplied.bindings === partial && isequal(got, score(supplied))
+                fc_s = Base.invokelatest(EXT_N.online_frame_control, got.fit.control, native.draws_inputs.effects,
+                                         native.draws_inputs.shared, native.draws_inputs.form, native.draws_inputs.data)
+                R_s, _, G_s = Base.invokelatest(chart_only.frame_rows, permutedims(train), permutedims(grads),
+                                                zeros(size(train, 2)), fc_s)
+                @test got.scaled_fit.inverse_mass ≈ vec(std(R_s; dims = 1) ./ std(G_s; dims = 1))
             end
             # The daily update. Its Pareto smoothing is arviz_stats' to rounding, on the stored reference
             # (psis_reference.jl): with yesterday's log weights 0 and today's log density minus yesterday's the

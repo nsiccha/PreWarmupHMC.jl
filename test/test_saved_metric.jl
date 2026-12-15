@@ -20,7 +20,7 @@ using ReactiveKernelMethods, Random
     fit = PreWarmupHMC.draws_chart(training, D, GD; metric = :diagonal)
     @test calls[] == 0 && fit.used == n && fit.metric_usable == 2 && all(fit.metric_valid)
     @test fit.frame_sd ≈ [1, 4] rtol = 1e-4
-    @test fit.inverse_mass ≈ ((n - 1) .* fit.frame_sd .^ 2 .+ 1) ./ n
+    @test fit.inverse_mass ≈ [1.0, 16.0] rtol = 1e-4
     @test E.rows < n < training.rows
     s0 = PreWarmupHMC.carried_start(E, fit)
     @test calls[] == s0.n_model_evaluations == 4 && s0.phase == 2
@@ -46,6 +46,8 @@ using ReactiveKernelMethods, Random
     @test r.phase == 3 && r.n_first_step > 0
     b = E.bindings
     fc = ext.online_frame_control(fit.control, E.inputs.effects, E.inputs.shared, E.inputs.form, E.inputs.data)
+    R_fit, _, G_fit = b.frame_rows(permutedims(D), permutedims(GD), zeros(n), fc)
+    @test fit.inverse_mass ≈ vec(std(R_fit; dims = 1) ./ std(G_fit; dims = 1)) rtol = 1e-12
     nuts = PreWarmupHMC.segment_online_nuts(t; max_depth = settings.max_depth)
     differs = false
     for c in eachindex(seeds)
@@ -104,16 +106,87 @@ using ReactiveKernelMethods, Random
     scorer = PreWarmupHMC.online_entries(wide; chains = 4, settings, bindings = (; maps.frame_rows, maps.sits, refit))
     W = randn(Xoshiro(23), dim, rows) .* collect(1:dim)
     W[2, :] .= 0.7
-    wide_fit = PreWarmupHMC.draws_chart(scorer, W, zeros(size(W)); metric = :diagonal)
-    @test refits[] == 1 && wide_fit.metric_usable == dim - 1
+    GW = -W ./ (collect(1:dim) .^ 2)
+    GW[4, :] .= 0.0
+    wide_fit = PreWarmupHMC.draws_chart(scorer, W, GW; metric = :diagonal)
+    @test refits[] == 1 && wide_fit.metric_usable == dim - 2
     @test !wide_fit.metric_valid[2] && wide_fit.inverse_mass[2] == 1 && wide_fit.frame_sd[2] == 0
+    @test !wide_fit.metric_valid[4] && wide_fit.inverse_mass[4] == 1 && wide_fit.frame_sd[4] > 0
     expected = vec(std(W; dims = 2))
     expected[effects] .*= sqrt(2)
     @test wide_fit.frame_sd ≈ expected
+    expected_mass = collect(Float64, 1:dim) .^ 2
+    expected_mass[effects] .*= 2
+    valid_cols = setdiff(1:dim, (2, 4))
+    @test all(wide_fit.metric_valid[valid_cols]) && wide_fit.inverse_mass[valid_cols] ≈ expected_mass[valid_cols]
 
-    # Constant, overflowing and underflowing variances do not corrupt their neighbours.
-    R = [0.7 1e200 1e-200 -2.0; 0.7 -1e200 -1e-200 2.0; NaN NaN NaN NaN]
-    mass, sd, valid = ext.online_frame_metric(R, [1.0, 0.5, 0.0], 1)
-    @test valid == Bool[0, 0, 0, 1] && mass[1:3] == ones(3) && sd[4] ≈ sqrt(8)
-    @test all(isone, first(ext.online_frame_metric(R, [1.0, 0.0, 0.0], 1)))
+    # Zero gradients leave frame_sd intact and fall back cleanly to unit mass.
+    zero_grad = PreWarmupHMC.draws_chart(scorer, W, zeros(size(W)); metric = :diagonal)
+    @test zero_grad.metric_usable == 0 && !any(zero_grad.metric_valid)
+    @test zero_grad.inverse_mass == ones(dim) && zero_grad.frame_sd ≈ expected
+
+    # Tight frame coordinate (reusing `scorer`): no additive 1/n_eff floor.
+    W_tight = copy(W)
+    W_tight[2, :] .= randn(Xoshiro(24), rows)
+    W_tight[3, :] .*= 0.01 / std(W_tight[3, :])
+    GW_tight = -W_tight ./ (collect(1:dim) .^ 2)
+    GW_tight[3, :] .= -W_tight[3, :] ./ 1e-4
+    tight_fit = PreWarmupHMC.draws_chart(scorer, W_tight, GW_tight; metric = :diagonal)
+    @test all(tight_fit.metric_valid)
+    @test tight_fit.inverse_mass[3] ≈ 1e-4 rtol = 1e-12
+
+    # Strongly correlated coordinates (p > n, reusing `scorer`): gradient-aware sd(r)/sd(g)
+    # cuts held-out quadratic preconditioning loss far below position-only variance.
+    rho = 0.98
+    L2 = [1.0 0.0; rho sqrt(1 - rho^2)]
+    inv2 = inv(L2 * L2')
+    function make_corr(rng, m)
+        Z = randn(rng, dim, m)
+        X, GX = copy(Z), -copy(Z)
+        for j in (1, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34)
+            idx = [j, j + 1]
+            X[idx, :] = L2 * Z[idx, :]
+            GX[idx, :] = -inv2 * X[idx, :]
+        end
+        X, GX
+    end
+    W_tr, GW_tr = make_corr(Xoshiro(41), rows)
+    W_te, GW_te = make_corr(Xoshiro(42), 128)
+    fit_corr = PreWarmupHMC.draws_chart(scorer, W_tr, GW_tr; metric = :diagonal)
+    fc_corr = ext.online_frame_control(fit_corr.control, scorer.draws_inputs.effects,
+                                       scorer.draws_inputs.shared, scorer.draws_inputs.form,
+                                       scorer.draws_inputs.data)
+    R_tr, _, G_tr = maps.frame_rows(permutedims(W_tr), permutedims(GW_tr), zeros(rows), fc_corr)
+    R_te, _, G_te = maps.frame_rows(permutedims(W_te), permutedims(GW_te), zeros(128), fc_corr)
+    bm_loss(m) = mean(sum((R_te ./ sqrt.(m)' .+ G_te .* sqrt.(m)') .^ 2; dims = 2))
+    @test all(fit_corr.metric_valid)
+    @test fit_corr.inverse_mass ≈ vec(std(R_tr; dims = 1) ./ std(G_tr; dims = 1)) rtol = 1e-12
+    @test bm_loss(fit_corr.inverse_mass) < 0.5 * bm_loss(fit_corr.frame_sd .^ 2)
+
+    # Curved 2D banana on `training` / `E` (already compiled): a linear chart cannot remove
+    # the quadratic ridge, so gradient-aware `inverse_mass` stays sharply below `frame_sd .^ 2`
+    # and installs verbatim through `carried_start`.
+    rng_c = Xoshiro(43)
+    z1, z2 = randn(rng_c, n), randn(rng_c, n)
+    x1, x2 = z1, z1 .^ 2 .+ 0.1 .* z2
+    rc = (x2 .- x1 .^ 2) ./ 0.1
+    D_c = vcat(x1', x2')
+    GD_c = vcat((-x1 .+ 2 .* x1 .* rc ./ 0.1)', (-rc ./ 0.1)')
+    fit_c = PreWarmupHMC.draws_chart(training, D_c, GD_c; metric = :diagonal)
+    s_c = PreWarmupHMC.carried_start(E, fit_c)
+    @test all(fit_c.metric_valid) && fit_c.inverse_mass[1] < 0.25 * fit_c.frame_sd[1]^2
+    @test s_c.phase == 2 && s_c.metric_applied == 2 && s_c.inverse_mass == fit_c.inverse_mass
+
+    # Constant, overflowing and underflowing positions or gradients do not corrupt their neighbours.
+    R = [0.7 1e200 1e-200 -2.0 -2.0 -2.0 -2.0;
+         0.7 -1e200 -1e-200 2.0 2.0 2.0 2.0;
+         NaN NaN NaN NaN NaN NaN NaN]
+    G = [0.5 0.5 0.5 0.3 1e200 1e-200 0.5;
+         -0.5 -0.5 -0.5 0.3 -1e200 -1e-200 -0.5;
+         NaN NaN NaN NaN NaN NaN NaN]
+    mass, sd, valid = ext.online_frame_metric(R, G, [1.0, 0.5, 0.0], 1)
+    @test valid == Bool[0, 0, 0, 0, 0, 0, 1] && mass[1:6] == ones(6) && mass[7] ≈ 4.0
+    @test sd[1] == 0.0 && all(k -> sd[k] ≈ sqrt(8), 4:7)
+    mass1, sd1, valid1 = ext.online_frame_metric(R, G, [1.0, 0.0, 0.0], 1)
+    @test all(isone, mass1) && all(isnan, sd1) && !any(valid1)
 end

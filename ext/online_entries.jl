@@ -435,7 +435,7 @@ end
         if holds
             zero_lp = online_zeros(length(w))
             into = frame_rows(live, DG, zero_lp, fc)
-            scales = online_frame_metric(into[1], w, anchor)
+            scales = online_frame_metric(into[1], into[3], w, anchor)
             inverse_mass = online_copy(scales[1])
             frame_sd = online_copy(scales[2])
             metric_valid = online_copy(scales[3])

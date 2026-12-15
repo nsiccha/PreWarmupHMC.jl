@@ -82,18 +82,18 @@ struct Target{D,P,B,C}
     end
 end
 
-dimension(t::Target) = length(t.names)
-centre_width(t::Target) = t.centres === nothing ? 0 : t.centres.width
+dimension(@nospecialize(t::Target)) = length(t.names)
+centre_width(@nospecialize(t::Target)) = t.centres === nothing ? 0 : t.centres.width
 centre_width(model::NamedTuple) = get(model, :centre_width, 0)
 # The number of levels of the few-directions chart (`centre_levels`): more than one when a cell's centre features read
 # another cell's effects.
-centre_level_count(t::Target) =
+centre_level_count(@nospecialize(t::Target)) =
     t.centres === nothing || !hasproperty(t.centres, :levels) ? 1 : length(t.centres.levels)
 centre_level_count(model::NamedTuple) = get(model, :centre_levels, 1)
 
 # `n` targets of the same model that `n` tasks may use at the same time, the first being `t` itself. Call it from one
 # task: a replicate is prepared, and its gradient compiled, here and not in the tasks.
-function replicates(t::Target, n::Integer)
+function replicates(@nospecialize(t::Target), n::Integer)
     n <= 1 && return Target[t]
     t.replicate === nothing && return Target[t for _ in 1:n]
     while length(t.replicas) < n - 1
@@ -102,7 +102,7 @@ function replicates(t::Target, n::Integer)
     Target[t; t.replicas[1:n-1]]
 end
 
-function Base.show(io::IO, t::Target)
+function Base.show(io::IO, @nospecialize(t::Target))
     print(io, "Target with ", dimension(t), " coordinates: ", length(t.shared), " shared, ", length(t.effects), " effects")
     any(t.coupled) && print(io, " (", count(t.coupled), " coupled)")
 end
@@ -196,6 +196,127 @@ end
 centre_level_positions(levels, blocks) =
     [Int[j for c in group for j in blocks[c]] for group in centre_level_members(levels)]
 
+# One endpoint of a cell: a constant, or the position of a named model value among the queried ones.
+const Endpoint = Union{Float64,Int}
+
+# Non-parametric callables keeping prepared ReactiveKernelsPPL sampler and query types out of `Target{D,P,B,C}`:
+# each call crosses one function barrier before the compiled kernel or AD pullback runs.
+_sampler_density!(sampler, g, x) = Float64(ReactiveKernelsPPL.sampler_value_and_gradient!(sampler, g, x)[1])
+
+struct PreparedSamplerDensity <: Function
+    sampler::Any
+end
+(d::PreparedSamplerDensity)(g, x)::Float64 = _sampler_density!(d.sampler, g, x)
+
+struct ConstantPrior <: Function
+    blocks::Vector{UnitRange{Int}}
+    locations::Vector{Endpoint}
+    log_scales::Vector{Endpoint}
+end
+function (p::ConstantPrior)(mu, ls, x)::Float64
+    for (b, block) in enumerate(p.blocks)
+        mu[block] .= p.locations[b]
+        ls[block] .= p.log_scales[b]
+    end
+    0.0
+end
+
+struct ZeroPullback <: Function end
+(::ZeroPullback)(out, x, cmu, cls, clambda) = (fill!(out, 0.0); nothing)
+
+function _query_values(query, single::Bool, x)
+    v = Base.invokelatest(query, x)
+    single ? (v,) : v
+end
+_spread!(dest, block, v::Real) = (dest[block] .= v)
+_spread!(dest, block, v::AbstractArray) = (dest[block] .= vec(v))
+_gather(c, block, v::Real) = sum(view(c, block))
+_gather(c, block, v::AbstractArray) = reshape(c[block], size(v))
+
+function _apply_query_pullback!(out, prepared, seed, x)
+    out .= ReactiveKernelsPPL.ad_pullback(prepared, seed, x)
+    nothing
+end
+
+struct PreparedQueryPrior <: Function
+    query::Any
+    single::Bool
+    blocks::Vector{UnitRange{Int}}
+    locations::Vector{Endpoint}
+    log_scales::Vector{Endpoint}
+    noise::Union{Nothing,Int}
+end
+function (p::PreparedQueryPrior)(mu, ls, x)::Float64
+    vals = _query_values(p.query, p.single, x)
+    for (b, block) in enumerate(p.blocks)
+        l, s = p.locations[b], p.log_scales[b]
+        l isa Int ? _spread!(mu, block, vals[l]) : (mu[block] .= l)
+        s isa Int ? _spread!(ls, block, vals[s]) : (ls[block] .= s)
+    end
+    p.noise === nothing ? 0.0 : Float64(vals[p.noise])
+end
+
+function _query_seeds(exemplar, blocks, locations, log_scales, noise, single::Bool, cmu, cls, clambda)
+    acc = Any[zero(v) for v in exemplar]
+    noise === nothing || (acc[noise] = acc[noise] + clambda)
+    for (b, block) in enumerate(blocks)
+        l, s = locations[b], log_scales[b]
+        l isa Int && (acc[l] = acc[l] + _gather(cmu, block, exemplar[l]))
+        s isa Int && (acc[s] = acc[s] + _gather(cls, block, exemplar[s]))
+    end
+    single ? only(acc) : Tuple(acc)
+end
+
+struct PreparedQueryPullback <: Function
+    prepared::Any
+    exemplar::Any
+    single::Bool
+    blocks::Vector{UnitRange{Int}}
+    locations::Vector{Endpoint}
+    log_scales::Vector{Endpoint}
+    noise::Union{Nothing,Int}
+end
+function (p::PreparedQueryPullback)(out, x, cmu, cls, clambda)
+    seed = _query_seeds(p.exemplar, p.blocks, p.locations, p.log_scales, p.noise, p.single, cmu, cls, clambda)
+    _apply_query_pullback!(out, p.prepared, seed, x)
+end
+
+struct PreparedCentreValues <: Function
+    query::Any
+    single::Bool
+    blocks::Vector{UnitRange{Int}}
+    slots::Vector{Vector{Int}}
+end
+function (p::PreparedCentreValues)(out, x)
+    fill!(out, 0.0)
+    vals = _query_values(p.query, p.single, x)
+    for (block, fs) in zip(p.blocks, p.slots), (k, slot) in enumerate(fs)
+        v = vals[slot]
+        out[block, k] .= v
+    end
+    nothing
+end
+
+function _centre_seeds(exemplar, blocks, slots, single::Bool, c)
+    acc = Any[zero(v) for v in exemplar]
+    for (block, fs) in zip(blocks, slots), (k, slot) in enumerate(fs)
+        acc[slot] = acc[slot] + (exemplar[slot] isa Real ? sum(view(c, block, k)) : c[block, k])
+    end
+    single ? only(acc) : Tuple(acc)
+end
+
+struct PreparedCentrePullback <: Function
+    prepared::Any
+    exemplar::Any
+    single::Bool
+    blocks::Vector{UnitRange{Int}}
+    slots::Vector{Vector{Int}}
+end
+function (p::PreparedCentrePullback)(out, x, c)
+    seed = _centre_seeds(p.exemplar, p.blocks, p.slots, p.single, c)
+    _apply_query_pullback!(out, p.prepared, seed, x)
+end
+
 function target_centres(built, plan, cells, blocks, effects, backend)
     features = [cell_centre_features(site, cell) for (site, cell) in pairs(cells)]
     width = maximum(length, features; init = 0)
@@ -203,43 +324,25 @@ function target_centres(built, plan, cells, blocks, effects, backend)
     R = ReactiveKernelsPPL
     wanted = unique(Symbol[f for fs in features for f in fs])
     selection = Tuple(wanted)
+    single = length(wanted) == 1
     q = R.prepare_query(built, plan, selection)
     u0 = zeros(built.layout.total)
     owners = Dict(effects[j] => c for (c, block) in enumerate(blocks) for j in block)
     reads = [centre_feature_reads(built, plan, fs, owners) for fs in features]
     levels = centre_level_positions(centre_levels(collect(keys(cells)), features, reads), blocks)
-    values_at(x) = (v = Base.invokelatest(q, x); length(wanted) == 1 ? (v,) : v)
-    exemplar = values_at(u0)
+    exemplar = _query_values(q, single, u0)
     slots = [Int[findfirst(==(f), wanted) for f in fs] for fs in features]
     for (block, fs) in zip(blocks, slots), slot in fs
         v = exemplar[slot]
         v isa Real || (v isa AbstractVector && length(v) == length(block)) || throw(ArgumentError(
             "centre feature `$(wanted[slot])` must be scalar or a vector with $(length(block)) entries"))
     end
-    function values!(out, x)
-        fill!(out, 0.0)
-        vals = values_at(x)
-        for (block, fs) in zip(blocks, slots), (k, slot) in enumerate(fs)
-            v = vals[slot]
-            out[block, k] .= v
-        end
-        nothing
-    end
-    function seeds(c)
-        acc = Any[zero(v) for v in exemplar]
-        for (block, fs) in zip(blocks, slots), (k, slot) in enumerate(fs)
-            acc[slot] = acc[slot] + (exemplar[slot] isa Real ? sum(view(c, block, k)) : c[block, k])
-        end
-        length(wanted) == 1 ? only(acc) : Tuple(acc)
-    end
+    values! = PreparedCentreValues(q, single, blocks, slots)
     pb = R.prepare_query_ad(R.prepare_ad_pullback, built, plan, selection, backend,
-                            seeds(zeros(length(effects), width)), u0)
-    pullback! = (out, x, c) -> (out .= R.ad_pullback(pb, seeds(c), x); nothing)
+                            _centre_seeds(exemplar, blocks, slots, single, zeros(length(effects), width)), u0)
+    pullback! = PreparedCentrePullback(pb, exemplar, single, blocks, slots)
     (; width, levels, values!, pullback!)
 end
-
-# One endpoint of a cell: a constant, or the position of a named model value among the queried ones.
-const Endpoint = Union{Float64,Int}
 
 function Target(built, plan; cells::NamedTuple, noise_log_scale::Union{Nothing,Symbol} = nothing,
                 backend = AutoEnzyme(; mode = Enzyme.Reverse))
@@ -279,24 +382,18 @@ function Target(built, plan; cells::NamedTuple, noise_log_scale::Union{Nothing,S
 
     replicate = () -> Target(built, plan; cells, noise_log_scale, backend)
     sampler = R.prepare_sampler(built, plan, u0; backend, warm = true)      # the gradient is compiled here
-    density = (g, x) -> R.sampler_value_and_gradient!(sampler, g, x)[1]
+    density = PreparedSamplerDensity(sampler)
 
     if isempty(wanted)                      # every location and log scale is a constant
-        prior = function (mu, ls, x)
-            for (b, block) in enumerate(blocks)
-                mu[block] .= locations[b]
-                ls[block] .= log_scales[b]
-            end
-            0.0
-        end
-        pullback = (out, x, cmu, cls, clambda) -> (fill!(out, 0.0); nothing)
+        prior = ConstantPrior(blocks, locations, log_scales)
+        pullback = ZeroPullback()
         return Target(names, effects, form, density, prior, pullback; replicate, coupled, centres)
     end
 
     selection = Tuple(wanted)               # a selection of one name gives its value, not a tuple of one
+    single = length(wanted) == 1
     query = R.prepare_query(built, plan, selection)
-    values_at(x) = (v = Base.invokelatest(query, x); length(wanted) == 1 ? (v,) : v)
-    exemplar = values_at(u0)
+    exemplar = _query_values(query, single, u0)
     for (b, block) in enumerate(blocks), e in (locations[b], log_scales[b])
         e isa Int || continue
         v = exemplar[e]
@@ -305,35 +402,10 @@ function Target(built, plan; cells::NamedTuple, noise_log_scale::Union{Nothing,S
     end
     noise === nothing || exemplar[noise] isa Real ||
         throw(ArgumentError("`noise_log_scale` must name a scalar model value; `$noise_log_scale` has $(length(exemplar[noise])) entries"))
-    spread!(dest, block, v::Real) = (dest[block] .= v)
-    spread!(dest, block, v::AbstractArray) = (dest[block] .= vec(v))
-    prior = function (mu, ls, x)
-        vals = values_at(x)
-        for (b, block) in enumerate(blocks)
-            l, s = locations[b], log_scales[b]
-            l isa Int ? spread!(mu, block, vals[l]) : (mu[block] .= l)
-            s isa Int ? spread!(ls, block, vals[s]) : (ls[block] .= s)
-        end
-        noise === nothing ? 0.0 : Float64(vals[noise])
-    end
-
-    gather(c, block, v::Real) = sum(view(c, block))
-    gather(c, block, v::AbstractArray) = reshape(c[block], size(v))
-    function seeds(cmu, cls, clambda)
-        acc = Any[zero(v) for v in exemplar]
-        noise === nothing || (acc[noise] = acc[noise] + clambda)
-        for (b, block) in enumerate(blocks)
-            l, s = locations[b], log_scales[b]
-            l isa Int && (acc[l] = acc[l] + gather(cmu, block, exemplar[l]))
-            s isa Int && (acc[s] = acc[s] + gather(cls, block, exemplar[s]))
-        end
-        length(wanted) == 1 ? only(acc) : Tuple(acc)
-    end
-    prepared = R.prepare_query_ad(R.prepare_ad_pullback, built, plan, selection, backend, seeds(zeros(J), zeros(J), 0.0), u0)
-    pullback = function (out, x, cmu, cls, clambda)
-        out .= R.ad_pullback(prepared, seeds(cmu, cls, clambda), x)
-        nothing
-    end
+    prior = PreparedQueryPrior(query, single, blocks, locations, log_scales, noise)
+    prepared = R.prepare_query_ad(R.prepare_ad_pullback, built, plan, selection, backend,
+                                  _query_seeds(exemplar, blocks, locations, log_scales, noise, single, zeros(J), zeros(J), 0.0), u0)
+    pullback = PreparedQueryPullback(prepared, exemplar, single, blocks, locations, log_scales, noise)
 
     t = Target(names, effects, form, density, prior, pullback; replicate, coupled, centres)
     # The lanes change the effects' coordinates but not the shared parameters', and they read the prior's location

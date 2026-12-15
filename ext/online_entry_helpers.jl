@@ -261,10 +261,23 @@ end
     rows
 end
 
-# With normalized weights p, sum(p^2) = 1/n_eff. The sample variance divides the
-# weighted second central moment by 1 - 1/n_eff. Shrink that estimate towards one
-# by one degree of freedom: (1 - 1/n_eff) * sample_variance + 1/n_eff.
-@traceable function online_frame_metric(R, w, anchor)
+# Balanced diagonal inverse mass sd(x) / sd(g) from weighted second central moments.
+# Requires positive finite spread in both position and gradient; otherwise returns 1.0 and false.
+@traceable function online_diagonal_scale(x_spread, g_spread)
+    ok_spread = isfinite(x_spread) & isfinite(g_spread) & (x_spread > 0.0) & (g_spread > 0.0)
+    x_safe = ifelse(ok_spread, x_spread, 1.0)
+    g_safe = ifelse(ok_spread, g_spread, 1.0)
+    v = sqrt(x_safe) / sqrt(g_safe)
+    ok = ok_spread & (v > 0.0) & isfinite(v)
+    (ifelse(ok, v, 1.0), ok)
+end
+
+# With normalized weights p, sum(p^2) = 1/n_eff. Sample position SD divides the weighted
+# second central moment by 1 - 1/n_eff. The diagonal inverse mass is the gradient-aware
+# balanced ratio sd(r) / sd(g) (sharing `online_diagonal_fit`'s rule; the 1 - 1/n_eff factor
+# cancels in the ratio). Requires n_eff > 1 and positive finite spread in both position and
+# gradient; invalid coordinates keep 1.0 and false.
+@traceable function online_frame_metric(R, G, w, anchor)
     d = size(R, 2)
     sd = fill(NaN, d)
     valid = fill(false, d)
@@ -274,12 +287,13 @@ end
         ridge = sum(w .* w) / (W * W)
         if ridge < 1.0
             for k in 1:d
-                moments = online_diagonal_moments(R[:, k], w, W, anchor)
-                variance = moments[2] / (1.0 - ridge)
+                xm = online_diagonal_moments(R[:, k], w, W, anchor)
+                gm = online_diagonal_moments(G[:, k], w, W, anchor)
+                variance = xm[2] / (1.0 - ridge)
                 sd[k] = sqrt(variance)
-                ok = (variance > 0.0) & isfinite(variance)
-                valid[k] = ok
-                mass[k] = ifelse(ok, moments[2] + ridge, 1.0)
+                scale = online_diagonal_scale(xm[2], gm[2])
+                mass[k] = scale[1]
+                valid[k] = scale[2]
             end
         end
     end
@@ -481,10 +495,11 @@ end
         for i in 1:dim
             x = online_diagonal_moments(X[:, i], w, W, anchor)
             g = online_diagonal_moments(GX[:, i], w, W, anchor)
-            v = sqrt(x[2]) / sqrt(ifelse(g[2] > 0.0, g[2], 1.0))
-            fitted = (g[2] > 0.0) & (v > 0.0) & isfinite(v)
+            scale = online_diagonal_scale(x[2], g[2])
+            v = scale[1]
+            fitted = scale[2]
             c = x[1] + ifelse(fitted, v * g[1], 0.0)
-            variance[i] = ifelse(fitted, v, 1.0)
+            variance[i] = v
             centre[i] = ifelse(isfinite(c), c, ifelse(isfinite(x[1]), x[1], 0.0))
         end
     end

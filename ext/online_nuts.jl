@@ -4,6 +4,37 @@
 
 using PreWarmupHMC: OnlineTransition, online_control_length, frame_value_and_gradient, ChartFamily, EffectChartFamily
 
+# Non-parametric native frame callables and oracles: keep model and chart-family types out of NUTS and step-size
+# search workspaces, and drive gradient sites through `ReactiveKernelMethods.bind_julia_oracle`.
+_effect_frame_call(t, control, r) = frame_value_and_gradient(t, control, r)
+
+struct NativeEffectFrame <: Function
+    target::Any
+end
+(f::NativeEffectFrame)(control, r) = _effect_frame_call(f.target, control, r)
+
+struct NativeFrameFunction <: Function
+    call::Any
+end
+function (f::NativeFrameFunction)(control, r)::Tuple{Float64,Vector{Float64},Vector{Float64},Float64,Vector{Float64}}
+    v = f.call(control, r)
+    (Float64(v[1]), v[2], v[3], Float64(v[4]), v[5])
+end
+
+struct NativeJointTarget <: Function
+    frame::NativeFrameFunction
+end
+(j::NativeJointTarget)(q, control)::Tuple{Float64,Vector{Float64}} = j.frame(control, q)[1:2]
+
+struct NativeFrameOracle <: Function
+    frame::Any
+end
+function (o::NativeFrameOracle)(gradient, q, ctrl)::Float64
+    v = o.frame(ctrl, q)
+    gradient .= v[2]
+    Float64(v[1])
+end
+
 """
     ReactiveOnlineNUTS(t; max_depth = 10, rule = :dynamichmc)
 
@@ -11,10 +42,11 @@ The reactive NUTS of ReactiveKernelMethods on the warm-up's frame density for `t
 `nuts(r, f, g, step, control, key)` (see `PreWarmupHMC.OnlineTransition`): a transition reuses the log density and
 gradient it is handed and evaluates the target once per leapfrog step.
 """
-struct ReactiveOnlineNUTS{T,N,P} <: OnlineTransition
-    target::T
-    native::N
-    prototypes::P
+struct ReactiveOnlineNUTS <: OnlineTransition
+    target::Any
+    native::Any
+    oracle::Any
+    prototypes::NamedTuple
     outputs::Tuple
     inputs::Tuple
     buffers::Vector{Any}            # two sets of output buffers, used in turn
@@ -26,14 +58,16 @@ end
 # `(position, control) -> (logdensity, gradient)`, its control a chart's control vector, run natively on Julia
 # functions. For a `Target`: the effects chart's frame density (`frame_value_and_gradient`, `online_control`).
 function online_joint_target(frame)
-    joint(q, control) = frame(control, q)[1:2]
-    BlackBoxKernel(:eval; native = NativeBinding(joint), jax = JAXBinding("prewarmuphmc_online", "frame_value_and_gradient"))
+    wrapped = frame isa NativeFrameFunction ? frame : NativeFrameFunction(frame)
+    BlackBoxKernel(:eval; native = NativeBinding(NativeJointTarget(wrapped)),
+                   jax = JAXBinding("prewarmuphmc_online", "frame_value_and_gradient"))
 end
-online_joint_target(t::Target) = online_joint_target((control, r) -> frame_value_and_gradient(t, control, r))
+online_joint_target(@nospecialize(t::Target)) = online_joint_target(NativeFrameFunction(NativeEffectFrame(t)))
 
-function PreWarmupHMC.reactive_online_nuts(t::Target; max_depth::Integer = 10, rule::Symbol = :dynamichmc)
+function PreWarmupHMC.reactive_online_nuts(@nospecialize(t::Target); max_depth::Integer = 10, rule::Symbol = :dynamichmc)
     d = dimension(t)
-    method = reactive_nuts_method(; value_and_gradient = online_joint_target(t), rule)
+    frame = NativeFrameFunction(NativeEffectFrame(t))
+    method = reactive_nuts_method(; value_and_gradient = online_joint_target(frame), rule)
     q = zeros(d)
     control = zeros(online_control_length(t))
     prototypes = reactive_nuts_prototypes(method; position = q, logdensity = 0.0, gradient = copy(q),
@@ -41,8 +75,9 @@ function PreWarmupHMC.reactive_online_nuts(t::Target; max_depth::Integer = 10, r
     inputs, outputs = nuts_inputs(method), nuts_outputs(method)
     program = resolve_method(method; valid = inputs, outputs)
     native = prepare_julia(program, prototypes; gradient = :eval)
+    oracle = bind_julia_oracle(native, NativeFrameOracle(frame))
     buffer() = map(name -> (x = prototypes[name]; x isa AbstractArray ? similar(x) : nothing), outputs)
-    ReactiveOnlineNUTS(t, native, NamedTuple{inputs}(prototypes), outputs, inputs, Any[buffer(), buffer()], Ref(0),
+    ReactiveOnlineNUTS(t, native, oracle, NamedTuple{inputs}(prototypes), outputs, inputs, Any[buffer(), buffer()], Ref(0),
                        Int(max_depth))
 end
 
@@ -51,8 +86,7 @@ function (n::ReactiveOnlineNUTS)(r, f, g, step, control, key)
                                   control, max_depth = n.max_depth))
     n.turn[] = n.turn[] == 1 ? 2 : 1
     dest = n.buffers[n.turn[]]
-    oracle!(gradient, q, ctrl) = (v = frame_value_and_gradient(n.target, ctrl, q); gradient .= v[2]; v[1])
-    res = NamedTuple{n.outputs}(transition!(n.native, dest, oracle!; inputs = Tuple(NamedTuple{n.inputs}(args))))
+    res = NamedTuple{n.outputs}(transition!(n.native, dest, n.oracle; inputs = Tuple(NamedTuple{n.inputs}(args))))
     (copy(res.position), Float64(res.logdensity), copy(res.gradient), Float64(res.acceptance_rate), Int(res.n_states),
      Bool(res.diverged))
 end
@@ -66,15 +100,14 @@ time with the step size fixed (`adapting = false`). Called as `nuts(r, f, g, ste
 `key = (seed, number)`: the transition reads `nuts_variates(seed, number, 1, d, max_depth)`. `run(...)` runs `n`
 transitions at once from `first`, which is the same as `n` calls (the segment continues exactly).
 """
-struct SegmentOnlineNUTS{T,F,M,R} <: OnlineTransition
-    target::T
-    frame::F                # (control, r) -> (f, g, x, lp, gx)
+struct SegmentOnlineNUTS <: OnlineTransition
+    target::Any
+    frame::Any              # (control, r) -> (f, g, x, lp, gx)
     control_length::Int
-    method::M
-    program::R
+    method::Any
+    program::Any
     max_depth::Int
-    # per number of transitions: the prototypes and the method prepared natively (a prepared method takes inputs of
-    # its prototypes' sizes)
+    # per number of transitions: the prototypes, the method prepared natively, and its bound oracle
     prepared::Dict{Int,Any}
 end
 
@@ -84,7 +117,7 @@ const SEGMENT_TRACE = (:positions, :gradients, :logdensities, :acceptance_rates,
 # The adaptation state of a segment whose step size stays as it is handed.
 const ONLINE_FIXED_STEP = merge(dual_averaging_state(1.0), (; adapting = false))
 
-function PreWarmupHMC.segment_online_nuts(t::Target; max_depth::Integer = 10, rule::Symbol = :dynamichmc,
+function PreWarmupHMC.segment_online_nuts(@nospecialize(t::Target); max_depth::Integer = 10, rule::Symbol = :dynamichmc,
                                           family::ChartFamily = PreWarmupHMC.default_family(t))
     frame = online_frame_function(t, family)
     method = nuts_segment_method(; value_and_gradient = online_joint_target(frame), rule)
@@ -93,7 +126,7 @@ function PreWarmupHMC.segment_online_nuts(t::Target; max_depth::Integer = 10, ru
                       Dict{Int,Any}())
 end
 
-# The segment of `k` transitions: its inputs' prototypes and the method prepared for them.
+# The segment of `k` transitions: its inputs' prototypes, the method prepared for them, and its bound oracle.
 function segment_prepared(n::SegmentOnlineNUTS, k::Int)
     get!(n.prepared, k) do
         d = dimension(n.target)
@@ -103,8 +136,9 @@ function segment_prepared(n::SegmentOnlineNUTS, k::Int)
                                              control = zeros(n.control_length), n_transitions = k,
                                              max_depth = n.max_depth, divergence_threshold = 1000.0)
         inputs = nuts_segment_inputs(n.method)
-        (; prototypes = NamedTuple{inputs}(map(q -> prototypes[q], inputs)),
-           native = prepare_julia(n.program, prototypes; gradient = :eval))
+        native = prepare_julia(n.program, prototypes; gradient = :eval)
+        oracle = bind_julia_oracle(native, NativeFrameOracle(n.frame))
+        (; prototypes = NamedTuple{inputs}(map(q -> prototypes[q], inputs)), native, oracle)
     end
 end
 
@@ -134,8 +168,7 @@ function segment_tapes(n::SegmentOnlineNUTS, variates, r, f, g, step, control, c
                                   inverse_mass = collect(Float64, inverse_mass),
                                   control = collect(Float64, control), n_transitions = k))
     out = (zeros(d, k), zeros(d, k), zeros(k), zeros(k), zeros(Int, k), zeros(Int, k), zeros(Bool, k))
-    oracle!(gradient, q, ctrl) = (v = n.frame(ctrl, q); gradient .= v[2]; v[1])
-    NamedTuple{SEGMENT_TRACE}(transition!(prepared.native, out, oracle!; inputs = Tuple(args)))
+    NamedTuple{SEGMENT_TRACE}(transition!(prepared.native, out, prepared.oracle; inputs = Tuple(args)))
 end
 
 PreWarmupHMC.online_diagonal_rules(n::SegmentOnlineNUTS) =

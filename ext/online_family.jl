@@ -82,21 +82,58 @@ function online_chart_maps end
 function online_chart_refit end
 
 # All five native chart operations together, for callers that use the chart directly.
-function online_chart_bindings(t::Target, family::ChartFamily; rows::Integer, settings::OnlineSettings,
-                               data::NamedTuple = NamedTuple(), bindings = online_bindings(t))
+function online_chart_bindings(@nospecialize(t::Target), family::ChartFamily; rows::Integer, settings::OnlineSettings,
+                               data::NamedTuple = NamedTuple(), bindings = online_bindings(t), tasks::Integer = 1)
     maps = online_chart_maps(t, family; bindings, data)
-    refit = online_chart_refit(t, family; rows, settings, data)
+    refit = online_chart_refit(t, family; rows, settings, data, tasks)
     (; maps..., refit)
 end
 function online_closed_chart_bindings end
+
+# Shared non-parametric native chart bindings: every chart family returns these same five concrete types, so prepared
+# entry workspaces (`draws`, `scaled_draws`, `frame`, `carried`, `step`, `group`, `coordinate`) share one compiled
+# driver across all models, cell sets, row counts and chart families.
+function _native_model_rows end
+function _native_frame_rows end
+function _native_sits end
+function _native_model_points end
+function _native_refit end
+
+struct NativeModelRows <: Function
+    maps::Any
+end
+(b::NativeModelRows)(RR, GR, FR, fc)::Tuple{Matrix{Float64},Matrix{Float64},Vector{Float64}} =
+    _native_model_rows(b.maps, RR, GR, FR, fc)
+
+struct NativeFrameRows <: Function
+    maps::Any
+end
+(b::NativeFrameRows)(X, GX, LP, fc)::Tuple{Matrix{Float64},Vector{Float64},Matrix{Float64}} =
+    _native_frame_rows(b.maps, X, GX, LP, fc)
+
+struct NativeSits <: Function
+    maps::Any
+end
+(b::NativeSits)(X, fc)::Bool = _native_sits(b.maps, X, fc)
+
+struct NativeModelPoints <: Function
+    maps::Any
+end
+(b::NativeModelPoints)(RR, fc)::Matrix{Float64} = _native_model_points(b.maps, RR, fc)
+
+struct NativeRefit <: Function
+    state::Any
+end
+(b::NativeRefit)(X, GX, w, levels, fc)::Tuple{Vector{Float64},Vector{Float64}} =
+    _native_refit(b.state, X, GX, w, levels, fc)
 
 # ---------------------------------------------------------------- piece B's chart: per effect (src/online/chart.jl)
 
 # A family's control of the model's own coordinates and the fewest rows its refit needs, by its rule.
 online_chart_sizes(family::ChartFamily, J, p) = (r = online_chart_rule(family); r[1](J, p, r[2]...))
-online_default_control(t::Target, family::ChartFamily) =
+online_default_control(@nospecialize(t::Target), family::ChartFamily) =
     online_chart_sizes(PreWarmupHMC.configured_family(t, family), length(t.effects), length(t.shared))[1]
-online_min_rows(t::Target, family::ChartFamily) =
+online_min_rows(@nospecialize(t::Target), family::ChartFamily) =
     online_chart_sizes(PreWarmupHMC.configured_family(t, family), length(t.effects), length(t.shared))[2]
 
 # A control of `o + p p` numbers, zero but for the identity in its last `p p` (a chart's factor of the shared values,
@@ -115,7 +152,7 @@ end
     (online_identity_control(1 + 2 * J + J * p + p, p), 32)
 end
 online_chart_rule(::EffectChartFamily) = (online_effect_sizes, ())
-online_frame_function(t::Target, ::EffectChartFamily) = (control, r) -> frame_value_and_gradient(t, control, r)
+online_frame_function(@nospecialize(t::Target), ::EffectChartFamily) = NativeFrameFunction(NativeEffectFrame(t))
 
 # The effects chart's record: its numbers from `control`, where the effects and the shared values are, and the runtime
 # data (what `online_frame_point` and the maps of online_maps.jl take).
@@ -141,32 +178,40 @@ end
 end
 
 # Native maps only need the methods prepared for the row counts actually used.
-function online_chart_maps(t::Target, ::EffectChartFamily; data::NamedTuple, bindings = online_bindings(t))
+function _native_model_rows(maps::OnlineMapMethods, RR, GR, FR, fc)
+    t = maps.target
+    c = online_chart_unpack(fc.control, length(t.effects), length(t.shared))
+    tuple_of(transition!(map_prepared(maps, :model_rows, size(RR, 1)); RR, GR, FR, cd = c[1], cbeta = c[2],
+                         crho = c[3], cm = c[4], cL = c[5], data = fc.data), MAPS_OUTPUTS.model_rows)
+end
+function _native_frame_rows(maps::OnlineMapMethods, X, GX, LP, fc)
+    t = maps.target
+    c = online_chart_unpack(fc.control, length(t.effects), length(t.shared))
+    tuple_of(transition!(map_prepared(maps, :frame_rows, size(X, 1)); X, GX, LP, cd = c[1], cbeta = c[2],
+                         crho = c[3], cm = c[4], cL = c[5], data = fc.data), MAPS_OUTPUTS.frame_rows)
+end
+function _native_sits(maps::OnlineMapMethods, X, fc)
+    t = maps.target
     J, p = length(t.effects), length(t.shared)
+    online_control_valid(fc.control, J, p) || return false
+    c = online_chart_unpack(fc.control, J, p)
+    outputs_of(transition!(map_prepared(maps, :sits, size(X, 1)); X, cd = c[1], cbeta = c[2], crho = c[3],
+                           cm = c[4], cL = c[5], data = fc.data), MAPS_OUTPUTS.sits)
+end
+function _native_model_points(maps::OnlineMapMethods, RR, fc)
+    t = maps.target
+    c = online_chart_unpack(fc.control, length(t.effects), length(t.shared))
+    outputs_of(transition!(map_prepared(maps, :model_points, size(RR, 1)); RR, cd = c[1], cbeta = c[2],
+                           crho = c[3], cm = c[4], cL = c[5], data = fc.data), MAPS_OUTPUTS.model_points)
+end
+
+function online_chart_maps(@nospecialize(t::Target), ::EffectChartFamily; data::NamedTuple,
+                           bindings = online_bindings(t))
     maps = OnlineMapMethods(t, bindings, nothing, Dict{Tuple{Symbol,Int},Any}(), data)
-    numbers(fc) = online_chart_unpack(fc.control, J, p)
-    function model_rows(RR, GR, FR, fc)
-        c = numbers(fc)
-        tuple_of(transition!(map_prepared(maps, :model_rows, size(RR, 1)); RR, GR, FR, cd = c[1], cbeta = c[2],
-                             crho = c[3], cm = c[4], cL = c[5], data = fc.data), MAPS_OUTPUTS.model_rows)
-    end
-    function frame_rows(X, GX, LP, fc)
-        c = numbers(fc)
-        tuple_of(transition!(map_prepared(maps, :frame_rows, size(X, 1)); X, GX, LP, cd = c[1], cbeta = c[2],
-                             crho = c[3], cm = c[4], cL = c[5], data = fc.data), MAPS_OUTPUTS.frame_rows)
-    end
-    function sits(X, fc)
-        online_control_valid(fc.control, J, p) || return false
-        c = numbers(fc)
-        outputs_of(transition!(map_prepared(maps, :sits, size(X, 1)); X, cd = c[1], cbeta = c[2], crho = c[3],
-                               cm = c[4], cL = c[5], data = fc.data), MAPS_OUTPUTS.sits)
-    end
-    function model_points(RR, fc)
-        c = numbers(fc)
-        outputs_of(transition!(map_prepared(maps, :model_points, size(RR, 1)); RR, cd = c[1], cbeta = c[2],
-                               crho = c[3], cm = c[4], cL = c[5], data = fc.data), MAPS_OUTPUTS.model_points)
-    end
-    (; model_rows, frame_rows, sits, model_points)
+    (; model_rows = NativeModelRows(maps),
+       frame_rows = NativeFrameRows(maps),
+       sits = NativeSits(maps),
+       model_points = NativeModelPoints(maps))
 end
 
 # The rows of a window with weights `w` that the native refit reads: those of positive weight, in their order, then
@@ -183,23 +228,69 @@ function online_weighted_rows(w::AbstractVector)
     (; rows = vcat(on, fill(on[end], n - m)), w = vcat(Float64.(w[on]), zeros(n - m)))
 end
 
-function online_chart_refit(t::Target, ::EffectChartFamily; rows::Integer, settings::OnlineSettings, data::NamedTuple)
-    J, p = length(t.effects), length(t.shared)
-    b = online_bindings(t)
-    # prepared for each number of rows a refit has read, the window's own first (its rows unweighted or all weighted)
-    prepared = Dict{Int,Any}(Int(rows) => prepare_with_data(online_refit_method(t, b, Int(rows), settings.levels, data)))
-    guard = ReentrantLock()
-    prepared_for(n) = lock(() -> get!(() -> prepare_with_data(online_refit_method(t, b, n, settings.levels, data)),
-                                      prepared, n), guard)
-    function refit(X, GX, w, levels, fc)
-        c = online_chart_unpack(fc.control, J, p)
-        read = online_weighted_rows(w)
-        out = transition!(prepared_for(length(read.rows)); X = X[read.rows, :], GX = GX[read.rows, :], w = read.w,
-                          od = c[1], obeta = c[2], orho = c[3], om = c[4], oL = c[5], levels = Int(levels),
-                          data = fc.data)
-        (online_chart_pack(fc.control, out.nd, out.nbeta, out.nrho, out.nm, out.nL),
-         online_refit_trace(out.effect_loss, out.pop_loss, out.effects_kept, out.gaussian_kept, out.nrho))
+struct EffectChartRefit
+    target::Any
+    bindings::Any
+    J::Int
+    p::Int
+    effects::Vector{Int}
+    shared::Vector{Int}
+    form::Vector{Float64}
+    grid::Vector{Float64}
+    levels::Int
+    default_tasks::Int
+    data::Any
+    prepared::Dict{Int,Any}
+    guard::ReentrantLock
+end
+
+function _effect_refit_prepared(state::EffectChartRefit, n::Int)
+    lock(state.guard) do
+        get!(state.prepared, n) do
+            prepare_with_data(online_refit_method(state.target, state.bindings, n, state.levels, state.data))
+        end
     end
+end
+
+function _native_refit(state::EffectChartRefit, X, GX, w, levels, fc)
+    c = online_chart_unpack(fc.control, state.J, state.p)
+    read = online_weighted_rows(w)
+    nt = get(task_local_storage(), :prewarmuphmc_refit_tasks, state.default_tasks)
+    if nt <= 1 || state.J <= 1
+        out = transition!(_effect_refit_prepared(state, length(read.rows)); X = X[read.rows, :], GX = GX[read.rows, :],
+                          w = read.w, od = c[1], obeta = c[2], orho = c[3], om = c[4], oL = c[5], levels = Int(levels),
+                          data = fc.data)
+        return (online_chart_pack(fc.control, out.nd, out.nbeta, out.nrho, out.nm, out.nL),
+                online_refit_trace(out.effect_loss, out.pop_loss, out.effects_kept, out.gaussian_kept, out.nrho))
+    end
+    Xw = X[read.rows, :]
+    GXw = GX[read.rows, :]
+    ww = read.w
+    MU, LS, LAMBDA = state.bindings.prior_rows(Xw, fc.data)
+    xc, glik, theta = online_effect_inputs(Xw, GXw, MU, LS, state.effects, state.shared, state.form)
+    sigma = online_support(ww, size(theta, 2), 1.0)
+    lam = online_ridge(sigma)
+    fd, fbeta, frho, loss = online_refit_effects_threaded(xc, glik, LS, LAMBDA, theta, ww, state.grid, Int(levels), lam, nt)
+    nd, nbeta, nrho, effects_kept = online_keep(fd, fbeta, frho, loss, c[1], c[2], c[3])
+    QE, GE, CMU, CLS, CL, TB = online_rows_cotangents(Xw, GXw, MU, LS, LAMBDA, theta, nd, nbeta, nrho, state.effects, state.form)
+    pulled = state.bindings.pullback_rows(Xw, CMU, CLS, CL, fc.data)
+    nm, nL, effect_loss, pop_loss, gaussian_kept =
+        online_gaussian(theta, GXw, pulled, TB, QE, GE, ww, c[4], c[5], state.shared, FULL_STEP, sigma)
+    (online_chart_pack(fc.control, nd, nbeta, nrho, nm, nL),
+     online_refit_trace(effect_loss, pop_loss, effects_kept, gaussian_kept, nrho))
+end
+
+function online_chart_refit(@nospecialize(t::Target), ::EffectChartFamily; rows::Integer, settings::OnlineSettings,
+                            data::NamedTuple, tasks::Integer = 1)
+    tasks >= 1 || throw(ArgumentError("tasks must be at least 1, got $tasks"))
+    J, p = length(t.effects), length(t.shared)
+    effects, shared, form = collect(Int, t.effects), collect(Int, t.shared), collect(Float64, t.form)
+    grid = collect(ONLINE_GRID)
+    b = online_bindings(t)
+    # Prepare each row count lazily on first use, so a scoring call with fewer draws than `rows` never builds an unused
+    # full-window refit workspace.
+    NativeRefit(EffectChartRefit(t, b, J, p, effects, shared, form, grid, Int(settings.levels), Int(tasks), data,
+                                 Dict{Int,Any}(), ReentrantLock()))
 end
 
 # A @traceable function of no arguments giving `value` (a constant a family's kernel holds: a number, or a vector or

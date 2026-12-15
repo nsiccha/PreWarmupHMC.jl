@@ -1179,7 +1179,7 @@ FewChart(dl, UF, e, B, m, Lp) = FewChart(dl, UF, e, B, m, Lp, zeros(length(e), 0
 
 # The frame and the refit are also used independently by native entries.
 # In L levels, each level has its own block of `directions` columns in UF.
-function few_method_inputs(t::Target, directions, bindings = online_bindings(t))
+function few_method_inputs(@nospecialize(t::Target), directions, bindings = online_bindings(t))
     J, p, d = length(t.effects), length(t.shared), dimension(t)
     L = PreWarmupHMC.centre_level_count(t)
     K = L * Int(directions)
@@ -1227,8 +1227,8 @@ function few_refit_method(q, N, data)
         hints = few_refit_hints(N, J, K, p, d, nf), outputs = FEW_REFIT_OUTPUTS)
 end
 
-function few_methods(t::Target; directions::Integer = 8, rows::Integer = 64, data::NamedTuple = NamedTuple(),
-                     prepare::Bool = true, bindings = online_bindings(t))
+function few_methods(@nospecialize(t::Target); directions::Integer = 8, rows::Integer = 64,
+                     data::NamedTuple = NamedTuple(), prepare::Bool = true, bindings = online_bindings(t))
     q = few_method_inputs(t, directions, bindings)
     (; J, p, d, K, nf, b, effects, shared, form) = q
     chart = few_method_chart(q)

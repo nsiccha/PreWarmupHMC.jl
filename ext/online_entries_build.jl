@@ -18,16 +18,16 @@ closed bindings only (their resolved kernels take any number), and `prepared` th
 number of points, compiled on first use (a natively prepared method takes inputs of its prototypes' sizes, its
 `data` excepted).
 """
-struct OnlineMapMethods{T,B,M,D}
-    target::T
-    bindings::B
-    methods::M            # (; model_rows, frame_rows, sits, model_points), each (; method)
+struct OnlineMapMethods
+    target::Any
+    bindings::Any
+    methods::Any          # (; model_rows, frame_rows, sits, model_points), each (; method)
     prepared::Dict{Tuple{Symbol,Int},Any}
-    data::D
+    data::Any
 end
 
 # One map of the chart (`kind`) compiled for `N` points.
-function online_map_method(t::Target, bindings, kind::Symbol, N::Int, data::NamedTuple = NamedTuple())
+function online_map_method(@nospecialize(t::Target), bindings, kind::Symbol, N::Int, data::NamedTuple = NamedTuple())
     J, p, d = length(t.effects), length(t.shared), dimension(t)
     effects, shared, form = collect(Int, t.effects), collect(Int, t.shared), collect(Float64, t.form)
     chart = (; cd = zeros(J), cbeta = zeros(J, p), crho = zeros(J), cm = zeros(p), cL = Matrix{Float64}(I, p, p))
@@ -52,7 +52,7 @@ function online_map_method(t::Target, bindings, kind::Symbol, N::Int, data::Name
     throw(ArgumentError("no map $kind"))
 end
 
-function online_map_methods(t::Target; bindings = online_bindings(t), data::NamedTuple = NamedTuple())
+function online_map_methods(@nospecialize(t::Target); bindings = online_bindings(t), data::NamedTuple = NamedTuple())
     methods = NamedTuple{(:model_rows, :frame_rows, :sits, :model_points)}(
         map(k -> (; method = online_map_method(t, bindings, k, 4, data)), (:model_rows, :frame_rows, :sits, :model_points)))
     OnlineMapMethods(t, bindings, methods, Dict{Tuple{Symbol,Int},Any}(), data)
@@ -86,10 +86,19 @@ function online_search_kernel(target, d, fc)
     K
 end
 
+struct NativeSearch <: Function
+    ws::Any
+    oracle::Any
+end
+function (s::NativeSearch)(args...)::Tuple{Float64,Int}
+    found = transition!(s.ws, (nothing, nothing), s.oracle; inputs = args)
+    (Float64(found[1]), Int(found[2]))
+end
+
 # The same search on a frame density's Julia function (`online_frame_function`), prepared natively (ReactiveKernelMethods'
 # native route: the method resolved with its workspace as locals): `(normals, position, inverse_mass, control vector,
 # settings, step, ...) -> (step_size, search_iterations)`, in the order of `SEARCH_ARGUMENTS`. `L`: the control's length.
-function online_native_search(t::Target, frame, L::Integer)
+function online_native_search(@nospecialize(t::Target), frame, L::Integer)
     d = dimension(t)
     m = online_search_method(online_joint_target(frame))
     inputs = nuts_step_size_search_inputs(m; cached = false)
@@ -99,9 +108,8 @@ function online_native_search(t::Target, frame, L::Integer)
     prototypes = nuts_step_size_search_prototypes(m; normals = zeros(d), position = zeros(d), control = zeros(L),
                                                   inverse_mass = ones(d), initial_step_size = 1.0)
     ws = prepare_julia(program, prototypes; gradient = :eval)
-    oracle!(gradient, q, control) = (v = frame(control, q); gradient .= v[2]; v[1])
-    (args...) -> (found = transition!(ws, (nothing, nothing), oracle!; inputs = args);
-                  (Float64(found[1]), Int(found[2])))
+    oracle = bind_julia_oracle(ws, NativeFrameOracle(frame))
+    NativeSearch(ws, oracle)
 end
 
 # A prepared method's outputs as a NamedTuple, the arrays copied out of its buffers; one output (a Symbol) bare.
@@ -109,6 +117,79 @@ outputs_of(out, names::Tuple) = NamedTuple{names}(map(k -> (v = getproperty(out,
 outputs_of(out, name::Symbol) = (v = getproperty(out, name); v isa AbstractArray ? copy(v) : v)
 # The same as a tuple, in the order of `names`: what a binding gives the entries.
 tuple_of(out, names::Tuple) = Tuple(outputs_of(out, names))
+
+# Non-parametric native entry bindings: keep `Target`, `SegmentOnlineNUTS`, `OnlineStepMethods` and chart-family types
+# out of `start`, `carried`, `step`, `group` and `coordinate` workspaces so one compiled driver serves all models.
+native_variates(seed, first, n, dim, D) = nuts_variates(seed, first, n, dim, D)
+
+const SegmentTraceTuple = Tuple{Matrix{Float64},Matrix{Float64},Vector{Float64},Vector{Float64},
+                                Vector{Int},Vector{Int},Vector{Bool}}
+struct NativeSegment <: Function
+    nuts::Any
+    L::Int
+    charted::Bool
+end
+function (b::NativeSegment)(v, r, f, g, step, inverse_mass, adaptation, fc, n, D, threshold)::SegmentTraceTuple
+    ctrl = b.charted ? fc.control : zeros(b.L)
+    res = segment_tapes(b.nuts, v, r, f, g, step, ctrl, n; inverse_mass)
+    (res.positions, res.gradients, res.logdensities, res.acceptance_rates, res.depths, res.gradient_counts,
+     res.divergences)
+end
+
+struct NativeSearchCall <: Function
+    search::Any
+    L::Int
+    charted::Bool
+end
+function (b::NativeSearchCall)(p, r, inverse_mass, fc, settings, e, threshold, rounds, most, least, floor)::Tuple{Float64,Int}
+    ctrl = b.charted ? fc.control : zeros(b.L)
+    b.search(p, r, inverse_mass, ctrl, settings, e, threshold, rounds, most, least, floor)
+end
+
+struct NativeFrameVG <: Function
+    frame::Any
+end
+function (b::NativeFrameVG)(q, fc)::Tuple{Float64,Vector{Float64}}
+    v = b.frame(fc.control, q)
+    (Float64(v[1]), v[2])
+end
+
+const BookSegmentTuple = Tuple{Float64,Vector{Bool},Vector{Bool},Bool,Float64,Vector{Float64},Vector{Float64}}
+struct NativeBookSegment <: Function
+    prepared::Any
+end
+function (b::NativeBookSegment)(lp_now, acceptance, log_step, S, LP, now, in_since, evidence, keep, forget, band,
+                                bulk_band, target, gain, floor_log_step, learn_bulk)::BookSegmentTuple
+    tuple_of(transition!(b.prepared; lp_now, acceptance, log_step, S, LP, now, in_since, evidence,
+                         keep, forget, band, bulk_band, target, gain, floor_log_step, learn_bulk), SEGMENT_OUTPUTS)
+end
+
+const BookEndTuple = Tuple{Float64,Vector{Float64},Float64,Float64,Float64,Bool}
+struct NativeBookEnd <: Function
+    prepared::Any
+end
+function (b::NativeBookEnd)(transitions, most, taken, loss, in_since, ring, losses, mark, since, flat_segments,
+                            flat_tol)::BookEndTuple
+    tuple_of(transition!(b.prepared; transitions, most, taken, loss, in_since, ring, losses, mark,
+                         since, flat_segments, flat_tol), END_OUTPUTS)
+end
+
+const BookPooledTuple = Tuple{Float64,Float64,Float64,Float64,Float64,Float64,Float64,Float64,
+                              Vector{Float64},Vector{Float64},Vector{Float64},Vector{Float64},
+                              Vector{Float64},Vector{Float64},Vector{Float64},Float64,Bool,
+                              Vector{Float64},Float64,Float64,Bool,Vector{Float64}}
+struct NativeBookPooled <: Function
+    prepared::Any
+end
+function (b::NativeBookPooled)(ended, acceptance, step, count, metric_since, step_count, step_weight, inverse_step,
+                               log_step, step_lag, step_since, own_reports, own_steps, own_metric_since, own_step_since,
+                               own_start, completed, own_step, anchor, pool_settled, warming, arrived, own_gain,
+                               tolerance, target, growth)::BookPooledTuple
+    tuple_of(transition!(b.prepared; ended, acceptance, step, count, metric_since, step_count,
+                         step_weight, inverse_step, log_step, step_lag, step_since, own_reports, own_steps,
+                         own_metric_since, own_step_since, own_start, completed, own_step, anchor, pool_settled,
+                         warming, arrived, own_gain, tolerance, target, growth), POOLED_OUTPUTS)
+end
 
 """
     online_native_bindings(t, nuts, chart, steps; vg_model, frame, L) -> NamedTuple
@@ -118,36 +199,20 @@ transition the plain loop takes with `OnlineSeeds`), ReactiveKernelMethods' step
 densities (`vg_model`, `frame`), the chart's bindings `chart` (`online_chart_bindings`) and the
 bookkeeping of `steps` (`online_step_methods`), all run natively. `L` is the control's length.
 """
-function online_native_bindings(t::Target, nuts, chart, steps; vg_model, frame, L::Integer)
-    trace(res) = Tuple(res[k] for k in SEGMENT_TRACE)
-    variates(seed, first, n, dim, D) = nuts_variates(seed, first, n, dim, D)
-    # Both segments use the supplied inverse metric. Model coordinates take a zero control, a chart its own.
-    segment_model(v, r, f, g, step, inverse_mass, adaptation, fc, n, D, threshold) =
-        trace(segment_tapes(nuts, v, r, f, g, step, zeros(L), n; inverse_mass))
-    segment_frame(v, r, f, g, step, inverse_mass, adaptation, fc, n, D, threshold) =
-        trace(segment_tapes(nuts, v, r, f, g, step, fc.control, n; inverse_mass))
-    search = online_native_search(t, frame, L)
-    search_model(p, r, inverse_mass, fc, settings, e, threshold, rounds, most, least, floor) =
-        search(p, r, inverse_mass, zeros(L), settings, e, threshold, rounds, most, least, floor)
-    search_frame(p, r, inverse_mass, fc, settings, e, threshold, rounds, most, least, floor) =
-        search(p, r, inverse_mass, fc.control, settings, e, threshold, rounds, most, least, floor)
-    vg_frame(q, fc) = frame(fc.control, q)[1:2]
-    book_segment(lp_now, acceptance, log_step, S, LP, now, in_since, evidence, keep, forget, band, bulk_band, target,
-                 gain, floor_log_step, learn_bulk) =
-        tuple_of(transition!(steps.segment_prepared; lp_now, acceptance, log_step, S, LP, now, in_since, evidence,
-                             keep, forget, band, bulk_band, target, gain, floor_log_step, learn_bulk), SEGMENT_OUTPUTS)
-    book_end(transitions, most, taken, loss, in_since, ring, losses, mark, since, flat_segments, flat_tol) =
-        tuple_of(transition!(steps.ending_prepared; transitions, most, taken, loss, in_since, ring, losses, mark,
-                             since, flat_segments, flat_tol), END_OUTPUTS)
-    book_pooled(ended, acceptance, step, count, metric_since, step_count, step_weight, inverse_step, log_step, step_lag,
-                step_since, own_reports, own_steps, own_metric_since, own_step_since, own_start, completed, own_step,
-                anchor, pool_settled, warming, arrived, own_gain, tolerance, target, growth) =
-        tuple_of(transition!(steps.pooled_prepared; ended, acceptance, step, count, metric_since, step_count,
-                             step_weight, inverse_step, log_step, step_lag, step_since, own_reports, own_steps,
-                             own_metric_since, own_step_since, own_start, completed, own_step, anchor, pool_settled,
-                             warming, arrived, own_gain, tolerance, target, growth), POOLED_OUTPUTS)
-    (; variates, segment_model, segment_frame, search_model, search_frame, vg_model, vg_frame, chart.model_rows,
-       chart.frame_rows, chart.sits, chart.model_points, chart.refit, book_segment, book_end, book_pooled)
+function online_native_bindings(@nospecialize(t::Target), nuts, chart, steps; vg_model, frame, L::Integer)
+    len = Int(L)
+    search = online_native_search(t, frame, len)
+    (; variates = native_variates,
+       segment_model = NativeSegment(nuts, len, false),
+       segment_frame = NativeSegment(nuts, len, true),
+       search_model = NativeSearchCall(search, len, false),
+       search_frame = NativeSearchCall(search, len, true),
+       vg_model,
+       vg_frame = NativeFrameVG(frame),
+       chart.model_rows, chart.frame_rows, chart.sits, chart.model_points, chart.refit,
+       book_segment = NativeBookSegment(steps.segment_prepared),
+       book_end = NativeBookEnd(steps.ending_prepared),
+       book_pooled = NativeBookPooled(steps.pooled_prepared))
 end
 
 # Keep the native target out of the layout plan. A closed model or caller-supplied bindings need no native setup.
@@ -156,6 +221,7 @@ struct NativeEntryBindings
     family::ChartFamily
     settings::OnlineSettings
     nuts::Any
+    refit_tasks::Int
 end
 
 """
@@ -192,6 +258,8 @@ struct OnlineEntries
     built::Dict{Tuple{Symbol,Symbol},Any}
     lock::ReentrantLock
 end
+
+default_refit_tasks(E::OnlineEntries) = (s = getfield(E, :binding_source); s isa NativeEntryBindings ? s.refit_tasks : 1)
 
 # The entries' lazily built parts by the property that reads them: `(kind, part)`.
 const DRAW_OUTPUTS = (:control, :X0, :numbers, :used)
@@ -413,11 +481,13 @@ end
 model_chart_levels(model::NamedTuple) = PreWarmupHMC.centre_level_count(model) == 1 ? [collect(1:length(model.effects))] :
     collect(Vector{Int}, Base.invokelatest(model.chart_levels.prepared, get(model, :data, NamedTuple())))
 
-function PreWarmupHMC.online_entries(t::Target; chains::Integer, settings::OnlineSettings = PreWarmupHMC.default_settings(t; chains),
+function PreWarmupHMC.online_entries(@nospecialize(t::Target); chains::Integer,
+                                     settings::OnlineSettings = PreWarmupHMC.default_settings(t; chains),
                                      max_depth::Integer = settings.max_depth, rows::Integer = window_size(settings),
                                      family::ChartFamily = PreWarmupHMC.default_family(t), nuts = nothing,
                                      bindings = nothing, data::NamedTuple = NamedTuple(), layout = nothing,
-                                     prepare::Bool = true, groups::Bool = false)
+                                     prepare::Bool = true, groups::Bool = false, refit_tasks::Integer = 1)
+    refit_tasks >= 1 || throw(ArgumentError("refit_tasks must be at least 1, got $refit_tasks"))
     family = PreWarmupHMC.configured_family(t, family)
     settings.ending === :evidence || throw(ArgumentError("the entries run the warm-up with ending = :evidence"))
     settings.learn in (:bulk, :band) || throw(ArgumentError("settings.learn is $(repr(settings.learn)); :bulk or :band"))
@@ -440,7 +510,7 @@ function PreWarmupHMC.online_entries(t::Target; chains::Integer, settings::Onlin
         nuts isa SegmentOnlineNUTS && nuts.control_length != L && throw(ArgumentError(
             "`nuts` runs on a chart control of $(nuts.control_length) numbers, but $(family)'s is $L: build it with " *
             "segment_online_nuts(t; family) for the same family"))
-        bindings = NativeEntryBindings(t, family, settings, nuts)
+        bindings = NativeEntryBindings(t, family, settings, nuts, Int(refit_tasks))
     end
     # the kept draws of a call: up to one a chain in every round of a batch, since the stream yields only at its barriers
     buffer = C * Int(settings.rounds_per_batch)
@@ -516,7 +586,8 @@ function build_entry_part(E::OnlineEntries, kind::Symbol, ::Val{:binding})
     source isa NativeEntryBindings || return source
     t, family, settings = source.target, source.family, source.settings
     q = getfield(E, :plan)
-    kind === :refit && return (; refit = online_chart_refit(t, family; rows = q.N, settings, data = q.data))
+    kind === :refit && return (; refit = online_chart_refit(t, family; rows = q.N, settings, data = q.data,
+                                                            tasks = source.refit_tasks))
     kind === :maps && return online_chart_maps(t, family; data = q.data)
     # Both starts evaluate only in the model's own coordinates. This native density ignores its second input.
     kind === :density && return (; vg_model = online_bindings(t).density)
@@ -617,12 +688,13 @@ function PreWarmupHMC.online_entries(model::NamedTuple; chains::Integer,
                                      max_depth::Integer = settings.max_depth, rows::Integer = window_size(settings),
                                      family::ChartFamily = PreWarmupHMC.default_family(model), bindings = nothing,
                                      data::NamedTuple = get(model, :data, NamedTuple()), prepare::Bool = true,
-                                     groups::Bool = false)
+                                     groups::Bool = false, refit_tasks::Integer = 1)
+    refit_tasks >= 1 || throw(ArgumentError("refit_tasks must be at least 1, got $refit_tasks"))
     t = layout_only_target(model)
     closed = bindings === nothing ?
         PreWarmupHMC.online_closed_bindings(t, model; chains, settings, max_depth, rows, family, data) : bindings
     PreWarmupHMC.online_entries(t; chains, settings, max_depth, rows, family, bindings = closed, data,
-                                layout = get(model, :layout, nothing), prepare, groups)
+                                layout = get(model, :layout, nothing), prepare, groups, refit_tasks)
 end
 
 """
@@ -690,7 +762,9 @@ PreWarmupHMC.carried_start(E::OnlineEntries, X0::AbstractMatrix, ::Nothing, log_
 
 function PreWarmupHMC.draws_chart(E::OnlineEntries, D::AbstractMatrix, GD::AbstractMatrix,
                                   logw::AbstractVector = zeros(size(D, 2));
-                                  metric = :unit, data::NamedTuple = E.draws_inputs.data)
+                                  metric = :unit, data::NamedTuple = E.draws_inputs.data,
+                                  tasks::Integer = default_refit_tasks(E))
+    tasks >= 1 || throw(ArgumentError("tasks must be at least 1, got $tasks"))
     diagonal = PreWarmupHMC.draws_metric(metric) === :diagonal
     prepared = diagonal ? E.scaled_draws_prepared : E.draws_prepared
     prepared === nothing && throw(ArgumentError(
@@ -707,8 +781,10 @@ function PreWarmupHMC.draws_chart(E::OnlineEntries, D::AbstractMatrix, GD::Abstr
     Dp[:, 1:M] .= D
     GDp[:, 1:M] .= GD
     lw[1:M] .= logw
-    outputs_of(transition!(prepared; D = Dp, GD = GDp, logw = lw, ndraws = M, data),
-               diagonal ? SCALED_DRAW_OUTPUTS : DRAW_OUTPUTS)
+    out = task_local_storage(:prewarmuphmc_refit_tasks, Int(tasks)) do
+        transition!(prepared; D = Dp, GD = GDp, logw = lw, ndraws = M, data)
+    end
+    outputs_of(out, diagonal ? SCALED_DRAW_OUTPUTS : DRAW_OUTPUTS)
 end
 
 function PreWarmupHMC.daily_weigh(E::Union{OnlineEntries,NamedTuple}, X::AbstractMatrix, lw0::AbstractVector,
@@ -773,8 +849,9 @@ end
 
 function PreWarmupHMC.draws_start(E::OnlineEntries, D::AbstractMatrix, GD::AbstractMatrix,
                                   logw::AbstractVector = zeros(size(D, 2));
-                                  metric = :diagonal, log_step = fill(NaN, E.chains), data::NamedTuple = E.draws_inputs.data)
-    fit = PreWarmupHMC.draws_chart(E, D, GD, logw; metric, data)
+                                  metric = :diagonal, log_step = fill(NaN, E.chains), data::NamedTuple = E.draws_inputs.data,
+                                  tasks::Integer = default_refit_tasks(E))
+    fit = PreWarmupHMC.draws_chart(E, D, GD, logw; metric, data, tasks)
     PreWarmupHMC.carried_start(E, fit, log_step; data)
 end
 
@@ -906,7 +983,8 @@ chart family's `default_control` and `min_rows`: for a target `t` its own; for a
 with one under `data` and `bulk` (by default the settings' `bulk` the entries were built with); for a model record
 without, its `effects` and `form`.
 """
-function PreWarmupHMC.online_entry_inputs(t::Target, settings::OnlineSettings; data::NamedTuple = NamedTuple(),
+function PreWarmupHMC.online_entry_inputs(@nospecialize(t::Target), settings::OnlineSettings;
+                                          data::NamedTuple = NamedTuple(),
                                           family::ChartFamily = PreWarmupHMC.default_family(t))
     family = PreWarmupHMC.configured_family(t, family)
     online_entry_inputs_of(online_inputs_record(t.effects, t.shared, t.form, family, settings), data)
@@ -1056,7 +1134,7 @@ kernel `(position, control) -> (logdensity, gradient)`; when omitted, derived fr
 The chart's bindings are the chart family's (`online_closed_chart_bindings`, given the model's kernels as they take
 `data`); pass the same `family` to `online_entries`. With these the entries emit to portable C++.
 """
-function PreWarmupHMC.online_closed_bindings(t::Target, model; chains::Integer,
+function PreWarmupHMC.online_closed_bindings(@nospecialize(t::Target), model; chains::Integer,
                                              settings::OnlineSettings = PreWarmupHMC.default_settings(t; chains),
                                              max_depth::Integer = settings.max_depth, rows::Integer = window_size(settings),
                                              family::ChartFamily = PreWarmupHMC.default_family(t),

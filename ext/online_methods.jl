@@ -345,51 +345,932 @@ end
 # slopes' effective number of parameters near what the rows support; 0 at full support, and 1e12 (slopes 0) at none.
 @traceable online_ridge(sigma) = ifelse(sigma > 1e-12, 1.0 / ifelse(sigma > 1e-12, sigma, 1.0) - 1.0, 1e12)
 
-# For effect j: the weighted least-squares coefficients and the loss left (`effect_profile`) at each candidate rho of
-# `cands`, one column of `coefs` and one entry of `losses` a candidate. The rows are the window's rows up to the last
-# that carries weight (`online_refit_effects` passes them); a row of weight 0 among them adds nothing, so the cost
-# follows the filled rows, not the window's size. `Sg` to `Sxx` hold each row's weighted sums for effect j and `prec`
-# its exp(-2 ls), which no candidate changes. Each row's terms are those of `effect_profile`, but a candidate's sums
-# over rows are array reductions: its terms as vectors over the rows, a matrix product for the right-hand side and one
-# for the normal matrix. So a candidate costs a few array operations, not a loop over the rows, and the sums round in
-# another order than `effect_profile`'s (whose normal matrix is symmetric by construction; here the two triangles can
-# differ in the last bit).
-@traceable function online_profile(cands, Sg, Sx, Sgg, Sgx, Sxx, prec, lv, wv, live, Xv, W, lam)
-    m = size(Xv, 2)
-    n = length(cands)
-    losses = zeros(n)
-    coefs = zeros(m, n)
-    for c in 1:n
-        r = exp.(-2 .* (cands[c] .+ lv))
-        wt = ifelse.(live, (1 ./ (prec .+ r)) .* r .^ 2, 0.0)
-        total = sum(ifelse.(live, wt .* (Sgg ./ r .^ 2 .+ 2 .* Sgx ./ r .+ Sxx), 0.0))
-        cy = ifelse.(live, wt .* (Sg ./ r .+ Sx), 0.0)
-        cc = transpose(Xv) * cy
-        A0 = transpose(Xv .* (wt .* wv)) * Xv
-        # the ridge `lam` on the slopes (the regressors are standardized), in the units of the rows' weight
-        tw = sum(wt .* wv)
-        A = [A0[k, l] + ifelse((k == l) & (k > 1) & (lam > 0.0), lam * tw, 0.0) for k in 1:m, l in 1:m]
-        coef = online_solve(A, cc)
-        fitted = 0.0
-        for k in 1:m
-            fitted = fitted + cc[k] * coef[k]
-        end
-        losses[c] = (total - fitted) / W
-        for k in 1:m
-            coefs[k, c] = coef[k]
+# Column-major right-looking Cholesky of packed lower-triangle column `c` of `AP` (adding `ridge` on diagonal 2..m).
+# Returns `(L, ok)` where `ok` is false if any pivot is non-positive or non-finite.
+@traceable function online_chol_packed(AP, c, m, ridge)
+    L = zeros(m, m)
+    idx = 0
+    for j in 1:m
+        idx = idx + 1
+        L[j, j] = AP[idx, c] + ifelse(j > 1, ridge, 0.0)
+        for i in j+1:m
+            idx = idx + 1
+            L[i, j] = AP[idx, c]
         end
     end
-    (losses, coefs)
+    ok = true
+    for j in 1:m
+        d = L[j, j]
+        if (d > 0.0) & isfinite(d)
+            s = sqrt(d)
+            L[j, j] = s
+            invs = 1.0 / s
+            for i in j+1:m
+                L[i, j] = L[i, j] * invs
+            end
+            for k in j+1:m
+                lkj = L[k, j]
+                for i in k:m
+                    L[i, k] = L[i, k] - lkj * L[i, j]
+                end
+            end
+        else
+            ok = false
+            L[j, j] = NaN
+        end
+    end
+    (L, ok)
 end
 
-# The effects' part of the chart (`refit_effects`): per effect the zoom search for rho on the 33 points of `grid`, each
-# level's candidates fitted by `online_profile` over the filled rows, the slopes on the shared values with the ridge
-# `lam` (`online_ridge`; 0 on as many rows as `refit_effects` takes).
+# Column-major right-looking Cholesky of symmetric matrix `A`. Returns `(L, ok)`.
+@traceable function online_chol_mat(A)
+    m = size(A, 1)
+    L = zeros(m, m)
+    for j in 1:m
+        for i in j:m
+            L[i, j] = A[i, j]
+        end
+    end
+    ok = true
+    for j in 1:m
+        d = L[j, j]
+        if (d > 0.0) & isfinite(d)
+            s = sqrt(d)
+            L[j, j] = s
+            invs = 1.0 / s
+            for i in j+1:m
+                L[i, j] = L[i, j] * invs
+            end
+            for k in j+1:m
+                lkj = L[k, j]
+                for i in k:m
+                    L[i, k] = L[i, k] - lkj * L[i, j]
+                end
+            end
+        else
+            ok = false
+            L[j, j] = NaN
+        end
+    end
+    (L, ok)
+end
+
+# `‖L \ CC[:, c]‖²` by column-oriented forward substitution (loss reduction during zoom levels without backward solve).
+@traceable function online_fwd_norm2(L, CC, c)
+    m = size(L, 1)
+    y = zeros(m)
+    for i in 1:m
+        y[i] = CC[i, c]
+    end
+    total = 0.0
+    for j in 1:m
+        yj = y[j] / L[j, j]
+        y[j] = yj
+        total = total + yj * yj
+        for i in j+1:m
+            y[i] = y[i] - L[i, j] * yj
+        end
+    end
+    total
+end
+
+# Same for a cached lower Cholesky factor stored at column offset `off` inside `Lpack`.
+@traceable function online_fwd_pack_norm2(Lpack, off, CC, c, m)
+    y = zeros(m)
+    for i in 1:m
+        y[i] = CC[i, c]
+    end
+    total = 0.0
+    for j in 1:m
+        yj = y[j] / Lpack[j, off + j]
+        y[j] = yj
+        total = total + yj * yj
+        for i in j+1:m
+            y[i] = y[i] - Lpack[i, off + j] * yj
+        end
+    end
+    total
+end
+
+# `(L * L') \ v` by column-oriented forward substitution then backward substitution.
+@traceable function online_chol_solve(L, v)
+    m = size(L, 1)
+    y = copy(v)
+    for j in 1:m
+        yj = y[j] / L[j, j]
+        y[j] = yj
+        for i in j+1:m
+            y[i] = y[i] - L[i, j] * yj
+        end
+    end
+    x = zeros(m)
+    for ii in 1:m
+        i = m + 1 - ii
+        s = y[i]
+        for k in i+1:m
+            s = s - L[k, i] * x[k]
+        end
+        x[i] = s / L[i, i]
+    end
+    x
+end
+
+# Packed lower-triangle design operator `Pt` (`nr x M`, `M = m*(m+1)/2`): row `b` holds `w_live[b] * Xv[b, j] * Xv[b, i]`
+# for `1 <= j <= i <= m`, so `transpose(Pt) * Wmat` gives the packed normal matrices of every column of `Wmat`.
+@traceable function online_build_pt(Xv, w_live)
+    nr = size(Xv, 1)
+    m = size(Xv, 2)
+    M = div(m * (m + 1), 2)
+    Pt = zeros(nr, M)
+    idx = 0
+    for j in 1:m
+        for i in j:m
+            idx = idx + 1
+            for b in 1:nr
+                Pt[b, idx] = w_live[b] * Xv[b, j] * Xv[b, i]
+            end
+        end
+    end
+    Pt
+end
+
+# Direct packed normal matrices `pack(Xv' * diag(w_live .* Wmat[:, c]) * Xv)` when `Pt` is not materialized (huge `p * N`).
+@traceable function online_apply_pt_direct(Xv, w_live, Wmat)
+    m = size(Xv, 2)
+    M = div(m * (m + 1), 2)
+    nc = size(Wmat, 2)
+    AP = zeros(M, nc)
+    for c in 1:nc
+        Aq = transpose(Xv .* (w_live .* Wmat[:, c])) * Xv
+        idx = 0
+        for j in 1:m
+            for i in j:m
+                idx = idx + 1
+                AP[idx, c] = Aq[i, j]
+            end
+        end
+    end
+    AP
+end
+
+# Compute packed normal matrices `AP` (`M x nc`) for candidate weight columns `Wmat` (`nr x nc`) using an adaptive
+# row-stored orthonormal basis `Qt` (`max_r x nr`) and its packed image `PQt` (`max_r x M`). Uses ReactiveKernels'
+# axis-1 padded-row slice `1:min(r, max_r)` so Julia/C++/wasm32 pay only the active rank while JAX stays static-shape.
+# On cache hits (residual <= `tol`), skips re-orthogonalization and returns `(Qt_in, PQt_in)` without copying.
+@traceable function online_apply_pt(Qt_in, PQt_in, r_in, Pt, use_pt, Xv, w_live, Wmat, tol)
+    nr = size(Wmat, 1)
+    nc = size(Wmat, 2)
+    m = size(Xv, 2)
+    M = size(PQt_in, 2)
+    max_r = size(Qt_in, 1)
+
+    R = copy(Wmat)
+    col_scale = zeros(nc)
+    col_n2 = zeros(nc)
+    col_fin = fill(true, nc)
+    for c in 1:nc
+        sc = 0.0
+        fin = true
+        for b in 1:nr
+            v = R[b, c]
+            fin = fin & isfinite(v)
+            av = abs(v)
+            sc = av > sc ? av : sc
+        end
+        col_fin[c] = fin
+        col_scale[c] = sc
+        if fin & (sc > 0.0)
+            invs = 1.0 / sc
+            s2 = 0.0
+            for b in 1:nr
+                v = R[b, c] * invs
+                s2 = s2 + v * v
+            end
+            col_n2[c] = s2
+        end
+    end
+
+    tol2 = tol * tol
+    if r_in > 0
+        rr = 1:min(r_in, max_r)
+        Qtu = Qt_in[rr, :]
+        C0 = Qtu * R
+        R = R .- transpose(Qtu) * C0
+        need_add = false
+        for c in 1:nc
+            if col_fin[c] & (col_scale[c] > 0.0)
+                invs = 1.0 / col_scale[c]
+                s2 = 0.0
+                for b in 1:nr
+                    v = R[b, c] * invs
+                    s2 = s2 + v * v
+                end
+                if s2 > tol2 * col_n2[c]
+                    need_add = true
+                end
+            end
+        end
+        if !need_add
+            AP = transpose(PQt_in[rr, :]) * C0
+            return (AP, Qt_in, PQt_in, r_in)
+        end
+        # Re-orthogonalize only when residual exceeded `tol` before extracting new basis rows.
+        dC = Qtu * R
+        R = R .- transpose(Qtu) * dC
+        C0 = C0 .+ dC
+        C_full = zeros(max_r, nc)
+        for c in 1:nc
+            for k in 1:r_in
+                C_full[k, c] = C0[k, c]
+            end
+        end
+    else
+        C_full = zeros(max_r, nc)
+    end
+
+    res_n2 = zeros(nc)
+    need_add2 = false
+    for c in 1:nc
+        if col_fin[c] & (col_scale[c] > 0.0)
+            invs = 1.0 / col_scale[c]
+            s2 = 0.0
+            for b in 1:nr
+                v = R[b, c] * invs
+                s2 = s2 + v * v
+            end
+            res_n2[c] = s2
+            if s2 > tol2 * col_n2[c]
+                need_add2 = true
+            end
+        end
+    end
+
+    if !need_add2
+        if r_in > 0
+            rr = 1:min(r_in, max_r)
+            AP = transpose(PQt_in[rr, :]) * C_full[rr, :]
+            return (AP, Qt_in, PQt_in, r_in)
+        else
+            return (zeros(M, nc), Qt_in, PQt_in, r_in)
+        end
+    end
+
+    Qt = copy(Qt_in)
+    PQt = copy(PQt_in)
+    r_used = r_in
+    r_start = r_in
+    Q_add = zeros(nc, nr)
+    n_added = 0
+    done = false
+    for step in 1:nc
+        if (!done) & (r_used < max_r)
+            piv = 0
+            max_rel2 = tol2
+            for c in 1:nc
+                if col_fin[c] & (col_n2[c] > 0.0)
+                    rel2 = res_n2[c] / col_n2[c]
+                    if rel2 > max_rel2
+                        max_rel2 = rel2
+                        piv = c
+                    end
+                end
+            end
+            if piv == 0
+                done = true
+            else
+                rn2 = res_n2[piv]
+                if (rn2 > 0.0) & isfinite(rn2)
+                    r_idx = r_used + 1
+                    invs_p = 1.0 / col_scale[piv]
+                    invn = 1.0 / sqrt(rn2)
+                    qcol = zeros(nr)
+                    for b in 1:nr
+                        qcol[b] = (R[b, piv] * invs_p) * invn
+                    end
+                    for prev in 1:r_used
+                        dp = 0.0
+                        for b in 1:nr
+                            dp = dp + Qt[prev, b] * qcol[b]
+                        end
+                        for b in 1:nr
+                            qcol[b] = qcol[b] - dp * Qt[prev, b]
+                        end
+                    end
+                    n2 = 0.0
+                    for b in 1:nr
+                        n2 = n2 + qcol[b] * qcol[b]
+                    end
+                    if (n2 > 0.0) & isfinite(n2)
+                        invn2 = 1.0 / sqrt(n2)
+                        n_added = n_added + 1
+                        for b in 1:nr
+                            qv = qcol[b] * invn2
+                            Qt[r_idx, b] = qv
+                            Q_add[n_added, b] = qv
+                        end
+                        r_used = r_idx
+                        for c in 1:nc
+                            proj = 0.0
+                            for b in 1:nr
+                                proj = proj + Qt[r_idx, b] * R[b, c]
+                            end
+                            C_full[r_idx, c] = proj
+                            if col_fin[c] & (col_scale[c] > 0.0)
+                                invs_c = 1.0 / col_scale[c]
+                                sn2 = 0.0
+                                for b in 1:nr
+                                    v = R[b, c] - proj * Qt[r_idx, b]
+                                    R[b, c] = v
+                                    vs = v * invs_c
+                                    sn2 = sn2 + vs * vs
+                                end
+                                res_n2[c] = sn2
+                            else
+                                for b in 1:nr
+                                    R[b, c] = R[b, c] - proj * Qt[r_idx, b]
+                                end
+                            end
+                        end
+                    else
+                        done = true
+                    end
+                else
+                    done = true
+                end
+            end
+        end
+    end
+
+    if n_added > 0
+        if use_pt
+            ar = 1:min(n_added, nc)
+            PQa = Q_add[ar, :] * Pt
+            for k in 1:n_added
+                rk = r_start + k
+                for i in 1:M
+                    PQt[rk, i] = PQa[k, i]
+                end
+            end
+        else
+            for k in 1:n_added
+                rk = r_start + k
+                qk = zeros(nr)
+                for b in 1:nr
+                    qk[b] = w_live[b] * Q_add[k, b]
+                end
+                Aq = transpose(Xv .* qk) * Xv
+                idx = 0
+                for j in 1:m
+                    for i in j:m
+                        idx = idx + 1
+                        PQt[rk, idx] = Aq[i, j]
+                    end
+                end
+            end
+        end
+    end
+
+    still_bad = false
+    for c in 1:nc
+        if col_fin[c] & (col_n2[c] > 0.0) & (res_n2[c] > tol2 * col_n2[c])
+            still_bad = true
+        end
+    end
+    AP = if still_bad
+        use_pt ? (transpose(Pt) * Wmat) : online_apply_pt_direct(Xv, w_live, Wmat)
+    elseif r_used > 0
+        rr = 1:min(r_used, max_r)
+        transpose(PQt[rr, :]) * C_full[rr, :]
+    else
+        zeros(M, nc)
+    end
+    (AP, Qt, PQt, r_used)
+end
+
+# Evaluate candidate weights, weighted RHS vectors, quadratic totals and total candidate weights for one zoom level.
+@traceable function online_eval_zoom_cands(lo, hi, grid, exp_lv, prec, wv, live, Sg, Sx, Sgg, Sgx, Sxx)
+    nr = length(wv)
+    n = length(grid)
+    Wmat = zeros(nr, n)
+    CY = zeros(nr, n)
+    totals = zeros(n)
+    tws = zeros(n)
+    for c in 1:n
+        cand = lo + (hi - lo) * grid[c]
+        rc = exp(-2.0 * cand)
+        tot = 0.0
+        tw = 0.0
+        for b in 1:nr
+            if live[b]
+                rv = rc * exp_lv[b]
+                wt = (rv / (prec[b] + rv)) * rv
+                invr = 1.0 / rv
+                Wmat[b, c] = wt
+                CY[b, c] = wt * (Sg[b] * invr + Sx[b])
+                tot = tot + wt * (Sgg[b] * invr * invr + 2.0 * Sgx[b] * invr + Sxx[b])
+                tw = tw + wt * wv[b]
+            end
+        end
+        totals[c] = tot
+        tws[c] = tw
+    end
+    (Wmat, CY, totals, tws)
+end
+
+# Same without building `Wmat` / `tws` when a level's Cholesky factors are already cached for this `LS` group.
+@traceable function online_eval_cached_cands(lo, hi, grid, exp_lv, prec, live, Sg, Sx, Sgg, Sgx, Sxx)
+    nr = length(live)
+    n = length(grid)
+    CY = zeros(nr, n)
+    totals = zeros(n)
+    for c in 1:n
+        cand = lo + (hi - lo) * grid[c]
+        rc = exp(-2.0 * cand)
+        tot = 0.0
+        for b in 1:nr
+            if live[b]
+                rv = rc * exp_lv[b]
+                wt = (rv / (prec[b] + rv)) * rv
+                invr = 1.0 / rv
+                CY[b, c] = wt * (Sg[b] * invr + Sx[b])
+                tot = tot + wt * (Sgg[b] * invr * invr + 2.0 * Sgx[b] * invr + Sxx[b])
+            end
+        end
+        totals[c] = tot
+    end
+    (CY, totals)
+end
+
+# Constant-scale fast path: when `lambda` and `LS[:, j]` are constant across active rows, `wt(rho)` is a scalar across
+# rows so `A(j, c) = wt * A_base`. Factor `A_base` once, batch `Xv' * Sg` and `Xv' * Sx`, and search in scalar ops.
+@traceable function online_refit_const(xc, glik, rows, Xv, centre, scale, W, wv, live, w_live, lv_lo,
+                                       is_const_all, e_lo_all, grid, levels, lam)
+    J = size(xc, 2)
+    p = length(centre)
+    n = length(grid)
+    m = p + 1
+    nr = length(rows)
+    d = zeros(J)
+    beta = zeros(J, p)
+    rho = zeros(J)
+    loss = zeros(J)
+    A0_base = transpose(Xv .* w_live) * Xv
+    A_base = copy(A0_base)
+    if lam > 0.0
+        for k in 2:m
+            A_base[k, k] = A_base[k, k] + lam * W
+        end
+    end
+    ch_base = online_chol_mat(A_base)
+    L_base = ch_base[1]
+    ok_base = ch_base[2]
+    Sg_all = w_live .* glik[rows, :]
+    Sx_all = w_live .* xc[rows, :]
+    CG_all = transpose(Xv) * Sg_all
+    CX_all = transpose(Xv) * Sx_all
+    for j in 1:J
+        if is_const_all[j]
+            e0 = e_lo_all[j]
+            ls0 = e0 + lv_lo
+            p0 = exp(-2.0 * ls0)
+            lo = e0 - 6.0
+            hi = e0 + 6.0
+            cg = zeros(m)
+            cx = zeros(m)
+            for k in 1:m
+                cg[k] = CG_all[k, j]
+                cx[k] = CX_all[k, j]
+            end
+            u = ok_base ? online_chol_solve(L_base, cg) : fill(NaN, m)
+            v = ok_base ? online_chol_solve(L_base, cx) : fill(NaN, m)
+            sum_gg = 0.0
+            sum_gx = 0.0
+            sum_xx = 0.0
+            for b in 1:nr
+                if live[b]
+                    wb = wv[b]
+                    gb = glik[b, j]
+                    xb = xc[b, j]
+                    sum_gg = sum_gg + wb * gb * gb
+                    sum_gx = sum_gx + wb * gb * xb
+                    sum_xx = sum_xx + wb * xb * xb
+                end
+            end
+            cg_u = 0.0
+            cg_v = 0.0
+            cx_u = 0.0
+            cx_v = 0.0
+            for k in 1:m
+                cg_u = cg_u + cg[k] * u[k]
+                cg_v = cg_v + cg[k] * v[k]
+                cx_u = cx_u + cx[k] * u[k]
+                cx_v = cx_v + cx[k] * v[k]
+            end
+            r_gg = sum_gg - cg_u
+            r_gx = 2.0 * sum_gx - (cg_v + cx_u)
+            r_xx = sum_xx - cx_v
+            best = 0.5 * (lo + hi)
+            for level in 1:levels
+                low = Inf
+                at = 1
+                for i in 1:n
+                    cand = lo + (hi - lo) * grid[i]
+                    rv = exp(-2.0 * (cand + lv_lo))
+                    wt = (rv / (p0 + rv)) * rv
+                    invr = 1.0 / rv
+                    ok_c = isfinite(wt) & (wt > 0.0) & isfinite(invr)
+                    lv_c = ok_c ? (wt * (r_gg * invr * invr + r_gx * invr + r_xx) / W) : NaN
+                    lv_c = isfinite(lv_c) ? lv_c : Inf
+                    if lv_c < low
+                        low = lv_c
+                        at = i
+                    end
+                end
+                best = lo + (hi - lo) * grid[at]
+                new_lo = lo + (hi - lo) * grid[max(at - 1, 1)]
+                new_hi = lo + (hi - lo) * grid[min(at + 1, n)]
+                lo = new_lo
+                hi = new_hi
+            end
+            rv = exp(-2.0 * (best + lv_lo))
+            wt = (rv / (p0 + rv)) * rv
+            invr = 1.0 / rv
+            ok_c = isfinite(wt) & (wt > 0.0) & isfinite(invr)
+            loss[j] = ok_c ? (wt * (r_gg * invr * invr + r_gx * invr + r_xx) / W) : NaN
+            s = u[1] * invr + v[1]
+            for k in 1:p
+                bk = (u[k + 1] * invr + v[k + 1]) / scale[k]
+                beta[j, k] = bk
+                s = s - bk * centre[k]
+            end
+            d[j] = s
+            rho[j] = best
+        end
+    end
+    (d, beta, rho, loss)
+end
+
+# Varying-scale path: group identical `LS` columns (contiguous or stride-interleaved) up to `G_max = 64`,
+# share an adaptive orthonormal basis `(Qt, PQt)` plus Level-1 and fixed-slot Level-2 Cholesky factors per group.
+@traceable function online_refit_varying(xc, glik, LS, is_const_all, e_lo_all, e_hi_all, Xv, centre, scale, W,
+                                         wv, live, w_live, exp_lv, Pt, use_pt, max_r, grid, levels, lam,
+                                         d_in, beta_in, rho_in, loss_in)
+    J = size(xc, 2)
+    p = length(centre)
+    n = length(grid)
+    m = p + 1
+    nr = length(wv)
+    M = div(m * (m + 1), 2)
+    d = copy(d_in)
+    beta = copy(beta_in)
+    rho = copy(rho_in)
+    loss = copy(loss_in)
+
+    first_live = minimum(ifelse.(live, 1:nr, nr + 1))
+    last_live = maximum(ifelse.(live, 1:nr, 0))
+    mid_live = div(first_live + last_live, 2)
+    has_live = (first_live <= nr) & (last_live >= 1)
+    idx1 = has_live ? first_live : 1
+    idx2 = has_live ? last_live : 1
+    idx3 = has_live ? mid_live : 1
+
+    G_max = 64
+    grp_rep = zeros(Int, G_max)
+    grp_k1 = zeros(G_max)
+    grp_k2 = zeros(G_max)
+    grp_k3 = zeros(G_max)
+    grp_cnt = zeros(Int, G_max)
+    n_grp = 0
+    eff_grp = zeros(Int, J)
+    n_var = 0
+    for j in 1:J
+        if !is_const_all[j]
+            n_var = n_var + 1
+            k1 = has_live ? LS[idx1, j] : 0.0
+            k2 = has_live ? LS[idx2, j] : 0.0
+            k3 = has_live ? LS[idx3, j] : 0.0
+            found = 0
+            for g in 1:n_grp
+                if (found == 0) & (grp_k1[g] == k1) & (grp_k2[g] == k2) & (grp_k3[g] == k3)
+                    rep = grp_rep[g]
+                    eq = true
+                    for b in 1:nr
+                        if live[b] & (LS[b, j] != LS[b, rep])
+                            eq = false
+                        end
+                    end
+                    if eq
+                        found = g
+                    end
+                end
+            end
+            if found > 0
+                eff_grp[j] = found
+                grp_cnt[found] = grp_cnt[found] + 1
+            elseif n_grp < G_max
+                n_grp = n_grp + 1
+                grp_rep[n_grp] = j
+                grp_k1[n_grp] = k1
+                grp_k2[n_grp] = k2
+                grp_k3[n_grp] = k3
+                grp_cnt[n_grp] = 1
+                eff_grp[j] = n_grp
+            else
+                eff_grp[j] = G_max + 1
+            end
+        end
+    end
+
+    grp_off = zeros(Int, G_max + 2)
+    acc = 0
+    for g in 1:n_grp
+        grp_off[g] = acc
+        acc = acc + grp_cnt[g]
+    end
+    grp_off[G_max + 1] = acc
+    order = zeros(Int, J)
+    grp_cur = copy(grp_off)
+    for j in 1:J
+        g = eff_grp[j]
+        if g > 0
+            pos = grp_cur[g] + 1
+            grp_cur[g] = pos
+            order[pos] = j
+        end
+    end
+
+    K_l2 = m <= 128 ? 8 : (m <= 256 ? 2 : 0)
+    Qt = zeros(max_r, nr)
+    PQt = zeros(max_r, M)
+    r_used = 0
+    prev_grp = 0
+    prec = zeros(nr)
+    L1_pack = zeros(m, m * n)
+    ok1 = fill(false, n)
+    has_l1 = false
+    L2_pack = zeros(m, m * n * max(K_l2, 1))
+    ok2 = fill(false, n, max(K_l2, 1))
+    l2_slot = zeros(Int, n)
+    l2_used = 0
+
+    for idx_o in 1:n_var
+        j = order[idx_o]
+        g = eff_grp[j]
+        same_grp = (g <= n_grp) & (g == prev_grp)
+        is_multi = (g <= n_grp) & (grp_cnt[g] > 1)
+        if !same_grp
+            prev_grp = g
+            r_used = 0
+            has_l1 = false
+            l2_used = 0
+            for c in 1:n
+                l2_slot[c] = 0
+            end
+            for b in 1:nr
+                prec[b] = live[b] ? exp(-2.0 * LS[b, j]) : 0.0
+            end
+        end
+
+        Sg = zeros(nr)
+        Sx = zeros(nr)
+        Sgg = zeros(nr)
+        Sgx = zeros(nr)
+        Sxx = zeros(nr)
+        for b in 1:nr
+            if live[b]
+                wb = wv[b]
+                gb = glik[b, j]
+                xb = xc[b, j]
+                Sg[b] = wb * gb
+                Sx[b] = wb * xb
+                Sgg[b] = wb * gb * gb
+                Sgx[b] = wb * gb * xb
+                Sxx[b] = wb * xb * xb
+            end
+        end
+
+        lo = e_lo_all[j] - 6.0
+        hi = e_hi_all[j] + 6.0
+        best = 0.5 * (lo + hi)
+        at1 = 1
+
+        # Unified zoom loop: single call site of `online_apply_pt` and `online_chol_packed` keeps emitted C++/JAX/wasm lean.
+        for level in 1:levels
+            l1_hit = (level == 1) & is_multi & has_l1
+            l2_hit = (level == 2) & is_multi & (K_l2 > 0) & (l2_slot[at1] > 0)
+            if l1_hit | l2_hit
+                ec = online_eval_cached_cands(lo, hi, grid, exp_lv, prec, live, Sg, Sx, Sgg, Sgx, Sxx)
+                CC = transpose(Xv) * ec[1]
+                totals = ec[2]
+                slot = l2_hit ? l2_slot[at1] : 1
+                base_off = (slot - 1) * n * m
+                low_l = Inf
+                at_l = 1
+                for c in 1:n
+                    lc = if l1_hit
+                        ok1[c] ? (totals[c] - online_fwd_pack_norm2(L1_pack, (c - 1) * m, CC, c, m)) / W : NaN
+                    else
+                        ok2[c, slot] ? (totals[c] - online_fwd_pack_norm2(L2_pack, base_off + (c - 1) * m, CC, c, m)) / W : NaN
+                    end
+                    lc = isfinite(lc) ? lc : Inf
+                    if lc < low_l
+                        low_l = lc
+                        at_l = c
+                    end
+                end
+                if level == 1
+                    at1 = at_l
+                end
+                best = lo + (hi - lo) * grid[at_l]
+                new_lo = lo + (hi - lo) * grid[max(at_l - 1, 1)]
+                new_hi = lo + (hi - lo) * grid[min(at_l + 1, n)]
+                lo = new_lo
+                hi = new_hi
+            else
+                ez = online_eval_zoom_cands(lo, hi, grid, exp_lv, prec, wv, live, Sg, Sx, Sgg, Sgx, Sxx)
+                CC = transpose(Xv) * ez[2]
+                totals = ez[3]
+                tws = ez[4]
+                ap = online_apply_pt(Qt, PQt, r_used, Pt, use_pt, Xv, w_live, ez[1], 1e-13)
+                AP = ap[1]
+                Qt = ap[2]
+                PQt = ap[3]
+                r_used = ap[4]
+                store_l1 = (level == 1) & is_multi & (!has_l1)
+                store_l2 = (level == 2) & is_multi & (K_l2 > 0) & (l2_used < K_l2)
+                slot = 0
+                if store_l1
+                    has_l1 = true
+                elseif store_l2
+                    l2_used = l2_used + 1
+                    slot = l2_used
+                    l2_slot[at1] = slot
+                end
+                low_l = Inf
+                at_l = 1
+                for c in 1:n
+                    ch = online_chol_packed(AP, c, m, lam > 0.0 ? lam * tws[c] : 0.0)
+                    Lc = ch[1]
+                    okc = ch[2]
+                    if store_l1
+                        ok1[c] = okc
+                        off = (c - 1) * m
+                        for col in 1:m
+                            for row in col:m
+                                L1_pack[row, off + col] = Lc[row, col]
+                            end
+                        end
+                    elseif store_l2
+                        ok2[c, slot] = okc
+                        off = ((slot - 1) * n + (c - 1)) * m
+                        for col in 1:m
+                            for row in col:m
+                                L2_pack[row, off + col] = Lc[row, col]
+                            end
+                        end
+                    end
+                    lc = okc ? (totals[c] - online_fwd_norm2(Lc, CC, c)) / W : NaN
+                    lc = isfinite(lc) ? lc : Inf
+                    if lc < low_l
+                        low_l = lc
+                        at_l = c
+                    end
+                end
+                if level == 1
+                    at1 = at_l
+                end
+                best = lo + (hi - lo) * grid[at_l]
+                new_lo = lo + (hi - lo) * grid[max(at_l - 1, 1)]
+                new_hi = lo + (hi - lo) * grid[min(at_l + 1, n)]
+                lo = new_lo
+                hi = new_hi
+            end
+        end
+
+        # Final fit at `best`: project onto existing basis `(Qt, PQt)` (since `best` was just evaluated at `levels`),
+        # with exact direct fallback if `levels == 0` or residual > 1e-13.
+        W1f = zeros(nr, 1)
+        CYf = zeros(nr, 1)
+        rc = exp(-2.0 * best)
+        tot_f = 0.0
+        tw_f = 0.0
+        w_sc = 0.0
+        w_fin = true
+        for b in 1:nr
+            if live[b]
+                rv = rc * exp_lv[b]
+                wt = (rv / (prec[b] + rv)) * rv
+                invr = 1.0 / rv
+                W1f[b, 1] = wt
+                w_fin = w_fin & isfinite(wt)
+                av = abs(wt)
+                w_sc = av > w_sc ? av : w_sc
+                CYf[b, 1] = wt * (Sg[b] * invr + Sx[b])
+                tot_f = tot_f + wt * (Sgg[b] * invr * invr + 2.0 * Sgx[b] * invr + Sxx[b])
+                tw_f = tw_f + wt * wv[b]
+            end
+        end
+        CCf = transpose(Xv) * CYf
+        use_basis_f = false
+        APf = zeros(M, 1)
+        if (r_used > 0) & w_fin & (w_sc > 0.0)
+            rr = 1:min(r_used, max_r)
+            Qtu = Qt[rr, :]
+            c0f = Qtu * W1f
+            Rf = W1f .- transpose(Qtu) * c0f
+            invs = 1.0 / w_sc
+            cn2 = 0.0
+            rn2 = 0.0
+            for b in 1:nr
+                v0 = W1f[b, 1] * invs
+                vr = Rf[b, 1] * invs
+                cn2 = cn2 + v0 * v0
+                rn2 = rn2 + vr * vr
+            end
+            if rn2 <= 1e-26 * cn2
+                APf = transpose(PQt[rr, :]) * c0f
+                use_basis_f = true
+            end
+        end
+        if !use_basis_f
+            APf = use_pt ? (transpose(Pt) * W1f) : online_apply_pt_direct(Xv, w_live, W1f)
+        end
+        chf = online_chol_packed(APf, 1, m, lam > 0.0 ? lam * tw_f : 0.0)
+        coef = fill(NaN, m)
+        if chf[2]
+            ccv = zeros(m)
+            for k in 1:m
+                ccv[k] = CCf[k, 1]
+            end
+            coef = online_chol_solve(chf[1], ccv)
+            fitted_f = 0.0
+            for k in 1:m
+                fitted_f = fitted_f + ccv[k] * coef[k]
+            end
+            loss[j] = (tot_f - fitted_f) / W
+        else
+            loss[j] = NaN
+        end
+        s = coef[1]
+        for k in 1:p
+            bk = coef[k + 1] / scale[k]
+            beta[j, k] = bk
+            s = s - bk * centre[k]
+        end
+        d[j] = s
+        rho[j] = best
+    end
+    (d, beta, rho, loss)
+end
+
+# Scan each effect's active `LS[:, j] - lambda` range and identify constant-scale effects.
+@traceable function online_scan_effect_scales(LS, lv, live)
+    nr = length(live)
+    J = size(LS, 2)
+    lv_lo = minimum(ifelse.(live, lv, Inf))
+    lv_hi = maximum(ifelse.(live, lv, -Inf))
+    lv_fin = true
+    for b in 1:nr
+        if live[b]
+            lv_fin = lv_fin & isfinite(lv[b])
+        end
+    end
+    lambda_const = lv_fin & (lv_lo == lv_hi) & isfinite(lv_lo)
+    any_const = false
+    any_var = false
+    e_lo_all = zeros(J)
+    e_hi_all = zeros(J)
+    is_const_all = fill(false, J)
+    for j in 1:J
+        lo_j = Inf
+        hi_j = -Inf
+        fin_j = true
+        for b in 1:nr
+            if live[b]
+                eb = LS[b, j] - lv[b]
+                fin_j = fin_j & isfinite(eb)
+                lo_j = min(lo_j, eb)
+                hi_j = max(hi_j, eb)
+            end
+        end
+        e_lo_all[j] = lo_j
+        e_hi_all[j] = hi_j
+        c_j = lambda_const & fin_j & (lo_j == hi_j) & isfinite(lo_j)
+        is_const_all[j] = c_j
+        any_const = any_const | c_j
+        any_var = any_var | (!c_j)
+    end
+    (is_const_all, e_lo_all, e_hi_all, lv_lo, any_const, any_var)
+end
+
+# The effects' part of the chart (`refit_effects`): per effect the zoom search for rho on the 33 points of `grid` over
+# the filled rows, the slopes on the shared values with the ridge `lam` (`online_ridge`; 0 on as many rows as
+# `refit_effects` takes).
 @traceable function online_refit_effects(xc, glik, LS, lambda, theta, w, grid, levels, lam)
     N = size(xc, 1)
     J = size(xc, 2)
     p = size(theta, 2)
-    n = length(grid)
+    m = p + 1
     regress = online_regressors(theta, w)
     Xr = regress[1]
     centre = regress[2]
@@ -403,58 +1284,192 @@ end
     wv = w[rows]
     lv = lambda[rows]
     live = wv .> 0
+    w_live = ifelse.(live, wv, 0.0)
+    exp_lv = ifelse.(live, exp.(-2.0 .* lv), 0.0)
+
+    scanned = online_scan_effect_scales(LS, lv, live)
+    is_const_all = scanned[1]
+    e_lo_all = scanned[2]
+    e_hi_all = scanned[3]
+    lv_lo = scanned[4]
+    any_const = scanned[5]
+    any_var = scanned[6]
+
     d = zeros(J)
     beta = zeros(J, p)
     rho = zeros(J)
     loss = zeros(J)
-    for j in 1:J
-        g = glik[rows, j]
-        x = xc[rows, j]
-        ls = LS[rows, j]
-        prec = ifelse.(live, exp.(-2 .* ls), 0.0)
-        # over the whole window, whose rows past `rows` carry no weight: never empty
-        e = LS[:, j] .- lambda
-        lo = minimum(ifelse.(on, e, Inf)) - 6.0
-        hi = maximum(ifelse.(on, e, -Inf)) + 6.0
-        best = 0.5 * (lo + hi)
-        Sg = wv .* g
-        Sx = wv .* x
-        Sgg = wv .* g .^ 2
-        Sgx = wv .* g .* x
-        Sxx = wv .* x .^ 2
-        for level in 1:levels
-            cands = lo .+ (hi - lo) .* grid
-            losses = online_profile(cands, Sg, Sx, Sgg, Sgx, Sxx, prec, lv, wv, live, Xv, W, lam)[1]
-            low = Inf
-            at = 1
-            for i in 1:n
-                l = losses[i]
-                l = isfinite(l) ? l : Inf
-                if l < low
-                    low = l
-                    at = i
-                end
-            end
-            best = lo + (hi - lo) * grid[at]
-            new_lo = lo + (hi - lo) * grid[max(at - 1, 1)]
-            new_hi = lo + (hi - lo) * grid[min(at + 1, n)]
-            lo = new_lo
-            hi = new_hi
-        end
-        fitted = online_profile([best], Sg, Sx, Sgg, Sgx, Sxx, prec, lv, wv, live, Xv, W, lam)
-        coef = fitted[2][:, 1]
-        loss[j] = fitted[1][1]
-        s = coef[1]
-        for k in 1:p
-            beta[j, k] = coef[k+1] / scale[k]
-            s = s - beta[j, k] * centre[k]
-        end
-        d[j] = s
-        rho[j] = best
+
+    if any_const
+        rc = online_refit_const(xc, glik, rows, Xv, centre, scale, W, wv, live, w_live, lv_lo,
+                                is_const_all, e_lo_all, grid, levels, lam)
+        d = rc[1]
+        beta = rc[2]
+        rho = rc[3]
+        loss = rc[4]
+    end
+    if any_var
+        M = div(m * (m + 1), 2)
+        use_pt = M * N <= 20000000
+        Pt = use_pt ? online_build_pt(Xv, w_live) : zeros(1, 1)
+        rv = online_refit_varying(xc, glik, LS, is_const_all, e_lo_all, e_hi_all, Xv, centre, scale, W,
+                                  wv, live, w_live, exp_lv, Pt, use_pt, min(N, 36), grid, levels, lam,
+                                  d, beta, rho, loss)
+        d = rv[1]
+        beta = rv[2]
+        rho = rv[3]
+        loss = rv[4]
     end
     (d, beta, rho, loss)
 end
 
+# Group varying effect indices by identical `LS` columns (up to `G_max = 64`) before partitioning across threads,
+# so stride-interleaved cells keep their group locality inside each thread's slice.
+function online_order_varying_effects(LS, live, is_const_all)
+    nr = length(live)
+    J = size(LS, 2)
+    first_live = something(findfirst(live), 1)
+    last_live = something(findlast(live), 1)
+    mid_live = div(first_live + last_live, 2)
+    has_live = any(live)
+    G_max = 64
+    grp_rep = zeros(Int, G_max)
+    grp_k1 = zeros(G_max)
+    grp_k2 = zeros(G_max)
+    grp_k3 = zeros(G_max)
+    grp_cnt = zeros(Int, G_max)
+    n_grp = 0
+    eff_grp = zeros(Int, J)
+    n_var = 0
+    for j in 1:J
+        is_const_all[j] && continue
+        n_var += 1
+        k1 = has_live ? LS[first_live, j] : 0.0
+        k2 = has_live ? LS[last_live, j] : 0.0
+        k3 = has_live ? LS[mid_live, j] : 0.0
+        found = 0
+        for g in 1:n_grp
+            if grp_k1[g] == k1 && grp_k2[g] == k2 && grp_k3[g] == k3
+                rep = grp_rep[g]
+                eq = true
+                for b in 1:nr
+                    if live[b] && LS[b, j] != LS[b, rep]
+                        eq = false
+                        break
+                    end
+                end
+                if eq
+                    found = g
+                    break
+                end
+            end
+        end
+        if found > 0
+            eff_grp[j] = found
+            grp_cnt[found] += 1
+        elseif n_grp < G_max
+            n_grp += 1
+            grp_rep[n_grp] = j
+            grp_k1[n_grp] = k1
+            grp_k2[n_grp] = k2
+            grp_k3[n_grp] = k3
+            grp_cnt[n_grp] = 1
+            eff_grp[j] = n_grp
+        else
+            eff_grp[j] = G_max + 1
+        end
+    end
+    grp_off = zeros(Int, G_max + 2)
+    acc = 0
+    for g in 1:n_grp
+        grp_off[g] = acc
+        acc += grp_cnt[g]
+    end
+    grp_off[G_max + 1] = acc
+    order = zeros(Int, n_var)
+    grp_cur = copy(grp_off)
+    for j in 1:J
+        g = eff_grp[j]
+        if g > 0
+            pos = grp_cur[g] + 1
+            grp_cur[g] = pos
+            order[pos] = j
+        end
+    end
+    order
+end
+
+# Native multi-threaded wrapper around the single-source `@traceable` `online_refit_const` / `online_refit_varying`:
+# computes regressors and `Pt` once, then runs `online_refit_varying` on disjoint effect blocks via `Threads.@spawn`.
+function online_refit_effects_threaded(xc, glik, LS, lambda, theta, w, grid, levels, lam, tasks::Integer)
+    J = size(xc, 2)
+    (tasks <= 1 || J <= 1) && return online_refit_effects(xc, glik, LS, lambda, theta, w, grid, levels, lam)
+    N = size(xc, 1)
+    p = size(theta, 2)
+    m = p + 1
+    regress = online_regressors(theta, w)
+    Xr, centre, scale, W = regress[1], regress[2], regress[3], regress[4]
+    on = w .> 0
+    nf = maximum(ifelse.(on, 1:N, 0))
+    rows = 1:min(nf, N)
+    Xv = Xr[rows, :]
+    wv = w[rows]
+    lv = lambda[rows]
+    live = wv .> 0
+    w_live = ifelse.(live, wv, 0.0)
+    exp_lv = ifelse.(live, exp.(-2.0 .* lv), 0.0)
+
+    scanned = online_scan_effect_scales(LS, lv, live)
+    is_const_all, e_lo_all, e_hi_all, lv_lo, any_const, any_var = scanned
+
+    d = zeros(J)
+    beta = zeros(J, p)
+    rho = zeros(J)
+    loss = zeros(J)
+
+    if any_const
+        rc = online_refit_const(xc, glik, rows, Xv, centre, scale, W, wv, live, w_live, lv_lo,
+                                is_const_all, e_lo_all, grid, levels, lam)
+        d, beta, rho, loss = rc[1], rc[2], rc[3], rc[4]
+    end
+    if any_var
+        M = div(m * (m + 1), 2)
+        use_pt = M * N <= 20000000
+        Pt = use_pt ? online_build_pt(Xv, w_live) : zeros(1, 1)
+        order = online_order_varying_effects(LS, live, is_const_all)
+        nv = length(order)
+        nb = min(Int(tasks), nv)
+        if nb <= 1
+            rv = online_refit_varying(xc, glik, LS, is_const_all, e_lo_all, e_hi_all, Xv, centre, scale, W,
+                                      wv, live, w_live, exp_lv, Pt, use_pt, min(N, 36), grid, levels, lam,
+                                      d, beta, rho, loss)
+            d, beta, rho, loss = rv[1], rv[2], rv[3], rv[4]
+        else
+            max_r = min(N, 36)
+            jobs = map(1:nb) do t_idx
+                i1 = div((t_idx - 1) * nv, nb) + 1
+                i2 = div(t_idx * nv, nb)
+                blk = order[i1:i2]
+                Threads.@spawn begin
+                    kb = length(blk)
+                    rv = online_refit_varying(xc[:, blk], glik[:, blk], LS[:, blk], fill(false, kb),
+                                              e_lo_all[blk], e_hi_all[blk], Xv, centre, scale, W,
+                                              wv, live, w_live, exp_lv, Pt, use_pt, max_r, grid, levels, lam,
+                                              zeros(kb), zeros(kb, p), zeros(kb), zeros(kb))
+                    (blk, rv)
+                end
+            end
+            for job in jobs
+                blk, rv = fetch(job)
+                d[blk] .= rv[1]
+                beta[blk, :] .= rv[2]
+                rho[blk] .= rv[3]
+                loss[blk] .= rv[4]
+            end
+        end
+    end
+    (d, beta, rho, loss)
+end
 # An effect whose fit is not finite keeps its old numbers.
 @traceable function online_keep(d, beta, rho, loss, od, obeta, orho)
     J = length(d)
@@ -489,16 +1504,6 @@ end
     total
 end
 
-# Row `b`'s part through the location's dependence on shared value `k`: `online_cotangents`' sum over the effects, in
-# its order.
-@traceable function online_through_row(G, RP, V, cbeta, b, k)
-    total = 0.0
-    for j in 1:size(G, 2)
-        total = total + G[b, j] * V[b, j] * RP[b, j] * cbeta[j, k]
-    end
-    total
-end
-
 # Every row's chart position under the new effects' chart and what its gradient needs before the prior's pullback
 # (`chart_point` per draw): the effects' coordinates `QE`, their gradients `GE`, the cotangents, and the part through
 # the location's dependence on the shared values. Each is a comprehension over rows (and effects) of the expressions of
@@ -524,7 +1529,7 @@ end
            G[b, j] * exp(-2 * LS[b, j]) * V[b, j] * (2 * (A[b, j] - MU[b, j]) + sqrt(V[b, j]) * QE[b, j]) +
            (form[j] - 1) + exp(-2 * LS[b, j]) * V[b, j] for b in 1:N, j in 1:J]
     CL = [online_clambda_row(G, RP, LOC, A, V, QE, b) for b in 1:N]
-    TB = [online_through_row(G, RP, V, cbeta, b, k) for b in 1:N, k in 1:p]
+    TB = (G .* V .* RP) * cbeta
     (QE, GE, CMU, CLS, CL, TB)
 end
 
@@ -590,14 +1595,16 @@ end
     end
     TC = [theta[b, k] - zbar[k] for b in 1:N, k in 1:p]
     GC = [GZ[b, k] - gbar[k] for b in 1:N, k in 1:p]
+    Cmat = transpose(TC .* wn) * TC
+    Gmat = transpose(GC .* wn) * GC
     U = zeros(p, p)
     V = zeros(p, p)
     for k in 1:p
         for l in 1:p
             # off the diagonal shrunk by the rows' support `sigma` (`online_support`)
             shrink = ifelse(k == l, 1.0, sigma)
-            ckl = shrink * sum(wn .* TC[:, k] .* TC[:, l])
-            gkl = shrink * sum(wn .* GC[:, k] .* GC[:, l])
+            ckl = shrink * Cmat[k, l]
+            gkl = shrink * Gmat[k, l]
             U[k, l] = lambda_bam * gkl + (lambda_bam / (1 + lambda_bam)) * gbar[k] * gbar[l]
             V[k, l] = ckl + lambda_bam * ckl
         end
@@ -941,62 +1948,164 @@ end
 const FRAME_OUTPUTS = (:f, :g, :x, :lp, :gx)
 const REFIT_OUTPUTS = (:nd, :nbeta, :nrho, :nm, :nL, :loss, :effect_loss, :pop_loss, :effects_kept, :gaussian_kept)
 
+# Non-parametric native model bindings: keep `Target{D,P,B,C}` out of every prepared workspace's `kernels` type while
+# crossing a single function barrier before each row loop or target evaluation.
+function _native_density(f, x, d::Int)
+    g = zeros(d)
+    lp = Float64(f(g, x))
+    (lp, g)
+end
+struct NativeDensity <: Function
+    density::Any
+    d::Int
+end
+(b::NativeDensity)(x, data)::Tuple{Float64,Vector{Float64}} = _native_density(b.density, x, b.d)
+
+function _native_prior(f, q, J::Int)
+    mu = zeros(J)
+    ls = zeros(J)
+    lambda = Float64(f(mu, ls, q))
+    (mu, ls, lambda)
+end
+struct NativePrior <: Function
+    prior::Any
+    J::Int
+end
+(b::NativePrior)(q, data)::Tuple{Vector{Float64},Vector{Float64},Float64} = _native_prior(b.prior, q, b.J)
+
+function _native_pullback(f, q, cmu, cls, clambda, d::Int)
+    out = zeros(d)
+    f(out, q, cmu, cls, clambda)
+    out
+end
+struct NativePullback <: Function
+    pullback::Any
+    d::Int
+end
+(b::NativePullback)(q, cmu, cls, clambda, data)::Vector{Float64} = _native_pullback(b.pullback, q, cmu, cls, clambda, b.d)
+
+function _native_prior_rows(f, X, J::Int)
+    N = size(X, 1)
+    MU, LS, LAMBDA = zeros(N, J), zeros(N, J), zeros(N)
+    mu, ls = zeros(J), zeros(J)
+    for b in 1:N
+        LAMBDA[b] = Float64(f(mu, ls, X[b, :]))
+        MU[b, :] .= mu
+        LS[b, :] .= ls
+    end
+    (MU, LS, LAMBDA)
+end
+struct NativePriorRows <: Function
+    prior::Any
+    J::Int
+end
+(b::NativePriorRows)(X, data)::Tuple{Matrix{Float64},Matrix{Float64},Vector{Float64}} =
+    _native_prior_rows(b.prior, X, b.J)
+
+function _native_pullback_rows(f, X, CMU, CLS, CL, d::Int)
+    OUT = zeros(size(X))
+    out = zeros(d)
+    for b in 1:size(X, 1)
+        f(out, X[b, :], CMU[b, :], CLS[b, :], CL[b])
+        OUT[b, :] .= out
+    end
+    OUT
+end
+struct NativePullbackRows <: Function
+    pullback::Any
+    d::Int
+end
+(b::NativePullbackRows)(X, CMU, CLS, CL, data)::Matrix{Float64} =
+    _native_pullback_rows(b.pullback, X, CMU, CLS, CL, b.d)
+
+function _native_features(f, q, J::Int, F::Int)
+    out = zeros(J, F)
+    F == 0 || f(out, q)
+    out
+end
+struct NativeFeatures <: Function
+    values!::Any
+    J::Int
+    F::Int
+end
+(b::NativeFeatures)(q, data)::Matrix{Float64} = _native_features(b.values!, q, b.J, b.F)
+
+function _native_feature_pullback(f, q, c, d::Int, F::Int)
+    out = zeros(d)
+    F == 0 || f(out, q, c)
+    out
+end
+struct NativeFeaturePullback <: Function
+    pullback!::Any
+    d::Int
+    F::Int
+end
+(b::NativeFeaturePullback)(q, c, data)::Vector{Float64} = _native_feature_pullback(b.pullback!, q, c, b.d, b.F)
+
+function _native_feature_rows(f, X, J::Int, F::Int)
+    N = size(X, 1)
+    out = zeros(N, J * F)
+    F == 0 && return out
+    buf = zeros(J, F)
+    for b in 1:N
+        fill!(buf, 0.0)
+        f(buf, X[b, :])
+        out[b, :] .= vec(buf)
+    end
+    out
+end
+struct NativeFeatureRows <: Function
+    values!::Any
+    J::Int
+    F::Int
+end
+(b::NativeFeatureRows)(X, data)::Matrix{Float64} = _native_feature_rows(b.values!, X, b.J, b.F)
+
+function _native_feature_pullback_rows(f, X, C, J::Int, d::Int, F::Int)
+    out = zeros(size(X))
+    F == 0 && return out
+    buf = zeros(d)
+    for b in 1:size(X, 1)
+        fill!(buf, 0.0)
+        f(buf, X[b, :], reshape(C[b, :], J, F))
+        out[b, :] .= buf
+    end
+    out
+end
+struct NativeFeaturePullbackRows <: Function
+    pullback!::Any
+    J::Int
+    d::Int
+    F::Int
+end
+(b::NativeFeaturePullbackRows)(X, C, data)::Matrix{Float64} =
+    _native_feature_pullback_rows(b.pullback!, X, C, b.J, b.d, b.F)
+
+struct NativeChartLevels{L} <: Function
+    levels::NTuple{L,Vector{Int}}
+end
+function (b::NativeChartLevels{L})(data) where {L}
+    map(copy, b.levels)::NTuple{L,Vector{Int}}
+end
+
 # The model's functions a method binds, for a `Target`: one point, and every row of a window at once.
-function online_bindings(t::Target)
+function online_bindings(@nospecialize(t::Target))
     J, d = length(t.effects), dimension(t)
-    density(x, data) = (g = zeros(d); lp = Float64(t.density(g, x)); (lp, g))
-    prior(q, data) = (mu = zeros(J); ls = zeros(J); lambda = Float64(t.prior(mu, ls, q)); (mu, ls, lambda))
-    pullback(q, cmu, cls, clambda, data) = (out = zeros(d); t.pullback(out, q, cmu, cls, clambda); out)
-    function prior_rows(X, data)
-        N = size(X, 1)
-        MU, LS, LAMBDA = zeros(N, J), zeros(N, J), zeros(N)
-        mu, ls = zeros(J), zeros(J)
-        for b in 1:N
-            LAMBDA[b] = Float64(t.prior(mu, ls, X[b, :]))
-            MU[b, :] .= mu
-            LS[b, :] .= ls
-        end
-        (MU, LS, LAMBDA)
-    end
-    function pullback_rows(X, CMU, CLS, CL, data)
-        OUT = zeros(size(X))
-        out = zeros(d)
-        for b in 1:size(X, 1)
-            t.pullback(out, X[b, :], CMU[b, :], CLS[b, :], CL[b])
-            OUT[b, :] .= out
-        end
-        OUT
-    end
     F = PreWarmupHMC.centre_width(t)
-    function features(q, data)
-        out = zeros(J, F)
-        F == 0 || t.centres.values!(out, q)
-        out
-    end
-    function feature_pullback(q, c, data)
-        out = zeros(d)
-        F == 0 || t.centres.pullback!(out, q, c)
-        out
-    end
-    function feature_rows(X, data)
-        out = zeros(size(X, 1), J * F)
-        for b in 1:size(X, 1)
-            out[b, :] .= vec(features(X[b, :], data))
-        end
-        out
-    end
-    function feature_pullback_rows(X, C, data)
-        out = zeros(size(X))
-        for b in 1:size(X, 1)
-            out[b, :] .= feature_pullback(X[b, :], reshape(C[b, :], J, F), data)
-        end
-        out
-    end
+    values! = F == 0 ? nothing : t.centres.values!
+    pullback! = F == 0 ? nothing : t.centres.pullback!
     # where each level's effects are (`centre_levels`; few_levels.jl), a target's own: copies, as a kernel's value
     levels = PreWarmupHMC.centre_level_count(t) == 1 ? [collect(1:J)] : t.centres.levels
-    chart_levels(data) = Tuple(collect(Int, l) for l in levels)
-    (; density, prior, pullback, prior_rows, pullback_rows, features, feature_rows,
-       feature_pullback, feature_pullback_rows, chart_levels)
+    (; density = NativeDensity(t.density, d),
+       prior = NativePrior(t.prior, J),
+       pullback = NativePullback(t.pullback, d),
+       prior_rows = NativePriorRows(t.prior, J),
+       pullback_rows = NativePullbackRows(t.pullback, d),
+       features = NativeFeatures(values!, J, F),
+       feature_rows = NativeFeatureRows(values!, J, F),
+       feature_pullback = NativeFeaturePullback(pullback!, d, F),
+       feature_pullback_rows = NativeFeaturePullbackRows(pullback!, J, d, F),
+       chart_levels = NativeChartLevels(Tuple(collect(Int, l) for l in levels)))
 end
 
 """
@@ -1034,7 +2143,7 @@ function refit_hints(N, J, p, d)
 end
 
 # Compiling the refit alone does not require the single-point frame density.
-function online_refit_method(t::Target, b, N, levels, data)
+function online_refit_method(@nospecialize(t::Target), b, N, levels, data)
     J, p, d = length(t.effects), length(t.shared), dimension(t)
     effects, shared, form = collect(Int, t.effects), collect(Int, t.shared), collect(Float64, t.form)
     compile_state_transition(online_refit_point, online_evaluate!,
@@ -1045,8 +2154,8 @@ function online_refit_method(t::Target, b, N, levels, data)
         hints = refit_hints(N, J, p, d), outputs = REFIT_OUTPUTS)
 end
 
-function PreWarmupHMC.online_methods(t::Target; rows::Integer = 64, levels::Integer = 4, data::NamedTuple = NamedTuple(),
-                                     prepare::Bool = true)
+function PreWarmupHMC.online_methods(@nospecialize(t::Target); rows::Integer = 64, levels::Integer = 4,
+                                     data::NamedTuple = NamedTuple(), prepare::Bool = true)
     J, p, d = length(t.effects), length(t.shared), dimension(t)
     b = online_bindings(t)
     effects, shared, form = collect(Int, t.effects), collect(Int, t.shared), collect(Float64, t.form)
