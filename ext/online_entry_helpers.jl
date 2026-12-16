@@ -111,13 +111,14 @@ end
 end
 
 # The window after the rows of `NX`, `NGX`, `NLP` that are finite have been pushed, oldest overwritten first, each
-# made at transition `now`; and which rows were pushed.
-@traceable function online_window_push(WX, WGX, WS, WLP, next, filled, NX, NGX, NLP, now)
+# made at transition `now` by the chain `NC` gives (its chain column `WC`); and which rows were pushed.
+@traceable function online_window_push(WX, WGX, WS, WLP, next, filled, NX, NGX, NLP, now, WC, NC)
     N = length(WS)
     X = copy(WX)
     GX = copy(WGX)
     S = copy(WS)
     LP = copy(WLP)
+    CH = copy(WC)
     pushed = fill(false, length(NLP))
     nxt = next
     fil = filled
@@ -130,12 +131,13 @@ end
             end
             S[i] = now
             LP[i] = NLP[b]
+            CH[i] = NC[b]
             nxt = ifelse(nxt + 1 == N, 0, nxt + 1)
             fil = min(N, fil + 1)
             pushed[b] = true
         end
     end
-    (X, GX, S, LP, nxt, fil, pushed)
+    (X, GX, S, LP, nxt, fil, pushed, CH)
 end
 
 # Whether column `b` of `A`, of `B` and entry `b` of `v` are all finite.
@@ -148,13 +150,14 @@ end
 end
 
 # The window after the first `count` columns of `NX`, `NGX` and entries of `NLP` that are finite have been pushed as
-# rows, oldest overwritten first, each stamped `now`.
-@traceable function online_window_push_columns(WX, WGX, WS, WLP, next, filled, NX, NGX, NLP, count, now)
+# rows, oldest overwritten first, each stamped `now` and its chain from `NC` (the chain column `WC`).
+@traceable function online_window_push_columns(WX, WGX, WS, WLP, next, filled, NX, NGX, NLP, count, now, WC, NC)
     N = length(WS)
     X = copy(WX)
     GX = copy(WGX)
     S = copy(WS)
     LP = copy(WLP)
+    CH = copy(WC)
     nxt = next
     fil = filled
     for b in 1:count
@@ -166,11 +169,12 @@ end
             end
             S[i] = now
             LP[i] = NLP[b]
+            CH[i] = 1.0 * NC[b]
             nxt = ifelse(nxt + 1 == N, 0, nxt + 1)
             fil = min(N, fil + 1)
         end
     end
-    (X, GX, S, LP, nxt, fil)
+    (X, GX, S, LP, nxt, fil, CH)
 end
 
 # Equal unit weight on every filled slot of the kept-draw window (`WS[i] > 0`), 0 on empty slots.
@@ -216,6 +220,36 @@ end
 
 # The draws (columns of `D`) as the refit's rows, with a draw of weight 0 a row of zeros, as the window's unfilled rows
 # are: the refit weighs every row, and a non-finite number times a zero weight would not vanish.
+# The chain of each of a segment's `n C` rows (chain c's `n` rows the c-th block, as the segment lays them out).
+@traceable function online_row_chains(n, C)
+    out = zeros(n * C)
+    for c in 1:C
+        for k in 1:n
+            out[(c - 1) * n + k] = 1.0 * c
+        end
+    end
+    out
+end
+
+# Carried draws come without their chains: the draws that weigh (`w > 0`) are given chain 1 for their first half and
+# 2 for the rest, in the order the host lays them out (chain by chain, the halves are then two groups of chains).
+@traceable function online_draws_chains(w)
+    N = length(w)
+    m = 0
+    for i in 1:N
+        m = m + ifelse(w[i] > 0.0, 1, 0)
+    end
+    out = zeros(N)
+    seen = 0
+    for i in 1:N
+        if w[i] > 0.0
+            seen = seen + 1
+            out[i] = ifelse(2 * seen <= m, 1.0, 2.0)
+        end
+    end
+    out
+end
+
 @traceable function online_draws_rows(D, w)
     dim = size(D, 1)
     N = size(D, 2)
@@ -805,6 +839,18 @@ end
         out[16 + i] = numbers[i]
     end
     out[24] = ifelse(taken, 1.0, 0.0)
+    for i in 8:length(numbers)
+        out[length(out) - length(numbers) + i] = numbers[i]
+    end
+    out
+end
+
+# The first `n` of a refit's trace numbers (a family may give more than the seven every family gives).
+@traceable function online_first_numbers(numbers, n)
+    out = zeros(n)
+    for i in 1:n
+        out[i] = numbers[i]
+    end
     out
 end
 

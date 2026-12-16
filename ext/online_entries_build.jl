@@ -302,7 +302,7 @@ function online_state_exemplar(d, C, J, p, N, F, L, K)
     z, i, b, M = zeros(C), zeros(Int, C), fill(false, C), zeros(d, C)
     (; phase = 0, R = M, F = z, G = M, X = M, LP = z, GX = M, log_step = z, next_t = i, control = zeros(L),
        next_control = zeros(L), uncharted_centre = zeros(d), uncharted_var = ones(d), uncharted_rows = 0,
-       WX = zeros(N, d), WGX = zeros(N, d), WS = zeros(N), WLP = zeros(N), wnext = 0,
+       WX = zeros(N, d), WGX = zeros(N, d), WS = zeros(N), WLP = zeros(N), WC = zeros(N), wnext = 0,
        wfilled = 0, lp_now = fill(-Inf, C), learning_reference = zeros(C, 4 * p + 1), refit_at = 0.0, in_since = -1.0, ring = zeros(F), losses = 0.0, mark = 0.0, since = -1.0,
        learned = false, transitions = 0, segments = 0, learned_at = 0, n_nuts = 0, n_first_step = 0,
        n_model_evaluations = 0, n_divergent = 0, n_kept_divergent = 0, n_kept_nuts = 0, step = z, pool_count = 0.0, metric_since = 0.0,
@@ -317,8 +317,9 @@ function online_state_exemplar(d, C, J, p, N, F, L, K)
 end
 
 # An exemplar of the reports (`ONLINE_REPORTS`), for `d` coordinates and a kept draws' buffer of `B`.
-online_reports_exemplar(d, B) =
-    (; finished = false, progress = 0.0, learning = 0.0, trace = fill(NaN, length(ONLINE_TRACE_FIELDS)), kept_count = 0,
+online_trace_length(numbers) = length(ONLINE_TRACE_FIELDS) + numbers - 7
+online_reports_exemplar(d, B, numbers = 7) =
+    (; finished = false, progress = 0.0, learning = 0.0, trace = fill(NaN, online_trace_length(numbers)), kept_count = 0,
        kept_X = zeros(d, B), kept_chain = zeros(Int, B), kept_round = zeros(Int, B), kept_acc = zeros(B),
        kept_steps = zeros(Int, B), kept_div = fill(false, B), look_row = fill(NaN, 8))
 
@@ -353,15 +354,16 @@ end
 # The exemplars of every local value one entry computes, for compiling it: `kind` is an entry kind (`:start`,
 # `:carried`, `:draws`, `:frame`, `:result`, `:step`) or `:groups` for the group, absorb and coordinate entries'. Only
 # that kind's are made, since some are as large as the window or the chains' store.
-function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol)
+function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol, numbers::Integer)
     kind in (:start, :carried, :draws, :scaled_draws, :frame, :result, :step, :groups) || throw(ArgumentError("no entry $kind"))
     v = zeros(d)
     tapes(k, depth) = (zeros(d, k), fill(false, depth, k), zeros((1 << depth) - 1, k), zeros(depth, k))
     seg(k) = (zeros(d, k), zeros(d, k), zeros(k), zeros(k), zeros(Int, k), zeros(Int, k), fill(false, k))
-    refitted = (zeros(L), zeros(7))
+    # the refit's control and its trace numbers (online_refit_numbers)
+    refitted = (zeros(L), zeros(numbers))
     nC, bC, bn = n * C, fill(false, C), fill(false, n * C)
     frame(k) = (zeros(k, d), zeros(k), zeros(k, d))
-    start() = merge(online_state_exemplar(d, C, J, p, N, F, L, K), online_reports_exemplar(d, B),
+    start() = merge(online_state_exemplar(d, C, J, p, N, F, L, K), online_reports_exemplar(d, B, numbers),
                     (; starts = zeros(d, C), C = 0, dim = 0, fc, x0c = v, at = (0.0, v), chains_checked = 0,
                        initial = (v, v, 0)))
     kind === :start && return start()
@@ -375,7 +377,7 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol)
     if kind in (:draws, :scaled_draws)
         fit = (; D = zeros(d, N), GD = zeros(d, N), logw = zeros(N), ndraws = 0, w = zeros(N),
                  used = 0, X0 = zeros(d, C), control = zeros(L), numbers = zeros(7), previous = fc,
-                 DX = zeros(N, d), DG = zeros(N, d), fit = refitted)
+                 DX = zeros(N, d), DG = zeros(N, d), DC = zeros(N), fit = refitted)
         kind === :draws && return fit
         valid = fill(false, d)
         return merge(fit, (; dim = d, inverse_mass = v, frame_sd = v, metric_valid = valid, metric_usable = 0,
@@ -406,10 +408,10 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol)
         new_G = v, SPT = zeros(n, d), SGT = zeros(n, d), mapped = (zeros(n, d), zeros(n, d), zeros(n)),
         RX = zeros(n, d), RGX = zeros(n, d), RLP = zeros(n), first_row = 0, new_X = v, new_GX = v, new_LP = 0.0,
         new_lp_now = 0.0, edge = 0.0, t_now = 0.0,
-        pushed = (zeros(N, d), zeros(N, d), zeros(N), zeros(N), 0, 0, bn), use = bn, evidence = true,
+        pushed = (zeros(N, d), zeros(N, d), zeros(N), zeros(N), 0, 0, bn, zeros(N)), row_chains = zeros(nC), use = bn, evidence = true,
         book = (0.0, bC, bC, false, 0.0, zeros(N), zeros(C)), arrived = bC, inside = bC, most = false, first_in = 0.0,
         w = zeros(N), next_log_step = zeros(C), watched = bn, learn_edge = 0.0,
-        row = zeros(length(ONLINE_TRACE_FIELDS)), taken = false, scored = false, train_w = zeros(N), refit_now = false,
+        row = zeros(online_trace_length(numbers)), taken = false, scored = false, train_w = zeros(N), refit_now = false,
         found_anew = false, new_effect = 0.0, new_population = 0.0, previous = fc, fit = refitted,
         new_control = zeros(L), nfc = fc, XT = zeros(C, d),
         GXT = zeros(C, d), into = frame(C), fresh = frame(nC), losses_new = (0.0, 0.0), again = bC, searched = 0,
@@ -432,7 +434,7 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol)
         new_kept_div = false, new_kept = 0, kd_add = (zeros(Int, C), 0), new_step = 0.0, warm_over = false, at_batch = false,
         one_R = zeros(1, d), one_G = zeros(1, d), one_F = zeros(1), mapped_one = (zeros(1, d), zeros(1, d), zeros(1)),
         one_X = zeros(1, d), one_GX = zeros(1, d), one_LP = zeros(1), kstamp = 0.0,
-        kpushed = (zeros(N, d), zeros(N, d), zeros(N), zeros(N), 0, 0),
+        kpushed = (zeros(N, d), zeros(N, d), zeros(N), zeros(N), 0, 0, zeros(N)),
         firsts = (0, 0.0), which = (bC, 0, 0.0), ffc = fc, RT = zeros(C, d), fpoints = zeros(C, d), kw = zeros(N),
         kprev = fc, kfit = refitted, knew = zeros(L), knfc = fc, FXT = zeros(C, d), ktaken = false, everyone = bC,
         # the store and the look (online_ess.jl)
@@ -473,8 +475,11 @@ function layout_only_target(model::NamedTuple)
     Target(model.names, model.effects, model.form, uncalled, uncalled, uncalled;
            coupled = get(model, :coupled, falses(length(model.effects))),
            centres = PreWarmupHMC.centre_width(model) == 0 ? nothing :
-               (; width = PreWarmupHMC.centre_width(model), levels = model_chart_levels(model), values! = uncalled,
-                  pullback! = uncalled))
+               (; width = PreWarmupHMC.centre_width(model), declared = PreWarmupHMC.centre_declared(model),
+                  maximum = PreWarmupHMC.centre_maximum(model), candidates = PreWarmupHMC.centre_candidate_names(model),
+                  cells = PreWarmupHMC.centre_cells(model),
+                  sites = PreWarmupHMC.centre_sites(model), counts = PreWarmupHMC.centre_counts(model),
+                  levels = model_chart_levels(model), values! = uncalled, pullback! = uncalled))
 end
 
 # The positions of each level's effects (`centre_levels`) under the model's exemplar data: one level of every effect
@@ -545,14 +550,14 @@ function PreWarmupHMC.online_entries(@nospecialize(t::Target); chains::Integer,
     plan = (; d, C, J, p, N, F, L, K, buffer, n_seg = Int(settings.segment), max_depth = Int(max_depth),
             rounds_per_batch = Int(settings.rounds_per_batch), levels = Int(settings.levels),
             ess = Float64(settings.ess), effects, shared, form, default_control, min_rows = sized.min_rows, fc, data,
-            prepare, groups)
+            prepare, groups, numbers = online_refit_numbers(t, family))
     OnlineEntries(bindings, inputs, C, N, entry_inputs, entry_inputs_prepared, entry_inputs_bindings, plan,
                   Dict{Tuple{Symbol,Symbol},Any}(), ReentrantLock())
 end
 
 # The exemplars of the values one entry computes (`entry_hints`), for the entries' sizes: made for its compilation and
 # dropped after it, since a compiled entry keeps its own examples.
-plan_hints(q, kind) = entry_hints(q.d, q.C, q.J, q.p, q.N, q.F, q.L, q.n_seg, q.max_depth, q.buffer, q.K, q.fc, kind)
+plan_hints(q, kind) = entry_hints(q.d, q.C, q.J, q.p, q.N, q.F, q.L, q.n_seg, q.max_depth, q.buffer, q.K, q.fc, kind, q.numbers)
 
 # The state of the right shapes, in the order of `ONLINE_STATE`, without running the cold start: what the step and group
 # entries are compiled for. The cold start returns a state of exactly this layout.
@@ -564,10 +569,10 @@ function build_entry_part(E::OnlineEntries, kind::Symbol, ::Val{:inputs})
     q = getfield(E, :plan)
     (; d, C, N, L, K, F, buffer, effects, shared, form, default_control, data) = q
     kind === :start ? (; X0 = zeros(d, C), rows = N, default_control, effects, shared, form, flat_segments = F,
-                        trace_length = length(ONLINE_TRACE_FIELDS), buffer, capacity = K, data) :
+                        trace_length = online_trace_length(q.numbers), buffer, capacity = K, data) :
     kind === :carried ? (; X0 = zeros(d, C), control = zeros(L), log_step = zeros(C), saved_mass = ones(d),
                           saved_valid = fill(false, d), rows = N, default_control,
-                          effects, shared, form, flat_segments = F, trace_length = length(ONLINE_TRACE_FIELDS), buffer,
+                          effects, shared, form, flat_segments = F, trace_length = online_trace_length(q.numbers), buffer,
                           capacity = K, data) :
     kind in (:draws, :scaled_draws) ? (; D = zeros(d, N), GD = zeros(d, N), logw = zeros(N), ndraws = N, chains = C, default_control,
                         effects, shared, form, q.min_rows, levels = q.levels, data) :
@@ -576,7 +581,7 @@ function build_entry_part(E::OnlineEntries, kind::Symbol, ::Val{:inputs})
     kind === :result ? (; X = zeros(d, N), lw = fill(-Inf, N), lpc = zeros(N), ncarried = 0, ess_c = 0.0,
                          KS = zeros(d, K * C), kstride = 1, counted = fill(false, C), cut = 0, ess_f = 0.0) :
     kind === :step ? merge((; seeds = collect(Int64, 1:C)), getfield(E, :inputs), plan_state(q),
-                           online_reports_exemplar(d, buffer)) :
+                           online_reports_exemplar(d, buffer, q.numbers)) :
     throw(ArgumentError("no entry $kind"))
 end
 
@@ -650,7 +655,7 @@ end
 # empty reports, the numbers the cold start returns in them, made without it.
 function build_entry_part(E::OnlineEntries, kind::Symbol, ::Val{:value})
     q = getfield(E, :plan)
-    kind === :reports0 && return online_reports_exemplar(q.d, q.buffer)
+    kind === :reports0 && return online_reports_exemplar(q.d, q.buffer, q.numbers)
     if kind === :state0
         q.prepare || return plan_state(q)
         return outputs_of(transition!(entry_part(E, :start, :prepared); X0 = zeros(q.d, q.C), q.data), ONLINE_STATE)

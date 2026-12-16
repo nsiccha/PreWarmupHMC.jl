@@ -50,7 +50,7 @@
 #                                                (1 + max |x|)); it must give false, never fail, on any control of the
 #                                                right length
 #   model_points(RR, fc) -> X                    frame positions to model points
-#   refit(X, GX, w, levels, fc) -> (control, numbers)
+#   refit(X, GX, w, chains, levels, fc) -> (control, numbers)
 #                                                the chart refitted on rows X, GX with weights w, from the chart of
 #                                                `fc` (whose numbers an unfit part keeps): its control (flag 1), and
 #                                                seven numbers for the trace: the largest and the median loss over the
@@ -59,7 +59,10 @@
 #                                                and the smallest and largest of the family's spread per effect
 #                                                (`rho` for the effects chart). `levels` is `settings.levels`, an input
 #                                                of the entries like every other setting: the effects chart's zooms of
-#                                                its search for each `rho`; a family without such a search ignores it
+#                                                its search for each `rho`; a family without such a search ignores it.
+#                                                `chains` gives each row's chain (1 to the chains, 0 for none): the
+#                                                few chart picks a cell's centre candidates on chains held out of the
+#                                                fit; a family that picks nothing ignores it
 #
 # What a family's bindings need besides their arguments and the settings is theirs to hold: the effects chart's refit
 # holds its grid and full step (natively compiled into the prepared method, as kernels the @traceable constants of
@@ -124,8 +127,8 @@ end
 struct NativeRefit <: Function
     state::Any
 end
-(b::NativeRefit)(X, GX, w, levels, fc)::Tuple{Vector{Float64},Vector{Float64}} =
-    _native_refit(b.state, X, GX, w, levels, fc)
+(b::NativeRefit)(X, GX, w, chains, levels, fc)::Tuple{Vector{Float64},Vector{Float64}} =
+    _native_refit(b.state, X, GX, w, chains, levels, fc)
 
 # ---------------------------------------------------------------- piece B's chart: per effect (src/online/chart.jl)
 
@@ -152,6 +155,9 @@ end
     (online_identity_control(1 + 2 * J + J * p + p, p), 32)
 end
 online_chart_rule(::EffectChartFamily) = (online_effect_sizes, ())
+# How many numbers a family's refit gives the trace (`online_trace_refit`) for a target: the seven every family gives,
+# unless its refit reports more.
+online_refit_numbers(t::Target, ::ChartFamily) = 7
 online_frame_function(@nospecialize(t::Target), ::EffectChartFamily) = NativeFrameFunction(NativeEffectFrame(t))
 
 # The effects chart's record: its numbers from `control`, where the effects and the shared values are, and the runtime
@@ -252,7 +258,7 @@ function _effect_refit_prepared(state::EffectChartRefit, n::Int)
     end
 end
 
-function _native_refit(state::EffectChartRefit, X, GX, w, levels, fc)
+function _native_refit(state::EffectChartRefit, X, GX, w, chains, levels, fc)
     c = online_chart_unpack(fc.control, state.J, state.p)
     read = online_weighted_rows(w)
     nt = get(task_local_storage(), :prewarmuphmc_refit_tasks, state.default_tasks)
@@ -385,7 +391,8 @@ function online_closed_chart_bindings(t::Target, family::EffectChartFamily, mode
     prior_binding = (; prior_rows = model.prior_rows)
     M = maps.methods
     constants = (:grid => online_effect_grid, :lambda_bam => online_effect_full_step)
-    refit = chart_closed(methods.refit, row_bindings, (:X, :GX, :w, :levels), REFIT_OUTPUTS; record = online_effect_record,
+    refit = chart_closed(methods.refit, row_bindings, (:X, :GX, :w, :chains, :levels), REFIT_OUTPUTS;
+                         record = online_effect_record, ignore = (:chains,),
                          rename = (; od = :cd, obeta = :cbeta, orho = :crho, om = :cm, oL = :cL),
                          after = map(c -> c.first => nameof(c.second), constants),
                           finish = (:out_control => :(online_chart_pack(fc.control, res.nd, res.nbeta, res.nrho, res.nm, res.nL)),

@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.1.39
+
+- **Coupled cells now learn nonlinear centres from the model by default.**
+  For a cell with `coupled = true`, the few-directions chart considers each scalar or cell-length vector
+  that reads only shared coordinates, data and effects of earlier levels. Values reading only uncoupled
+  effects can put those cells first. The chart also considers the log of each proven positive value.
+  At each refit the chart trains on odd chains and scores on even chains, then swaps the groups.
+  It adds the candidate that most reduces the cell's held-out centre loss, stopping when none
+  reduces it by at least 1%.
+- **Requires ReactiveKernelsPPL 0.1.406 and ReactiveKernels 0.1.681 or later** for the list of model
+  values and for reverse differentiation of many scalar and vector outputs together.
+- **Control the pool with `centre_candidates`** on each cell. The default `:model` uses the model's values.
+  A tuple such as `(:curve, :rate)` restricts the pool to those names. Use `:none` to restore the previous
+  centre. The chart always retains declared `centre_features`. They count first toward the per-cell budget
+  set by `FewChartFamily(directions; centre_slots = 8)`. The first chart needs two extra rows per available
+  slot in the cell with the most available features, even when the candidate pool is much larger.
+  An explicit `EffectChartFamily()` continues to work for cells with no declared features.
+- When directions span all the effects in a level, its fit now leaves the residual diagonal zero.
+  This prevents roundoff from magnifying the centre coefficients of small cells.
+- **Read the selected names** with `PreWarmupHMC.centre_picks(t, report)` after `online_step`. This reports
+  the proposal even when rejected. Pass the control instead of the report to see the candidates used by
+  the active chart. Use the same target or model record throughout the run.
+- **Regenerate emitted entries and start new runs after upgrading.** The learning window stores the chain
+  of each draw in `WC`, and the trace appends candidate indices after its usual scalar fields. A chart
+  family's refit now takes `refit(X, GX, w, chains, levels, fc)`. For carried draws without chain identifiers,
+  the initial refit uses the first and second halves of the positive-weight rows as its folds.
+
 ## 0.1.38
 
 - The optional chart sampler now requires WarmupHMC 0.3.45 or later. Its error message explains whether an omitted

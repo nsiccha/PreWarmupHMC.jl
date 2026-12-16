@@ -24,3 +24,17 @@ const LEVEL_CENTRE_MODEL = @rkppl begin
     v .~ Normal.(b .+ lift_b, 0.5)
     y .~ Normal.(z .+ lift_z, 0.3)
 end
+
+# A coupled cell whose centre moves with one nonlinear model value, `bend`, offered among others that it does not.
+const CANDIDATE_MODEL = @rkppl begin
+    alpha ~ Normal(0, 1)
+    beta ~ Normal(0, 1)
+    z[axes(y, 1)] .~ Normal.(0, 1)
+    bend = exp(alpha) * beta
+    square = alpha * alpha
+    swing = exp(beta)
+    cross = alpha * beta
+    prediction = z .+ bend
+    y .~ Normal.(prediction, noise)
+    forbidden = sum(z .* z)
+end

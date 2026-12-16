@@ -1018,7 +1018,7 @@ version = "0.2.4"
 deps = ["ADTypes", "DifferentiationInterface", "Enzyme", "LineSearches", "LinearAlgebra", "PrecompileTools", "Preferences", "ReactiveKernels", "ReactiveKernelsPPL", "Statistics"]
 path = "../.."
 uuid = "43c545f7-d0b4-41fe-bd80-6887ff200c43"
-version = "0.1.38"
+version = "0.1.39"
 weakdeps = ["ReactiveKernelMethods", "Treebars", "WarmupHMC"]
 
     [deps.PreWarmupHMC.extensions]
@@ -1137,12 +1137,12 @@ version = "0.1.57"
     WarmupHMC = "60658175-6863-4866-a322-ab51a11c0cfe"
 
 [[deps.ReactiveKernels]]
-deps = ["DiffRules", "DifferentiationInterface", "EnzymeCore", "InteractiveUtils", "InverseFunctions", "LinearAlgebra", "LogExpFunctions", "OutputSignatures", "PrecompileTools", "Preferences", "Profile", "Random", "Random123", "RuntimeGeneratedFunctions", "SHA", "SLEEFPirates"]
-git-tree-sha1 = "dd37e38b4ec0315f7a31b6a24ca0a85b2494acf7"
-repo-rev = "1135db393e8c9dc08f30c65b54ef3e1bd24a24a1"
+deps = ["DiffRules", "DifferentiationInterface", "EnzymeCore", "InteractiveUtils", "InverseFunctions", "LinearAlgebra", "LogExpFunctions", "OutputSignatures", "PrecompileTools", "Preferences", "Profile", "Random", "Random123", "RuntimeGeneratedFunctions", "SHA", "SLEEFPirates", "Treebars"]
+git-tree-sha1 = "0a9d0f1e19d2e825e35cc3d1ebc43a37d1733da7"
+repo-rev = "2cf6302bb4800c982d55b77cbda565ad94fdaede"
 repo-url = "https://github.com/nsiccha/ReactiveKernels.jl.git"
 uuid = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
-version = "0.1.665"
+version = "0.1.681"
 
     [deps.ReactiveKernels.extensions]
     ReactiveKernelsAbstractFFTsExt = "AbstractFFTs"
@@ -1172,20 +1172,20 @@ version = "0.1.665"
 
 [[deps.ReactiveKernelsDistributionKernels]]
 deps = ["LinearAlgebra", "LogExpFunctions", "ReactiveKernels", "SpecialFunctions"]
-git-tree-sha1 = "d22ea48bcd118552ad9184ff065b358b25557d43"
-repo-rev = "1135db393e8c9dc08f30c65b54ef3e1bd24a24a1"
+git-tree-sha1 = "679678e3c45ce5fc4962e88ecf5c8ce1d9335fa1"
+repo-rev = "2cf6302bb4800c982d55b77cbda565ad94fdaede"
 repo-subdir = "packages/ReactiveKernelsDistributionKernels"
 repo-url = "https://github.com/nsiccha/ReactiveKernels.jl.git"
 uuid = "4b169cd9-fc12-43fd-ba39-43e54ed8db7a"
-version = "0.1.28"
+version = "0.1.31"
 
 [[deps.ReactiveKernelsPPL]]
 deps = ["Compat", "DataAPI", "LinearAlgebra", "LogExpFunctions", "MutatingFunctions", "PrecompileTools", "ReactiveKernels", "ReactiveKernelsDistributionKernels", "Serialization", "SparseArrays", "SpecialFunctions", "Statistics"]
-git-tree-sha1 = "0d7416ed89f97780d1c93bb8358e6c522e0ab7c5"
-repo-rev = "f74e2c0910e9fe8975e97e04ca9168345bcbd81b"
+git-tree-sha1 = "fca1738971533253f95dcb6a60d348f3791a3487"
+repo-rev = "931f8a1b663ef8177a629f22a557dc673406c8a4"
 repo-url = "https://github.com/nsiccha/ReactiveKernelsPPL.jl.git"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
-version = "0.1.397"
+version = "0.1.406"
 
     [deps.ReactiveKernelsPPL.extensions]
     ReactiveKernelsPPLCategoricalArraysExt = "CategoricalArrays"
@@ -1726,11 +1726,11 @@ version = "0.1.17"
 
 [[deps.Treebars]]
 deps = ["Dates", "JSON", "OrderedCollections", "PrecompileTools"]
-git-tree-sha1 = "953be67fb521b8c707e3fb354e684f921651aea7"
-repo-rev = "1e52b7845eb8033697e6a3884210ceba47ddc5c2"
+git-tree-sha1 = "dc8fcb3ec130b6d90c196e4ec12bc6150f30af07"
+repo-rev = "36a242687ea8c7634c3d89431e7c5b2aba017191"
 repo-url = "https://github.com/nsiccha/Treebars.jl.git"
 uuid = "e1e568c4-3a56-40a4-95fa-9b9c6c16fccb"
-version = "0.1.12"
+version = "0.1.14"
 
     [deps.Treebars.extensions]
     HTMXObjectsExt = ["HTMXObjects", "HTTP"]

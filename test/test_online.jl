@@ -927,6 +927,8 @@ end
             # log density and gradient are the model's there
             newest = s.wnext == 0 ? size(s.WX, 1) : s.wnext
             @test s.WX[newest, :] == pushes[end][2][:, end]
+            @test s.WC[newest] == Float64(pushes[end][3][end])
+            @test all(b -> 1.0 <= s.WC[b] <= 4.0 && s.WC[b] == floor(s.WC[b]), 1:s.wfilled)
             @test all(1:s.wfilled) do b
                 g_b = zeros(length(t.names))
                 lp_b = t.density(g_b, s.WX[b, :])
@@ -1045,7 +1047,9 @@ end
             GDk = zeros(d, N)
             foreach(i -> t.density(view(GDk, :, i), Dk[:, i]), 1:N)
             prev = record(E.inputs.default_control)
-            refit(X, G, w) = Base.invokelatest(E.bindings.refit, X, G, w, E.inputs.levels, prev)
+            # the draws' rows as two chains, halves of the weighted draws (online_draws_chains), as the entry passes
+            refit(X, G, w) = Base.invokelatest(E.bindings.refit, X, G, w, ext.online_draws_chains(w), E.inputs.levels,
+                                               prev)
             padded_rows(A) = vcat(A, zeros(rows - size(A, 1), size(A, 2)))
             padded(v) = vcat(v, zeros(rows - length(v)))
             fitk = Base.invokelatest(P_ONLINE.draws_chart, E, Dk, GDk)

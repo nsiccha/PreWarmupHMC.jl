@@ -438,8 +438,8 @@ with finite log density, position and gradient. Until the full chart has enough 
 barrier with at least two usable rows refits the metric from the weighted window and searches each chain's
 step size again. `state.uncharted_rows` records how many rows the last diagonal fit used.
 The full chart needs 32 training rows for [`EffectChartFamily`](@ref) or `2 (1 + F + K)` for
-[`FewChartFamily`](@ref), with F centre features and K directions per level. On small samples a ridge shrinks the slopes
-on shared values, and the shared Gaussian fit shrinks its input covariances toward their diagonals. The chart
+[`FewChartFamily`](@ref), with K directions per level and F the most feature slots any cell can read.
+On small samples a ridge shrinks the slopes on shared values, and the shared Gaussian fit shrinks its input covariances toward their diagonals. The chart
 replaces the metric only if its loss on the newest segment is no larger. The winner's loss informs learning.
 Search and NUTS both use `state.uncharted_var` while `state.control[1] == 0`. In a chart they use
 `state.inverse_mass`, all ones for a learned chart or the fixed diagonal for a scaled saved chart.
@@ -572,7 +572,7 @@ function online_entry_inputs end
     online_rkppl_model(built, plan; cells, noise_log_scale = nothing, backend = AutoEnzyme()) -> NamedTuple
 
 Build a closed runtime-data model record directly from a `ReactiveKernelsPPL` `(built, plan)` pair
-and cell specification `cells` (as [`Target`](@ref)'s, including `coupled` and `centre_features`), suitable for
+and cell specification `cells` (as [`Target`](@ref)'s, including `coupled`, `centre_features` and `centre_candidates`), suitable for
 [`online_closed_bindings`](@ref) and [`online_entries`](@ref). `coupled` says, per effect, whether its cell is coupled;
 it picks the entries' default chart family ([`default_family`](@ref)).
 
@@ -584,6 +584,9 @@ Where a feature reads another cell's effects the chart comes in levels ([`PreWar
 record then also holds `centre_levels`, their number, and `chart_levels`, a pure kernel `data -> levels` giving each
 level's effects (positions among `effects`, a vector a level) under the runtime data. Structural validation rejects a
 feature that reads its own cell's effects and features whose cells read each other in a cycle.
+When the pool is nonempty,
+`centre_candidates` lists the candidate names and `candidate_cells` supplies the cell indices and declared counts
+at runtime. Pass the record to [`centre_picks`](@ref) to decode a refit report or the active control.
 
 The runtime `data` record matches `ReactiveKernelsPPL`'s C++ boundary (raw caller-named data followed by `:data`
 derived values); neither dataset values nor runtime cell lengths are baked into the emitted C++/WASM source.

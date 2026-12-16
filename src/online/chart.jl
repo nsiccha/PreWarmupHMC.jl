@@ -57,7 +57,7 @@ for the shared values. Its control is `[flag; chart_vector(chart)]` ([`online_co
 struct EffectChartFamily <: ChartFamily end
 
 """
-    FewChartFamily(directions = 8)
+    FewChartFamily(directions = 8; centre_slots = 8)
 
 The family of the few-directions chart: the effects' curvature
 `diag(dl) + UF UF'` with `directions` columns in `UF` (at most the number of effects), their location `e + B theta` in
@@ -78,6 +78,14 @@ block of `UF`'s columns: `UF` has `levels` times `min(directions, J)` columns, t
 features carry each level's effects into the centres of the levels after it, so no direction couples two levels and
 no matrix of every effect against every other is formed. From frame to model a point then takes one pass a level.
 
+A cell's `centre_candidates` take feature slots after the declared features, one a candidate. At each refit the chart
+picks, per cell, the candidates its centre reads, at most `centre_slots` slots a cell with the declared ones counted
+first ([`Target`](@ref)); the other candidates' coefficients are 0. A new pick is runtime data in the control, so it
+needs no new compilation. The first refit needs `2 (1 + F + K)` training rows for K directions per level. F is the
+largest number of slots a cell can read, capped at `centre_slots` unless more features are declared. The fit
+regularizes shared slopes until it has two additional rows per shared value. A candidate needs enough rows
+in both folds to score its contribution after fitting the shared values and declared terms.
+
 The default for a target with a coupled cell ([`default_family`](@ref)), and only there. Where each effect has its
 own data it is not better than [`EffectChartFamily`](@ref): on pilots (16 chains from prior draws, 8 December 2026)
 it took 148 gradients per effective draw with 8 directions, against 63 for the effects chart; with 4 directions one
@@ -87,12 +95,23 @@ struct FewChartFamily <: ChartFamily
     directions::Int
     centre_width::Int
     levels::Int
+    centre_slots::Int
+    centre_read::Int        # the most feature slots a cell's centre reads: the declared ones and up to the slots' cap
 end
-FewChartFamily(directions::Integer = 8) = FewChartFamily(Int(directions), 0, 1)
-FewChartFamily(directions::Integer, centre_width::Integer) = FewChartFamily(Int(directions), Int(centre_width), 1)
-configured_family(t, family::FewChartFamily) =
-    FewChartFamily(family.directions, centre_width(t), centre_level_count(t))
-configured_family(t, family::ChartFamily) = centre_width(t) == 0 ? family :
+function FewChartFamily(directions::Integer = 8; centre_slots::Integer = 8)
+    centre_slots >= 0 || throw(ArgumentError("centre_slots must be nonnegative"))
+    FewChartFamily(Int(directions), 0, 1, Int(centre_slots), 0)
+end
+FewChartFamily(directions::Integer, centre_width::Integer, levels::Integer = 1) =
+    FewChartFamily(Int(directions), Int(centre_width), Int(levels), 8, Int(centre_width))
+centre_read(t, slots) = max(centre_declared(t), min(centre_maximum(t), slots))
+function configured_family(t, family::FewChartFamily)
+    FewChartFamily(family.directions, centre_width(t), centre_level_count(t), family.centre_slots,
+                   centre_read(t, family.centre_slots))
+end
+# Only the few-directions chart picks candidates. An explicit choice of
+# another chart remains available unless the cell requires declared features.
+configured_family(t, family::ChartFamily) = centre_declared(t) == 0 ? family :
     throw(ArgumentError("centre features require FewChartFamily"))
 
 """
@@ -102,7 +121,8 @@ configured_family(t, family::ChartFamily) = centre_width(t) == 0 ? family :
 The chart family the resumable entries learn when none is passed: [`FewChartFamily`](@ref)`()` (8 directions, at
 most the number of effects) when a cell is coupled (`coupled = true` in [`Target`](@ref)'s `cells`), the per-effect
 [`EffectChartFamily`](@ref)`()` otherwise. For a model record (as from `online_rkppl_model`), its `coupled`; a
-record without one has no coupled cell.
+record without one has no coupled cell. A chart with declared features or several levels includes their layout.
+The entry builders configure the feature width and first-refit size for both explicit and default families.
 
 Why: the per-effect chart takes each effect's scale from gradients, so its scale is the effect's spread with every
 other coordinate held fixed. Where the data hold the effects only in combination (a Gaussian process's coefficients),
@@ -116,8 +136,12 @@ faster on gp_pois_regr and did not end on EpiNow2, which is why a coupled cell a
 ([`default_settings`](@ref)). On hierarchical models whose effects each have their own data the per-effect chart was
 nearly round itself, 1.0 to 1.1.
 """
-default_family(t::Target) = configured_family(t, default_family(t.coupled))
-default_family(model::NamedTuple) = configured_family(model, default_family(get(model, :coupled, Bool[])))
+default_family(t::Target) = default_family(t, t.coupled)
+default_family(model::NamedTuple) = default_family(model, get(model, :coupled, Bool[]))
+function default_family(t, coupled)
+    family = default_family(coupled)
+    centre_declared(t) > 0 || centre_level_count(t) > 1 ? configured_family(t, family) : family
+end
 default_family(coupled::AbstractVector{Bool}) = any(coupled) ? FewChartFamily() : EffectChartFamily()
 
 """
@@ -136,7 +160,8 @@ scale the data-pinned combinations narrow, and those steps diverge. On an EpiNow
 emitted modules of the entries), the few-directions chart at 0.8 had not ended after 10.2M gradients, with 13.3% of
 its kept draws divergent, against 0.54M and 7.6% for the per-effect chart. At 0.95 it ended in 0.33M gradients with
 0.17% divergent, against 1.16M and 0.07%. On gp_pois_regr (10 seeds), at 0.95 it ended in a median 0.28M gradients,
-against 0.46M, and no run of either chart diverged.
+against 0.46M. All runs finished. Of the kept draws, 4 of 45,632 diverged with the few-directions chart and 2 of
+24,821 with the per-effect chart.
 """
 default_settings(t::Target; settings...) = default_settings(t.coupled; settings...)
 default_settings(model::NamedTuple; settings...) = default_settings(get(model, :coupled, Bool[]); settings...)

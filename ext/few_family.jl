@@ -30,15 +30,21 @@ end
 @kernel few_empty_feature_pullback_rows(X, C, data) = begin
     out = zeros(size(X, 1), size(X, 2))
 end
+@kernel few_empty_candidate_cells(X, data) = begin
+    out = zeros(0)
+end
 
 function few_feature_kernels(t, model, has_data)
-    roles = (:features, :feature_rows, :feature_pullback, :feature_pullback_rows)
-    have = ((:q, :data), (:X, :data), (:q, :C, :data), (:X, :C, :data))
-    defaults = (few_empty_features, few_empty_feature_rows, few_empty_feature_pullback, few_empty_feature_pullback_rows)
+    roles = (:features, :feature_rows, :feature_pullback, :feature_pullback_rows, :candidate_cells)
+    have = ((:q, :data), (:X, :data), (:q, :C, :data), (:X, :C, :data), (:X, :data))
+    defaults = (few_empty_features, few_empty_feature_rows, few_empty_feature_pullback, few_empty_feature_pullback_rows,
+                few_empty_candidate_cells)
     if PreWarmupHMC.centre_width(t) > 0
-        all(r -> hasproperty(model, r), roles) || throw(ArgumentError(
+        all(r -> hasproperty(model, r), roles[1:4]) || throw(ArgumentError(
             "a model with centre features must provide their value and pullback kernels"))
     end
+    isempty(PreWarmupHMC.centre_candidate_names(t)) || hasproperty(model, :candidate_cells) || throw(ArgumentError(
+        "a model with centre candidates must provide `candidate_cells`, each effect's cell under its data"))
     kernels = NamedTuple{roles}(Tuple(hasproperty(model, role) ?
         adapt_data_kernel(getproperty(model, role), h, has_data, role) :
         PureKernel(k; have = h, want = :out) for (role, h, k) in zip(roles, have, defaults)))
@@ -188,6 +194,7 @@ end
 # binding (rather than reading a changing control value as an array size)
 # lets JAX retain fixed shapes through every chart update.
 const FEW_RECORDS = Dict{Int,Any}()
+
 function few_record_for_width(F)
     F == 0 && return few_record
     get!(FEW_RECORDS, F) do
@@ -245,6 +252,18 @@ end
     out[3] = online_nan(0.0)
     out[6] = online_minimum(ec)
     out[7] = online_maximum(ec)
+    out
+end
+# Candidate refits append the selected indices, grouped by cell in selection order.
+@traceable function few_refit_trace_picks(ec, picks)
+    base = few_refit_trace(ec)
+    out = zeros(7 + length(picks))
+    for i in 1:7
+        out[i] = base[i]
+    end
+    for i in 1:length(picks)
+        out[7 + i] = picks[i]
+    end
     out
 end
 
@@ -544,7 +563,8 @@ end
 # Each of L levels has Kb columns in UF. Each effect uses only its own level's block.
 # Fit at twice the intercept, feature and direction count, regularizing the shared slopes
 # until there are also two rows per shared value.
-@traceable function few_chart_level_sizes(J, p, directions, F, L)
+# F stores the pool in the control. Fr counts the slots a single cell can use.
+@traceable function few_chart_level_sizes(J, p, directions, F, Fr, L)
     Kb = min(directions, J)
     K = L * Kb
     H = F == 0 ? 0 : 2
@@ -553,15 +573,60 @@ end
         control[2] = -1.0
         control[3] = 1.0 * F
     end
-    (control, 2 * (1 + F + Kb))
+    (control, 2 * (1 + Fr + Kb))
 end
-@traceable few_chart_feature_sizes(J, p, directions, F) = few_chart_level_sizes(J, p, directions, F, 1)
-@traceable few_chart_sizes(J, p, directions) = few_chart_feature_sizes(J, p, directions, 0)
+@traceable few_chart_feature_sizes(J, p, directions, F, Fr) = few_chart_level_sizes(J, p, directions, F, Fr, 1)
+@traceable few_chart_sizes(J, p, directions) = few_chart_feature_sizes(J, p, directions, 0, 0)
 online_chart_rule(family::FewChartFamily) = family.levels == 1 ?
-    (few_chart_feature_sizes, (family.directions, family.centre_width)) :
-    (few_chart_level_sizes, (family.directions, family.centre_width, family.levels))
+    (few_chart_feature_sizes, (family.directions, family.centre_width, family.centre_read)) :
+    (few_chart_level_sizes, (family.directions, family.centre_width, family.centre_read, family.levels))
+online_refit_numbers(t::Target, family::FewChartFamily) =
+    7 + length(PreWarmupHMC.centre_sites(t)) * min(family.centre_slots, length(PreWarmupHMC.centre_candidate_names(t)))
+
+function PreWarmupHMC.centre_picks(t, report::NamedTuple)
+    trace = report.trace
+    sites = PreWarmupHMC.centre_sites(t)
+    names = PreWarmupHMC.centre_candidate_names(t)
+    fixed = length(ONLINE_TRACE_FIELDS)
+    length(trace) == fixed && return (;)
+    n = length(sites)
+    n > 0 && length(trace) > fixed && (length(trace) - fixed) % n == 0 ||
+        throw(DimensionMismatch("trace does not match the target's centre candidates"))
+    isnan(trace[fixed + 1]) && return nothing
+    cap = div(length(trace) - fixed, n)
+    offered = Set(PreWarmupHMC.centre_cells(t))
+    function selected(c)
+        idx = view(trace, fixed + (c - 1) * cap + 1:fixed + c * cap)
+        Tuple(names[Int(k)] for k in idx if k != 0)
+    end
+    (; (sites[c] => selected(c) for c in eachindex(sites) if c in offered)...)
+end
 
 few_chart_of(control, J, K, p) = FewChart(few_control_unpack(control, J, K, p)...)
+
+PreWarmupHMC.centre_picks(model::NamedTuple, control::AbstractVector) =
+    PreWarmupHMC.centre_picks(layout_only_target(model), control)
+function PreWarmupHMC.centre_picks(t::Target, control::AbstractVector)
+    J, p = length(t.effects), length(t.shared)
+    names = PreWarmupHMC.centre_candidate_names(t)
+    declared = PreWarmupHMC.centre_declared(t)
+    cells = PreWarmupHMC.centre_cells(t)
+    sites = PreWarmupHMC.centre_sites(t)
+    length(control) == few_control_length(J, few_directions_of(control, J, p), p, PreWarmupHMC.centre_width(t)) ||
+        throw(ArgumentError("the control does not hold a few-directions chart of this target's feature layout"))
+    DF = few_control_unpack(control, J, few_directions_of(control, J, p), p)[7]
+    picked = [BitSet() for _ in sites]
+    offered = BitSet()
+    for j in 1:J
+        c = Int(cells[j])
+        c == 0 && continue
+        push!(offered, c)
+        for k in eachindex(names)
+            iszero(DF[j, declared + k]) || push!(picked[c], k)
+        end
+    end
+    (; (sites[c] => Tuple(names[k] for k in picked[c]) for c in offered)...)
+end
 
 struct FewFrameState
     target::Any
@@ -659,6 +724,8 @@ function online_chart_maps(@nospecialize(t::Target), family::FewChartFamily; dat
 end
 
 struct FewChartRefit
+    target::Any
+    slots::Int
     q::Any
     rows::Int
     data::Any
@@ -672,7 +739,8 @@ function _few_refit_prepared(state::FewChartRefit)
     lock(state.guard) do
         p = state.prepared[]
         if p === nothing
-            p = prepare_with_data(few_refit_method(state.q, state.rows, state.data))
+            method = few_refit_method(state.target, state.q, state.rows, state.data, state.slots)
+            p = prepare_with_data(method)
             state.prepared[] = p
         end
         p
@@ -680,11 +748,12 @@ function _few_refit_prepared(state::FewChartRefit)
 end
 
 # `levels` is the effects chart's setting: the few chart's refit has no zoom search to read it
-function _native_refit(state::FewChartRefit, X, GX, w, levels, fc)
+function _native_refit(state::FewChartRefit, X, GX, w, chains, levels, fc)
     prepared = _few_refit_prepared(state)
-    out = state.L == 1 ? transition!(prepared; X, GX, w, omega = state.omega, data = fc.data) :
-                         transition!(prepared; X, GX, w, data = fc.data)
-    (few_control_pack_features(fc.control, out.dl, out.UF, out.e, out.B, out.m, out.Lp, out.DF), few_refit_trace(out.ec))
+    candidates = state.q.candidates
+    out = few_refit_result(prepared, state.L, candidates, X, GX, w, chains, state.omega, fc.data)
+    numbers = candidates ? few_refit_trace_picks(out.ec, out.picks) : few_refit_trace(out.ec)
+    (few_control_pack_features(fc.control, out.dl, out.UF, out.e, out.B, out.m, out.Lp, out.DF), numbers)
 end
 
 function online_chart_refit(@nospecialize(t::Target), family::FewChartFamily; rows::Integer, settings::OnlineSettings,
@@ -693,7 +762,8 @@ function online_chart_refit(@nospecialize(t::Target), family::FewChartFamily; ro
     q = few_method_inputs(t, few_family_directions(t, family))
     L = q.L
     omega = L == 1 ? few_omega(q.J, min(q.K + 8, q.J)) : nothing
-    NativeRefit(FewChartRefit(q, Int(rows), data, L, omega, Ref{Any}(nothing), ReentrantLock()))
+    NativeRefit(FewChartRefit(t, family.centre_slots, q, Int(rows), data, L, omega,
+                               Ref{Any}(nothing), ReentrantLock()))
 end
 
 # ---------------------------------------------------------------- the family as kernels
@@ -709,7 +779,7 @@ function online_closed_chart_bindings(@nospecialize(t::Target), family::FewChart
     record = few_record_for_width(nf)
     effects, shared, form = collect(Int, t.effects), collect(Int, t.shared), collect(Float64, t.form)
     native = online_bindings(t)
-    methods = few_methods(t; directions = Kb, rows, data, prepare = false)
+    methods = few_methods(t; directions = Kb, rows, data, prepare = false, slots = family.centre_slots)
     frame_bindings = (; prior = model.prior, density = model.density, pullback = model.pullback,
                        features = model.features, feature_pullback = model.feature_pullback)
     row_bindings = (; prior_rows = model.prior_rows, pullback_rows = model.pullback_rows,
@@ -717,14 +787,21 @@ function online_closed_chart_bindings(@nospecialize(t::Target), family::FewChart
     prior_binding = (; prior_rows = model.prior_rows, feature_rows = model.feature_rows)
     method(kind) = few_map_method(t, native, kind, Int(rows), K, data)
     n = min(K + 8, J)
-    # in levels the refit reads where each level's effects are, and draws each level's random matrix itself
     refit_bindings = L == 1 ? row_bindings : merge(row_bindings, (; chart_levels = model.chart_levels))
-    refit = chart_closed(methods.refit, refit_bindings, (:X, :GX, :w, :levels), FEW_REFIT_OUTPUTS; record,
-                         ignore = (:levels,), rename = (; oUF = :UF),
-                         lets = L == 1 ? (:omega => :(few_omega(length(fc.effects), $n)),) : (),
+    lets = L == 1 ? (:omega => :(few_omega(length(fc.effects), $n)),) : ()
+    if methods.candidates
+        refit_bindings = merge(refit_bindings, (; candidate_cells = model.candidate_cells))
+        lets = (lets..., :declared => PreWarmupHMC.centre_declared(t), :slots => Int(family.centre_slots),
+                :readable => PreWarmupHMC.centre_read(t, family.centre_slots))
+    end
+    outputs = methods.candidates ? FEW_CANDIDATE_OUTPUTS : FEW_REFIT_OUTPUTS
+    refit = chart_closed(methods.refit, refit_bindings, (:X, :GX, :w, :chains, :levels), outputs; record,
+                         ignore = methods.candidates ? (:levels,) : (:levels, :chains), rename = (; oUF = :UF), lets,
                          finish = (:out_control => :(few_control_pack_features(fc.control, res.dl, res.UF, res.e, res.B, res.m,
                                                                       res.Lp, res.DF)),
-                                   :out_numbers => :(few_refit_trace(res.ec))))
+                                   :out_numbers => (methods.candidates ?
+                                       :(few_refit_trace_picks(res.ec, res.picks)) :
+                                       :(few_refit_trace(res.ec)))))
     (; record = Base.invokelatest(record, online_default_control(t, family), effects, shared, form, data),
        unpack = record,
        vg_frame = closed_frame_target(methods.frame, frame_bindings),

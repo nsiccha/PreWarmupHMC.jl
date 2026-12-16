@@ -167,6 +167,30 @@ end
     few_level_put(acc, fit, idx, offset, features)
 end
 
+# Keep the global candidate indices and trace offsets when fitting a level.
+# Each cell lies in just one level, so the padded picks can be summed.
+@traceable function few_level_start_candidates(Z, T, F, KL, counts, declared, slots)
+    acc = few_level_start(Z, T, F, KL)
+    cap = min(slots, size(acc[6], 2) - declared)
+    (acc[1], acc[2], acc[3], acc[4], acc[5], acc[6], zeros(length(counts) * cap))
+end
+
+@traceable function few_level_fit_candidates_put(acc, Z, G, S, T, F, w, Kb, idx, offset, chains, cells, counts,
+                                                declared, slots, ridge)
+    n = length(idx)
+    K = min(Kb, n)
+    features = few_level_feature_columns(F, idx, size(Z, 2))
+    local_cells = zeros(n)
+    for j in 1:n
+        local_cells[j] = cells[idx[j]]
+    end
+    fit = few_effects_fit_candidates(few_level_columns(Z, idx), few_level_columns(G, idx), few_level_columns(S, idx),
+                                     T, features, w, chains, local_cells, counts, declared, slots,
+                                     few_omega(n, min(K + 8, n)), K, ridge)
+    out = few_level_put(acc, fit, idx, offset, features)
+    (out[1], out[2], out[3], out[4], out[5], out[6], acc[7] .+ fit[7])
+end
+
 # The statements of L - 1 passes from frame to model, from chart positions `Q` (rows) with the prior's `pr`: each reads
 # the features at the point the last one mapped (`Q` first) and maps every row. Returns the statements and the name of
 # the point the last pass mapped, at which the final features are read.
@@ -222,18 +246,27 @@ function few_level_frame_kernel(L)
                       :features, :feature_pullback), b)
 end
 
-function few_level_refit_kernel(L)
+function few_level_refit_kernel(L, candidates = false)
+    terms = candidates ? :readable : :(div(size(F, 2), size(packed[1], 2)))
     b = Any[:(pr = prior_rows(X, data)), :(MU = pr[1]), :(LS = pr[2]),
             :(packed = few_pack(X, GX, MU, LS, effects, shared, form)), :(T = packed[4]), :(F = feature_rows(X, data)),
             :(lv = chart_levels(data)), :(Kb = div(size(oUF, 2), $L)),
-            :(sigma = online_support(w, size(T, 2), 1.0 + div(size(F, 2), size(packed[1], 2)) + Kb)),
-            :(ridge = online_ridge(sigma)),
-            :(acc_0 = few_level_start(packed[1], T, F, size(oUF, 2)))]
+            :(sigma = online_support(w, size(T, 2), 1.0 + $terms + Kb)),
+            :(ridge = online_ridge(sigma))]
+    if candidates
+        push!(b, :(layout = candidate_cells(X, data)), :(cells = layout[1]), :(counts = layout[2]),
+              :(acc_0 = few_level_start_candidates(packed[1], T, F, size(oUF, 2), counts, declared, slots)))
+    else
+        push!(b, :(acc_0 = few_level_start(packed[1], T, F, size(oUF, 2))))
+    end
+    add = candidates ? :few_level_fit_candidates_put : :few_level_fit_put
+    extra = candidates ? (:chains, :cells, :counts, :declared, :slots) : ()
     for l in 1:L
         into = l == L ? :fit : Symbol(:acc_, l)
-        push!(b, :($into = few_level_fit_put($(Symbol(:acc_, l - 1)), packed[1], packed[2], packed[3], T, F, w, Kb,
-                                             lv[$l], $(l - 1) * Kb, ridge)))
+        push!(b, :($into = $add($(Symbol(:acc_, l - 1)), packed[1], packed[2], packed[3], T, F, w, Kb,
+                                lv[$l], $(l - 1) * Kb, $(extra...), ridge)))
     end
+    candidates && push!(b, :(picks = fit[7]))
     push!(b, :(dl = fit[1]), :(UF = fit[2]), :(e = fit[3]), :(B = fit[4]), :(ec = fit[5]), :(DF = fit[6]))
     rows(g) = :(few_rows_cotangents(X, $g, MU, LS, T, F, dl, UF, e, B, DF, effects, shared, form))
     g = :GX
@@ -247,9 +280,11 @@ function few_level_refit_kernel(L)
           :(feature_pulled = feature_pullback_rows(X, rows[5], data)),
           :(Gt = few_shared_gradient(GX, pulled .+ feature_pulled, rows[3], shared)),
           :(gauss = few_gaussian(T, Gt, w, sigma)), :(m = gauss[1]), :(Lp = gauss[2]))
+    inputs = candidates ? (:chains, :oUF, :declared, :slots, :readable) : (:oUF,)
+    bindings = candidates ? (:chart_levels, :candidate_cells) : (:chart_levels,)
     few_level_kernel(gensym(:few_refit_point_levels),
-                     (:X, :GX, :w, :oUF, :effects, :shared, :form, :data, :prior_rows, :pullback_rows, :feature_rows,
-                      :feature_pullback_rows, :chart_levels), b)
+                     (:X, :GX, :w, inputs..., :effects, :shared, :form, :data, :prior_rows, :pullback_rows,
+                      :feature_rows, :feature_pullback_rows, bindings...), b)
 end
 
 function few_level_model_rows_kernel(L)
@@ -318,6 +353,7 @@ function few_level_kernels(L::Int)
     L >= 2 || throw(ArgumentError("one level keeps the kernels of few_chart.jl and few_family.jl"))
     get!(FEW_LEVEL_KERNELS, L) do
         (; frame = few_level_frame_kernel(L), refit = few_level_refit_kernel(L),
+           refit_candidates = few_level_refit_kernel(L, true),
            model_rows = few_level_model_rows_kernel(L), frame_rows = few_level_frame_rows_kernel(L),
            model_points = few_level_model_points_kernel(L), sits = few_level_sits_kernel(L))
     end

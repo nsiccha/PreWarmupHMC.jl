@@ -102,7 +102,7 @@ using ReactiveKernelMethods, Random
     maps = ext.online_chart_maps(wide, PreWarmupHMC.EffectChartFamily(); data = (;))
     defaults = PreWarmupHMC.online_control(wide, PreWarmupHMC.Chart(wide))
     refits = Ref(0)
-    refit(X, G, w, levels, previous) = (refits[] += 1; (defaults, zeros(7)))
+    refit(X, G, w, chains, levels, previous) = (refits[] += 1; (defaults, zeros(7)))
     scorer = PreWarmupHMC.online_entries(wide; chains = 4, settings, bindings = (; maps.frame_rows, maps.sits, refit))
     W = randn(Xoshiro(23), dim, rows) .* collect(1:dim)
     W[2, :] .= 0.7

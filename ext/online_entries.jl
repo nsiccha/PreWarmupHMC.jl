@@ -40,7 +40,7 @@
 # The state the entries carry, in the order `start` and `carried` return it and `step` takes it.
 const ONLINE_STATE = (:phase, :R, :F, :G, :X, :LP, :GX, :log_step, :next_t, :control, :next_control, :uncharted_centre,
     :uncharted_var, :uncharted_rows, :WX, :WGX, :WS,
-    :WLP, :wnext, :wfilled, :lp_now, :learning_reference, :refit_at, :in_since, :ring, :losses, :mark, :since, :learned, :transitions, :segments,
+    :WLP, :WC, :wnext, :wfilled, :lp_now, :learning_reference, :refit_at, :in_since, :ring, :losses, :mark, :since, :learned, :transitions, :segments,
     :learned_at, :n_nuts, :n_first_step, :n_model_evaluations, :n_divergent, :n_kept_divergent, :n_kept_nuts, :step, :pool_count,
     :metric_since, :step_count, :step_weight, :inverse_step, :pool_log_step, :step_lag, :step_since, :own_reports,
     :own_steps, :own_metric_since, :own_step_since, :own_start, :completed, :own_step, :anchor, :pool_settled,
@@ -120,6 +120,7 @@ end
     WGX = online_zeros_matrix(rows, dim)
     WS = online_zeros(rows)
     WLP = online_zeros(rows)
+    WC = online_zeros(rows)
     wnext = 0
     wfilled = 0
     lp_now = online_lowest_fill(C)
@@ -202,7 +203,7 @@ end
     metric_applied = 0
     look_row = online_nan_fill(8)
     return phase, R, F, G, X, LP, GX, log_step, next_t, control, next_control, uncharted_centre, uncharted_var,
-           uncharted_rows, WX, WGX, WS, WLP, wnext, wfilled,
+           uncharted_rows, WX, WGX, WS, WLP, WC, wnext, wfilled,
            lp_now, learning_reference, refit_at, in_since, ring, losses, mark, since, learned, transitions, segments, learned_at, n_nuts, n_first_step,
            n_model_evaluations, n_divergent, n_kept_divergent, n_kept_nuts, step, pool_count, metric_since, step_count, step_weight,
            inverse_step, pool_log_step, step_lag, step_since, own_reports, own_steps, own_metric_since, own_step_since,
@@ -291,6 +292,7 @@ end
     WGX = online_zeros_matrix(rows, dim)
     WS = online_zeros(rows)
     WLP = online_zeros(rows)
+    WC = online_zeros(rows)
     wnext = 0
     wfilled = 0
     lp_now = online_lowest_fill(C)
@@ -369,7 +371,7 @@ end
     stopped = false
     look_row = online_nan_fill(8)
     return phase, R, F, G, X, LP, GX, log_step, next_t, control, next_control, uncharted_centre, uncharted_var,
-           uncharted_rows, WX, WGX, WS, WLP, wnext, wfilled,
+           uncharted_rows, WX, WGX, WS, WLP, WC, wnext, wfilled,
            lp_now, learning_reference, refit_at, in_since, ring, losses, mark, since, learned, transitions, segments, learned_at, n_nuts, n_first_step,
            n_model_evaluations, n_divergent, n_kept_divergent, n_kept_nuts, step, pool_count, metric_since, step_count, step_weight,
            inverse_step, pool_log_step, step_lag, step_since, own_reports, own_steps, own_metric_since, own_step_since,
@@ -410,9 +412,10 @@ const DRAWS_FIT = quote
     DG = online_draws_rows(GD, w)
     if used >= min_rows
         previous = online_frame_control(default_control, effects, shared, form, data)
-        fit = refit(DX, DG, w, levels, previous)
+        DC = online_draws_chains(w)
+        fit = refit(DX, DG, w, DC, levels, previous)
         control = online_copy(fit[1])
-        numbers = online_copy(fit[2])
+        numbers = online_first_numbers(fit[2], 7)
     end
 end
 
@@ -708,11 +711,13 @@ const LEARN_BARRIER = quote
     end
     edge = online_upper_quartile(lp_now) - band
     t_now = 1.0 * transitions
-    pushed = online_window_push(WX, WGX, WS, WLP, wnext, wfilled, NX, NGX, NLP, t_now)
+    row_chains = online_row_chains(n, C)
+    pushed = online_window_push(WX, WGX, WS, WLP, wnext, wfilled, NX, NGX, NLP, t_now, WC, row_chains)
     WX = online_copy(pushed[1])
     WGX = online_copy(pushed[2])
     WS = online_copy(pushed[3])
     WLP = online_copy(pushed[4])
+    WC = online_copy(pushed[8])
     wnext = pushed[5] + 0
     wfilled = pushed[6] + 0
     learn_edge = online_learn_edge(lp_now, band, bulk_band, learn_bulk)
@@ -759,7 +764,7 @@ const LEARN_BARRIER = quote
         else
             previous = online_frame_control(default_control, effects, shared, form, data)
         end
-        fit = refit(WX, WGX, train_w, levels, previous)
+        fit = refit(WX, WGX, train_w, WC, levels, previous)
         new_control = online_copy(fit[1])
         nfc = online_frame_control(new_control, effects, shared, form, data)
         XT = online_transpose(X)
@@ -906,6 +911,7 @@ const ROUTINE_STREAM_START = :(stream_start!() = begin
     WGX = online_zeros_matrix(N, dim)
     WS = online_zeros(N)
     WLP = online_zeros(N)
+    WC = online_zeros(N)
     wnext = 0
     wfilled = 0
     next_control = online_copy(control)
@@ -1009,11 +1015,12 @@ const KEPT_POST = quote
         n_kept_divergent = n_kept_divergent + kd_add[2]
         kstamp = 1.0
         kpushed = online_window_push_columns(WX, WGX, WS, WLP, wnext, wfilled, kept_X, kept_G, kept_F, kept_count,
-                                             kstamp)
+                                             kstamp, WC, kept_chain)
         WX = online_copy(kpushed[1])
         WGX = online_copy(kpushed[2])
         WS = online_copy(kpushed[3])
         WLP = online_copy(kpushed[4])
+        WC = online_copy(kpushed[7])
         wnext = kpushed[5] + 0
         wfilled = kpushed[6] + 0
         store_columns = size(KS, 2)
@@ -1052,7 +1059,7 @@ const ROUTINE_FINISH = :(finish!() = begin
         else
             kprev = online_frame_control(default_control, effects, shared, form, data)
         end
-        kfit = refit(WX, WGX, kw, levels, kprev)
+        kfit = refit(WX, WGX, kw, WC, levels, kprev)
         knew = online_copy(kfit[1])
         knfc = online_frame_control(knew, effects, shared, form, data)
         FXT = online_transpose(X)

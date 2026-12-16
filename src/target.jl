@@ -30,8 +30,20 @@ cells' effects, but not their own cell's. A cell whose effects a feature reads i
 reads it: the chart comes in levels ([`FewChartFamily`](@ref)), and cells whose features read each other in a cycle
 are refused. Structural dependency validation includes reads whose derivative is zero at the validation point.
 Features and their first-order pullback are evaluated from the model graph. Products or other nonlinear combinations
-must be named explicitly. Coefficients and feature slots are local to the declaring cell. An empty tuple (the
-default) keeps the original linear family.
+must be named explicitly. Coefficients and feature slots are local to the declaring cell.
+
+For a coupled cell, `centre_candidates = :model` (the default) offers every scalar or cell-length vector
+authored by the model that reads only shared coordinates, data or earlier levels, plus the logarithm of
+each such value the graph proves positive. Explicit tuples establish the chart order. The automatic pool
+can also put uncoupled cells first where a value reads their effects. It never orders peers by name or
+declaration order. Set `centre_candidates = (:value_a, :value_b)` to offer just those names, or `:none` to use only
+the declared features. An uncoupled cell offers no candidates. Only the few-directions chart
+selects candidates. Choosing another chart family explicitly leaves them unused.
+
+At each refit the chart adds the candidate that most reduces the cell's centre error on held-out chains.
+It stops when no candidate reduces that error by at least 1% or the cell has used its `centre_slots`
+([`FewChartFamily`](@ref)). The chart always keeps declared features and counts them first.
+[`centre_picks`](@ref) names each cell's picks in the trace and the fitted chart.
 
 `noise_log_scale` names a scalar model value: the logarithm of the scale of the observation noise, where the model
 has one such scale as a parameter (`noise_log_scale = :sigma_ls` with `sigma_ls = log(sigma)` in the model). The
@@ -90,6 +102,40 @@ centre_width(model::NamedTuple) = get(model, :centre_width, 0)
 centre_level_count(@nospecialize(t::Target)) =
     t.centres === nothing || !hasproperty(t.centres, :levels) ? 1 : length(t.centres.levels)
 centre_level_count(model::NamedTuple) = get(model, :centre_levels, 1)
+# The largest pool used by any one cell, including its declared features.
+centre_maximum(t::Target) = t.centres === nothing ? 0 : get(t.centres, :maximum, t.centres.width)
+centre_maximum(model::NamedTuple) = get(model, :centre_maximum, centre_width(model))
+# How many of the feature slots hold declared `centre_features` (the first ones); the rest hold `centre_candidates`.
+centre_declared(t::Target) = t.centres === nothing ? 0 : get(t.centres, :declared, t.centres.width)
+centre_declared(model::NamedTuple) = get(model, :centre_declared, centre_width(model))
+# The candidates' names, one a candidate slot, in slot order.
+centre_candidate_names(t::Target) = t.centres === nothing ? () : Tuple(get(t.centres, :candidates, ()))
+centre_candidate_names(model::NamedTuple) = get(model, :centre_candidates, ())
+# Per effect, the cell whose candidates its centre may pick (its position in `cells`), 0 for a cell without them.
+centre_cells(t::Target) = t.centres === nothing ? zeros(length(t.effects)) :
+    get(t.centres, :cells, zeros(length(t.effects)))
+centre_cells(model::NamedTuple) = get(model, :centre_cells, zeros(length(model.effects)))
+# The cells' names, in the order of `cells` (what `centre_cells` counts).
+centre_sites(t::Target) = t.centres === nothing ? () : Tuple(get(t.centres, :sites, ()))
+centre_sites(model::NamedTuple) = get(model, :centre_sites, ())
+centre_counts(t::Target) = t.centres === nothing ? Float64[] : get(t.centres, :counts, Float64[])
+centre_counts(model::NamedTuple) = get(model, :centre_counts, Float64[])
+
+"""
+    centre_picks(t, control) -> NamedTuple
+
+The centre candidates ([`Target`](@ref)'s `centre_candidates`) that a few-directions chart's `control` reads, per cell
+that offers candidates, in slot order: `(; z = (:a, :b))` for a cell `z` whose centre reads the candidates `a` and `b`,
+`(; z = ())` for one whose centre reads none of its candidates. `t` is the target or the model record (as from
+`online_rkppl_model`) the chart was learned for; a chart learned while the entries ran is the `control` they return.
+
+    centre_picks(t, report::NamedTuple)
+
+Pass the report returned by `online_step` to read the proposed chart's picks from its learning trace, in selection
+order per cell, even when the chart was rejected. With candidates and at least one slot, a call without a refit
+returns `nothing`. Without candidate slots the result is an empty named tuple.
+"""
+function centre_picks end
 
 # `n` targets of the same model that `n` tasks may use at the same time, the first being `t` itself. Call it from one
 # task: a replicate is prepared, and its gradient compiled, here and not in the tasks.
@@ -281,26 +327,142 @@ function (p::PreparedQueryPullback)(out, x, cmu, cls, clambda)
     _apply_query_pullback!(out, p.prepared, seed, x)
 end
 
+# The output column, index in the query and whether to take its logarithm.
+const CentreSlot = Tuple{Int,Int,Bool}
+
+# Explicit candidates follow the same structural checks as declared features.
+function cell_centre_candidates(site, cell)
+    coupled = cell_coupled(site, cell)
+    candidates = get(cell, :centre_candidates, coupled ? :model : :none)
+    if candidates === :model
+        coupled || throw(ArgumentError("cell $site: `centre_candidates` requires `coupled = true`"))
+        return :model
+    end
+    candidates === :none && return ()
+    candidates isa Tuple && all(x -> x isa Symbol, candidates) || throw(ArgumentError(
+        "cell $site: `centre_candidates` is `:model`, `:none` or a tuple of model value names; got $(repr(candidates))"))
+    allunique(candidates) || throw(ArgumentError("cell $site: repeated centre candidate"))
+    isempty(candidates) || cell_coupled(site, cell) || throw(ArgumentError(
+        "cell $site: `centre_candidates` requires `coupled = true`"))
+    declared = cell_centre_features(site, cell)
+    for c in candidates
+        c in declared && throw(ArgumentError("cell $site: `$c` is both a centre feature and a centre candidate"))
+    end
+    candidates
+end
+
+# A single layout for the native target and the closed model. Query an
+# authored value once, even if several cells or its logarithm also use it.
+function centre_layout(built, plan, cells, blocks, effects)
+    lengths = length.(blocks)
+    R = ReactiveKernelsPPL
+    features = [cell_centre_features(site, cell) for (site, cell) in pairs(cells)]
+    requested = [cell_centre_candidates(site, cell) for (site, cell) in pairs(cells)]
+    owners = Dict(effects[j] => c for (c, block) in enumerate(blocks) for j in block)
+    explicit = [req === :model ? fs : (fs..., req...) for (fs, req) in zip(features, requested)]
+    reads = [centre_feature_reads(built, plan, fs, owners) for fs in explicit]
+    # Only uncoupled cells are guaranteed to have no incoming dependencies.
+    # A value reading just these effects may establish an earlier level without
+    # breaking an explicit order or choosing an arbitrary order among peers.
+    coupled = [cell_coupled(site, cell) for (site, cell) in pairs(cells)]
+    available = :model in requested ? R.authored_values(built, plan) : ()
+    roots = Dict{Tuple,BitSet}()
+    for v in available
+        v.reads === :whole && continue
+        deps = BitSet(owners[i] for i in v.reads if haskey(owners, i))
+        if !isempty(deps) && !any(i -> coupled[i], deps)
+            union!(get!(BitSet, roots, v.shape), deps)
+        end
+    end
+    for (c, req) in enumerate(requested)
+        req === :model && reads[c] !== :whole || continue
+        for shape in ((), (lengths[c],))
+            haskey(roots, shape) && union!(reads[c], roots[shape])
+        end
+    end
+    levels = centre_levels(collect(keys(cells)), explicit, reads)
+    last_read = [v.reads === :whole ? typemax(Int) :
+                 maximum((levels[owners[i]] for i in v.reads if haskey(owners, i)); init = 0) for v in available]
+    counts = Float64[length(fs) for fs in features]
+    declared = maximum(length, features; init = 0)
+    pool = Symbol[]
+    positions = Dict{Tuple{Symbol,Bool},Int}()
+    wanted = Symbol[]
+    queried = Dict{Symbol,Int}()
+    function query(name)
+        get!(queried, name) do
+            push!(wanted, name)
+            length(wanted)
+        end
+    end
+    function slot(name, logged)
+        get!(positions, (name, logged)) do
+            push!(pool, logged ? Symbol("log(", name, ")") : name)
+            declared + length(pool)
+        end
+    end
+    slots = Vector{CentreSlot}[]
+    cell_of = Float64[]
+    for (fs, req, n, level) in zip(features, requested, lengths, levels)
+        sl = CentreSlot[(k, query(f), false) for (k, f) in enumerate(fs)]
+        if req === :model
+            fixed = Set(fs)
+            for (v, depth) in zip(available, last_read)
+                depth < level && v.shape in ((), (n,)) || continue
+                at = query(v.name)
+                v.name in fixed || push!(sl, (slot(v.name, false), at, false))
+                v.positive && push!(sl, (slot(v.name, true), at, true))
+            end
+        else
+            for name in req
+                push!(sl, (slot(name, false), query(name), false))
+            end
+        end
+        push!(slots, sl)
+        append!(cell_of, fill(length(sl) > length(fs) ? Float64(length(slots)) : 0.0, n))
+    end
+    allunique(pool) || throw(ArgumentError("an authored name conflicts with a generated log candidate"))
+    width = declared + length(pool)
+    layout = (; width, declared, maximum = maximum(length, slots; init = 0), candidates = Tuple(pool),
+              cells = cell_of, sites = Tuple(keys(cells)), counts, levels)
+    u0 = zeros(built.layout.total)
+    if width == 0
+        return (; layout, slots, wanted, u0, query = nothing, exemplar = ())
+    end
+    q = R.prepare_query(built, plan, Tuple(wanted))
+    exemplar = _query_values(q, length(wanted) == 1, u0)
+    for (n, sl) in zip(lengths, slots), (_, at, _) in sl
+        v = exemplar[at]
+        v isa Real || (v isa AbstractVector && length(v) == n) || throw(ArgumentError(
+            "centre feature or candidate `$(wanted[at])` must be scalar or a vector with $n entries"))
+    end
+    (; layout, slots, wanted, u0, query = q, exemplar)
+end
+
 struct PreparedCentreValues <: Function
     query::Any
     single::Bool
     blocks::Vector{UnitRange{Int}}
-    slots::Vector{Vector{Int}}
+    slots::Vector{Vector{CentreSlot}}
 end
 function (p::PreparedCentreValues)(out, x)
     fill!(out, 0.0)
     vals = _query_values(p.query, p.single, x)
-    for (block, fs) in zip(p.blocks, p.slots), (k, slot) in enumerate(fs)
-        v = vals[slot]
-        out[block, k] .= v
+    for (block, sl) in zip(p.blocks, p.slots), (k, at, logged) in sl
+        if logged
+            out[block, k] .= log.(vals[at])
+        else
+            out[block, k] .= vals[at]
+        end
     end
     nothing
 end
 
-function _centre_seeds(exemplar, blocks, slots, single::Bool, c)
+function _centre_seeds(exemplar, blocks, slots, single::Bool, c, vals)
     acc = Any[zero(v) for v in exemplar]
-    for (block, fs) in zip(blocks, slots), (k, slot) in enumerate(fs)
-        acc[slot] = acc[slot] + (exemplar[slot] isa Real ? sum(view(c, block, k)) : c[block, k])
+    for (block, sl) in zip(blocks, slots), (k, at, logged) in sl
+        cot = exemplar[at] isa Real ? sum(view(c, block, k)) : c[block, k]
+        acc[at] = acc[at] + (logged ? cot ./ vals[at] : cot)
     end
     single ? only(acc) : Tuple(acc)
 end
@@ -308,40 +470,28 @@ end
 struct PreparedCentrePullback <: Function
     prepared::Any
     exemplar::Any
-    single::Bool
-    blocks::Vector{UnitRange{Int}}
-    slots::Vector{Vector{Int}}
+    values!::PreparedCentreValues
+    logs::Bool
 end
 function (p::PreparedCentrePullback)(out, x, c)
-    seed = _centre_seeds(p.exemplar, p.blocks, p.slots, p.single, c)
+    v = p.values!
+    vals = p.logs ? _query_values(v.query, v.single, x) : p.exemplar
+    seed = _centre_seeds(p.exemplar, v.blocks, v.slots, v.single, c, vals)
     _apply_query_pullback!(out, p.prepared, seed, x)
 end
 
 function target_centres(built, plan, cells, blocks, effects, backend)
-    features = [cell_centre_features(site, cell) for (site, cell) in pairs(cells)]
-    width = maximum(length, features; init = 0)
-    width == 0 && return nothing
     R = ReactiveKernelsPPL
-    wanted = unique(Symbol[f for fs in features for f in fs])
-    selection = Tuple(wanted)
+    (; layout, slots, wanted, u0, query, exemplar) = centre_layout(built, plan, cells, blocks, effects)
+    layout.width == 0 && return nothing
     single = length(wanted) == 1
-    q = R.prepare_query(built, plan, selection)
-    u0 = zeros(built.layout.total)
-    owners = Dict(effects[j] => c for (c, block) in enumerate(blocks) for j in block)
-    reads = [centre_feature_reads(built, plan, fs, owners) for fs in features]
-    levels = centre_level_positions(centre_levels(collect(keys(cells)), features, reads), blocks)
-    exemplar = _query_values(q, single, u0)
-    slots = [Int[findfirst(==(f), wanted) for f in fs] for fs in features]
-    for (block, fs) in zip(blocks, slots), slot in fs
-        v = exemplar[slot]
-        v isa Real || (v isa AbstractVector && length(v) == length(block)) || throw(ArgumentError(
-            "centre feature `$(wanted[slot])` must be scalar or a vector with $(length(block)) entries"))
-    end
-    values! = PreparedCentreValues(q, single, blocks, slots)
-    pb = R.prepare_query_ad(R.prepare_ad_pullback, built, plan, selection, backend,
-                            _centre_seeds(exemplar, blocks, slots, single, zeros(length(effects), width)), u0)
-    pullback! = PreparedCentrePullback(pb, exemplar, single, blocks, slots)
-    (; width, levels, values!, pullback!)
+    values! = PreparedCentreValues(query, single, blocks, slots)
+    seed = _centre_seeds(exemplar, blocks, slots, single, zeros(length(effects), layout.width), exemplar)
+    pb = R.prepare_query_ad(R.prepare_ad_pullback, built, plan, Tuple(wanted), backend, seed, u0)
+    pullback! = PreparedCentrePullback(pb, exemplar, values!, any(sl -> any(last, sl), slots))
+    # Keep the number of cells and candidate names out of the native Target type.
+    (; layout..., candidates = collect(Symbol, layout.candidates), sites = collect(Symbol, layout.sites),
+       levels = centre_level_positions(layout.levels, blocks), values!, pullback!)
 end
 
 function Target(built, plan; cells::NamedTuple, noise_log_scale::Union{Nothing,Symbol} = nothing,

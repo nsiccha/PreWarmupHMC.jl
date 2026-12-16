@@ -54,7 +54,7 @@ end
     binding = CENTRE_MODEL(; noise = 0.3) | (; y = [0.2, -0.4, 0.1])
     plan = binding isa ReactiveKernelsPPL.StructuralPlan ? binding : bind_data(binding)
     built = build_kernel(plan)
-    cell = (; location = 0.0, log_scale = 0.0, target = 0.0, coupled = true)
+    cell = (; location = 0.0, log_scale = 0.0, target = 0.0, coupled = true, centre_candidates = :none)
     cells = (; z = merge(cell, (; centre_features = (:bend,))))
     t = Target(built, plan; cells)
     ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
@@ -151,7 +151,7 @@ end
     Fs = reshape(repeat([-1.0, 1.0], 4), nsmall, 1)
     ws = ones(nsmall)
     support = ext.online_support(ws, psmall, 1.0 + 1 + K)
-    @test support == 0.0 && ext.few_chart_feature_sizes(J, psmall, K, 1)[2] == nsmall
+    @test support == 0.0 && ext.few_chart_feature_sizes(J, psmall, K, 1, 1)[2] == nsmall
     ridge = ext.online_ridge(support)
     small = ext.few_basis_fit(Ts, Fs, 3.0 .+ 2.0 .* Fs, ws, ridge)
     @test small[[1, end], 1] ≈ [3.0, 2.0] atol = 1e-7
@@ -191,7 +191,7 @@ end
     binding = CENTRE_MODEL(; noise = 0.3) | (; y = [0.2, -0.4, 0.1])
     plan = binding isa ReactiveKernelsPPL.StructuralPlan ? binding : bind_data(binding)
     built = build_kernel(plan)
-    cell = (; location = 0.0, log_scale = 0.0, target = 0.0, coupled = true)
+    cell = (; location = 0.0, log_scale = 0.0, target = 0.0, coupled = true, centre_candidates = :none)
     plain = Target(built, plan; cells = (; z = cell))
     featured = Target(built, plan; cells = (; z = merge(cell, (; centre_features = (:bend,)))))
     ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
@@ -244,7 +244,7 @@ const MULTICELL_CENTRE_MODEL = @rkppl begin
 end
 
 @testset "feature slots are cell-local across runtime layouts" begin
-    cell = (; location = 0.0, log_scale = 0.0, target = 0.0, coupled = true)
+    cell = (; location = 0.0, log_scale = 0.0, target = 0.0, coupled = true, centre_candidates = :none)
     cells = (; z = merge(cell, (; centre_features = (:bend,))),
                a = merge(cell, (; centre_features = (:bend, :local_bend))))
     # Explicit dimension inputs give RKPPL a runtime packed layout. Array
@@ -290,7 +290,7 @@ end
     plan = binding isa ReactiveKernelsPPL.StructuralPlan ? binding : bind_data(binding)
     built = build_kernel(plan)
     plain = (; location = 0.0, log_scale = 0.0, target = 0.0)
-    coupled = merge(plain, (; coupled = true))
+    coupled = merge(plain, (; coupled = true, centre_candidates = :none))
     reading(features) = merge(coupled, (; centre_features = features))
     two = (; a = plain, b = reading((:lift_b,)))
     three = (; a = plain, b = reading((:lift_b,)), z = reading((:lift_z,)))
@@ -341,7 +341,7 @@ end
         empty!(ext.FEW_LEVEL_KERNELS)
         bindings = ext.online_chart_bindings(t, family; rows = size(X, 1),
                                              settings = PreWarmupHMC.OnlineSettings(chains = 4))
-        bindings.refit(X, GX, ones(size(X, 1)), 4, fc)
+        bindings.refit(X, GX, ones(size(X, 1)), zeros(size(X, 1)), 4, fc)
     end
     for t in (t2, t3)
         L = PreWarmupHMC.centre_level_count(t)
@@ -407,10 +407,10 @@ end
             GX[b, :] .= g
         end
         # At the first eligible row count the ridge is active, with Kb directions per level.
-        early, _ = bindings.refit(X, GX, Float64.(1:N .<= required), 4, fc)
+        early, _ = bindings.refit(X, GX, Float64.(1:N .<= required), zeros(N), 4, fc)
         @test ext.few_control_valid_levels(early, J, p, 1, L)
         @test bindings.sits(X, ext.online_frame_control(early, t.effects, t.shared, t.form, (;)))
-        refitted, numbers = bindings.refit(X, GX, ones(N), 4, fc)
+        refitted, numbers = bindings.refit(X, GX, ones(N), zeros(N), 4, fc)
         @test refit_in_one_world(t, family, fc, X, GX)[1] ≈ refitted
         @test ext.few_control_valid_levels(refitted, J, p, 1, L)
         fitted = ext.few_record_features(refitted, t.effects, t.shared, t.form, (;), 1)
@@ -453,6 +453,17 @@ end
     scaled = ext.few_level_fit_put(scaled, Z, G, ones(N, J), Th, tiny, ones(N), 2, [3, 4, 5], 2, 0.0)
     @test iszero(scaled[6][1:2, :])
     @test 1e-13 .* scaled[6][3:5, 1] ≈ fit[6][3:5, 1] atol = 2e-6
+
+    # Held-out rows cannot give a constant training column a slope. A tiny
+    # varying column beside it must retain its slope in the very same fit.
+    fixed = fill(0.1, N, J)
+    fixed[1, :] .= 7.0
+    fixed[end, :] .= -2.0
+    w = ones(N)
+    w[1] = w[end] = 0.0
+    mixed = ext.few_basis_fit(Th, hcat(fixed, tiny), FF, w, 0.0)
+    @test iszero(mixed[3, :])
+    @test 1e-13 .* mixed[4, 3:5] ≈ ones(3) atol = 2e-6
 
     # The model graph's kernels: the same levels under any runtime layout, and the chart's methods on them give what
     # the target's functions give.
@@ -505,4 +516,406 @@ end
         @test got.e ≈ want.e && got.B ≈ want.B && got.DF ≈ want.DF && got.m ≈ want.m && got.Lp ≈ want.Lp
         @test got.ec ≈ ec
     end
+end
+
+@testset "a coupled cell picks its centre's quantities from candidates on held-out chains" begin
+    noise = 0.4
+    y = collect(range(-1.0, 1.0; length = 6))
+    binding = CANDIDATE_MODEL(; noise) | (; y)
+    plan = binding isa ReactiveKernelsPPL.StructuralPlan ? binding : bind_data(binding)
+    built = build_kernel(plan)
+    cell = (; location = 0.0, log_scale = 0.0, target = 0.0, coupled = true)
+    offered = (:square, :bend, :swing, :cross)
+    cells = (; z = merge(cell, (; centre_candidates = offered)))
+    t = Target(built, plan; cells)
+    ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
+    J, p, d, K = length(t.effects), length(t.shared), length(t.names), 2
+    @test PreWarmupHMC.centre_width(t) == 4
+    @test PreWarmupHMC.centre_declared(t) == 0
+    @test PreWarmupHMC.centre_candidate_names(t) == offered
+    @test PreWarmupHMC.centre_cells(t) == ones(J)
+    # The rules of centre features (a candidate may not read the cell's effects; candidates need a coupled cell), and
+    # a value is a declared feature or a candidate, not both.
+    @test_throws ArgumentError Target(built, plan; cells = (; z = merge(cell, (; centre_candidates = (:forbidden,)))))
+    @test_throws ArgumentError Target(built, plan; cells = (; z = merge(cell, (; coupled = false,
+                                                                                 centre_candidates = (:bend,)))))
+    @test_throws ArgumentError Target(built, plan; cells = (; z = merge(cell, (; centre_features = (:bend,),
+                                                                                 centre_candidates = (:bend,)))))
+    @test_throws ArgumentError Target(built, plan; cells = (; z = merge(cell, (; centre_candidates = :all))))
+    x = zeros(d)
+    x[t.shared] .= [0.3, -0.6]
+    values = zeros(J, 4)
+    t.centres.values!(values, x)
+    @test values ≈ repeat([0.09 exp(0.3) * -0.6 exp(-0.6) 0.3 * -0.6], J)
+
+    # Rows of the exact conditional posterior of the effects given (alpha, beta), whose natural term is
+    # (y - bend) / noise^2: the pick takes `bend` alone, with coefficient -1 / noise^2 for every effect.
+    rng = Xoshiro(11)
+    C, n = 16, 16
+    N = C * n
+    precision = 1 + 1 / noise^2
+    X, GX = zeros(N, d), zeros(N, d)
+    for b in 1:N
+        a, c = randn(rng), randn(rng)
+        X[b, t.shared] .= (a, c)
+        X[b, t.effects] .= (y .- exp(a) * c) ./ noise^2 ./ precision .+ randn(rng, J) ./ sqrt(precision)
+        gb = zeros(d)
+        t.density(gb, X[b, :])
+        GX[b, :] .= gb
+    end
+    chains = repeat(1.0:C; inner = n)
+    methods = ext.few_methods(t; directions = K, rows = N)
+    omega = ext.few_omega(J, min(K + 8, J))
+    chart, _ = ext.few_refit(methods, X, GX, ones(N), omega; chains)
+    @test [k for k in 1:4 if any(!=(0.0), chart.DF[:, k])] == [2]
+    @test chart.DF[:, 2] ≈ fill(-1 / noise^2, J) atol = 1e-5
+    @test chart.e ≈ y ./ noise^2 atol = 1e-5
+    # Without chains to hold out, or without slots, nothing is picked: the linear centre.
+    unpicked, _ = ext.few_refit(methods, X, GX, ones(N), omega)
+    @test iszero(unpicked.DF)
+    capped, _ = ext.few_refit(ext.few_methods(t; directions = K, rows = N, slots = 0), X, GX, ones(N), omega; chains)
+    @test iszero(capped.DF)
+    plain = Target(built, plan; cells = (; z = merge(cell, (; centre_candidates = :none))))
+    linear, _ = ext.few_refit(ext.few_methods(plain; directions = K, rows = N), X, GX, ones(N), omega)
+    for name in (:dl, :UF, :e, :B, :m, :Lp)
+        @test getproperty(unpicked, name) == getproperty(capped, name) == getproperty(linear, name)
+    end
+    # The chart's control names its picks, and maps a point to its frame and back.
+    family = PreWarmupHMC.FewChartFamily(K)
+    control = ext.few_control_pack_features(ext.online_default_control(t, family), chart.dl, chart.UF, chart.e,
+                                            chart.B, chart.m, chart.Lp, chart.DF)
+    @test PreWarmupHMC.centre_picks(t, control) == (; z = (:bend,))
+    b = ext.online_chart_bindings(t, family; rows = N, settings = PreWarmupHMC.OnlineSettings(chains = C))
+    fc = ext.online_frame_control(ext.online_default_control(t, family), t.effects, t.shared, t.form, (;))
+    fitted, stats = b.refit(X, GX, ones(N), chains, 4, fc)
+    @test length(stats) == ext.online_refit_numbers(t, family)
+    row = fill(NaN, ext.online_trace_length(length(stats)))
+    report = (; trace = ext.online_trace_refit(row, stats, true))
+    @test PreWarmupHMC.centre_picks(t, report) == PreWarmupHMC.centre_picks(t, fitted) == (; z = (:bend,))
+    @test ext.few_control_valid(control, J, p)
+    # At the first fit the shared slopes are regularized, also when a candidate can be selected.
+    required = ext.online_min_rows(t, family)
+    @test required == 2 * (1 + length(offered) + K)
+    early_w = Float64.(1:N .<= required)
+    early_chains = repeat(1.0:C, n)
+    early, _ = ext.few_refit(methods, X, GX, early_w, omega; chains = early_chains)
+    @test maximum(abs, early.B) < 1e-7
+    @test isdiag(early.Lp) && all(isfinite, early.Lp) && all(>(0), diag(early.Lp))
+    early_control, _ = b.refit(X, GX, early_w, early_chains, 4, fc)
+    @test b.sits(X, ext.online_frame_control(early_control, t.effects, t.shared, t.form, (;)))
+    @test early_control == ext.few_control_pack_features(fc.control, early.dl, early.UF, early.e,
+                                                          early.B, early.m, early.Lp, early.DF)
+    # Both saved-draw routes split the available rows into folds. The metric is estimated after
+    # selection and must leave the selected chart and its seven scalar diagnostics unchanged.
+    entries = PreWarmupHMC.online_entries(t; chains = C, family, rows = N)
+    saved = PreWarmupHMC.draws_chart(entries, X', GX'; metric = :diagonal)
+    unit = PreWarmupHMC.draws_chart(entries, X', GX'; metric = :unit)
+    @test saved.used == unit.used == N
+    @test PreWarmupHMC.centre_picks(t, saved.control) == (; z = (:bend,))
+    @test saved.control == unit.control
+    @test length(saved.numbers) == 7 && isequal(saved.numbers, unit.numbers)
+    @test all(saved.metric_valid) && saved.metric_usable == d
+    carried = PreWarmupHMC.carried_start(entries, saved)
+    @test carried.inverse_mass == saved.inverse_mass
+    @test iszero(carried.WC) && carried.n_kept_divergent == 0
+    @test PreWarmupHMC.centre_picks(t, carried.control) == (; z = (:bend,))
+    # The picked chart's frame: its inverse, and its derivative and volume by perturbation (the unpicked slots read
+    # nothing).
+    r = 0.3randn(rng, d)
+    mapped = ext.few_frame(methods, chart, r)
+    @test ext.few_inverse(methods, chart, mapped.x) ≈ r atol = 2e-12
+    h = 1e-6
+    gfd, jac = zeros(d), zeros(d, d)
+    for i in 1:d
+        up, down = copy(r), copy(r)
+        up[i] += h
+        down[i] -= h
+        a, b = ext.few_frame(methods, chart, up), ext.few_frame(methods, chart, down)
+        gfd[i] = (a.f - b.f) / (2h)
+        jac[:, i] .= (a.x - b.x) / (2h)
+    end
+    @test mapped.g ≈ gfd rtol = 2e-6 atol = 2e-7
+    @test mapped.f - mapped.lp ≈ logabsdet(jac)[1] atol = 2e-8
+    # The rows a first refit waits for count the slots a cell may read, not the candidates.
+    configured = PreWarmupHMC.configured_family(t, PreWarmupHMC.FewChartFamily(K; centre_slots = 2))
+    @test configured.centre_width == 4
+    @test configured.centre_read == 2
+    @test last(ext.few_chart_feature_sizes(J, p, K, configured.centre_width, configured.centre_read)) ==
+          2 * (1 + 2 + K)
+
+    # The model graph's closed kernels give the same values and each effect's cell under its data.
+    model = PreWarmupHMC.online_rkppl_model(built, plan; cells)
+    @test Base.invokelatest(model.features.prepared, x, model.data) ≈ values
+    @test PreWarmupHMC.centre_candidate_names(model) == offered
+    @test Base.invokelatest(model.candidate_cells.prepared, X, model.data) == (ones(J), [0.0])
+    @test PreWarmupHMC.centre_picks(model, control) == (; z = (:bend,))
+end
+
+
+@testset "candidate shapes and first-refit cost are local to the cell" begin
+    binding = MULTICELL_CENTRE_MODEL(; n = 3, m = 2, u = [2.0, -0.5]) | (; y = zeros(3), v = zeros(2))
+    plan = binding isa ReactiveKernelsPPL.StructuralPlan ? binding : bind_data(binding)
+    built = build_kernel(plan)
+    cell = (; location = 0.0, log_scale = 0.0, target = 0.0, coupled = true)
+    t = Target(built, plan; cells = (; z = cell, a = cell))
+    names = PreWarmupHMC.centre_candidate_names(t)
+    idx = only(findall(==(:local_bend), names))
+    x = zeros(length(t.names))
+    x[t.shared] .= 0.7
+    values = zeros(length(t.effects), length(names))
+    t.centres.values!(values, x)
+    @test values[:, idx] ≈ [0.0, 0.0, 0.0, 1.4, -0.35]
+    # Two distinct candidates in the control, only one eligible in each cell.
+    cells = (; z = merge(cell, (; centre_candidates = (:bend,))),
+               a = merge(cell, (; centre_candidates = (:local_bend,))))
+    separate = Target(built, plan; cells)
+    model = PreWarmupHMC.online_rkppl_model(built, plan; cells)
+    family = PreWarmupHMC.FewChartFamily(2)
+    ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
+    @test PreWarmupHMC.centre_width(separate) == 2
+    @test PreWarmupHMC.configured_family(model, family).centre_read == 1
+    @test ext.online_min_rows(separate, family) == 2 * (1 + 1 + 2)
+    # Accessing the lazy parts in different orders must always give the
+    # same room for the selections, after the scalar fields of the trace.
+    capped = PreWarmupHMC.FewChartFamily(2; centre_slots = 1)
+    entries = PreWarmupHMC.online_entries(separate; chains = 4, family = capped, rows = 128, prepare = false)
+    n = length(ext.ONLINE_TRACE_FIELDS) + 2
+    @test length(entries.reports0.trace) == n
+    @test entries.carried_inputs.trace_length == entries.start_inputs.trace_length == n
+    @test length(entries.state0.WC) == 128
+    @test isnothing(PreWarmupHMC.centre_picks(separate, entries.reports0))
+end
+
+@testset "the one-percent gain must hold on other chains" begin
+    ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
+    # Intercept, shared value, candidate and unexplained variation are
+    # orthogonal within each chain. A slope a explains a² / (1 + a²).
+    chains = repeat(1.0:4; inner = 8)
+    n = length(chains)
+    t = repeat([-1.0, 1.0], 16)
+    f = repeat([-1.0, 1.0]; inner = 2, outer = 8)
+    noise = repeat([-1.0, 1.0]; inner = 4, outer = 4)
+    function picked(slope, ids = chains)
+        y = noise .+ slope .* f
+        _, picks = ext.few_centre_pick(reshape(t, n, 1), reshape(f, n, 1), reshape(y, n, 1), ones(n, 1),
+                                        ones(1), zeros(1, 1), ones(n), ids, [1.0], [0.0], 0, 1)
+        only(picks)
+    end
+    @test picked(0.10) == 0
+    @test picked(0.11) == 1
+    # Pooling the rows would give slope 1. Each fold instead predicts the
+    # wrong sign for the other, even though its training fit is good.
+    @test picked(ifelse.(isodd.(Int.(chains)), 3.0, -1.0)) == 0
+    @test picked(3.0, 2 .* chains) == 0
+    @test ext.online_draws_chains([1.0, 0.0, 0.5, 1.0, 0.0, 1.0]) == [1, 0, 1, 2, 0, 2]
+
+    # A perfect fit up to rounding does not earn a second pick, even if a
+    # distractor predicts that rounding on both folds. A small, resolvable
+    # second signal still earns a slot, regardless of the scale of the target.
+    function two_picks(features, target)
+        _, picks = ext.few_centre_pick(reshape(t, n, 1), features, reshape(target, n, 1), ones(n, 1),
+                                        ones(1), zeros(1, 1), ones(n), chains, [1.0], [0.0], 0, 2)
+        picks
+    end
+    @test two_picks(hcat(f, noise), f .+ 1e-14 .* noise) == [1, 0]
+    @test two_picks(hcat(f, noise), 1e-10 .* (f .+ 1e-6 .* noise)) == [1, 2]
+    @test two_picks(hcat(t .+ 1e-14 .* f, noise), f) == [0, 0]
+
+    # One cell finishes on the first pick. The other still gets a second
+    # pass, and the unused slots in both traces remain empty.
+    F = hcat(f, f, noise, noise, t, t)
+    Y = hcat(f, f .+ 0.3 .* noise)
+    active, per_cell = ext.few_centre_pick(reshape(t, n, 1), F, Y, ones(n, 2), ones(2), zeros(2, 1),
+                                           ones(n), chains, [1.0, 2.0], [0.0, 0.0], 0, 3)
+    @test per_cell == [1, 0, 0, 1, 2, 0]
+    @test active == [1 0 0; 1 1 0]
+end
+
+@testset "each cell has its own slot budget and complete trace" begin
+    ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
+    N, P = 128, 57
+    rng = Xoshiro(108)
+    T = randn(rng, N, 1)
+    F = randn(rng, N, 2 * (1 + P))
+    F[:, 2] .= 0  # only the first cell declares a feature
+    Y = F[:, [3, 2 * (P + 1)]]
+    act, picks = ext.few_centre_pick(T, F, Y, ones(N, 2), ones(2), zeros(2, 1), ones(N),
+                                     repeat(1.0:8; inner = 16), [1.0, 2.0], [1.0, 0.0], 1, 1)
+    @test findall(!iszero, act[1, :]) == [1]
+    @test findall(!iszero, act[2, :]) == [P + 1]
+    @test picks == [0.0, P]
+    model = (; centre_candidates = Tuple(Symbol(:v, i) for i in 1:P), centre_sites = (:a, :b),
+               centre_cells = [1.0, 2.0], effects = [1, 2])
+    row = fill(NaN, ext.online_trace_length(9))
+    @test isnothing(PreWarmupHMC.centre_picks(model, (; trace = row)))
+    trace = ext.online_trace_refit(row, ext.few_refit_trace_picks([1.0], picks), false)
+    @test trace[24] == 0
+    @test PreWarmupHMC.centre_picks(model, (; trace)) == (; a = (), b = (:v57,))
+end
+
+@testset "coupled cells discover model values and their logarithms" begin
+    noise = 0.4
+    y = [0.2, -0.5, 0.3]
+    binding = CANDIDATE_MODEL(; noise) | (; y)
+    plan = binding isa ReactiveKernelsPPL.StructuralPlan ? binding : bind_data(binding)
+    built = build_kernel(plan)
+    cell = (; location = 0.0, log_scale = 0.0, target = 0.0, coupled = true)
+    cells = (; z = cell)
+    t = Target(built, plan; cells)
+    model = PreWarmupHMC.online_rkppl_model(built, plan; cells)
+    names = PreWarmupHMC.centre_candidate_names(t)
+    @test names == PreWarmupHMC.centre_candidate_names(model)
+    # The family choice is independent of the model's candidate count.
+    # Building entries attaches the layout for both implicit and explicit defaults.
+    family = PreWarmupHMC.FewChartFamily(8)
+    @test PreWarmupHMC.default_family(t) == PreWarmupHMC.default_family(model) == family
+    implicit = PreWarmupHMC.online_entries(t; chains = 4, rows = 128, prepare = false)
+    explicit = PreWarmupHMC.online_entries(t; chains = 4, rows = 128, prepare = false, family)
+    @test implicit.inputs.default_control == explicit.inputs.default_control
+    @test implicit.inputs.min_rows == explicit.inputs.min_rows ==
+          2 * (1 + min(8, length(names)) + length(t.effects))
+    @test length(implicit.reports0.trace) == length(explicit.reports0.trace) ==
+          length(Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt).ONLINE_TRACE_FIELDS) +
+          min(8, length(names))
+    per_effect = PreWarmupHMC.EffectChartFamily()
+    @test PreWarmupHMC.configured_family(t, per_effect) == per_effect
+    @test PreWarmupHMC.configured_family(model, per_effect) == per_effect
+    @test all(in(names), (:alpha, :beta, :square, :bend, :swing, :cross, Symbol("log(swing)")))
+    @test !any(in(names), (:forbidden, :prediction, :z, :y, Symbol("log(bend)")))
+    J, d = length(t.effects), length(t.names)
+    x = zeros(d)
+    x[t.shared] .= [0.3, -0.6]
+    values = zeros(J, length(names))
+    t.centres.values!(values, x)
+    at(k) = only(findall(==(k), names))
+    @test values[:, at(Symbol("log(swing)"))] ≈ fill(-0.6, J)
+    @test Base.invokelatest(model.features.prepared, x, model.data) ≈ values
+    cot = zeros(size(values))
+    cot[:, at(:swing)] .= 0.2
+    cot[:, at(Symbol("log(swing)"))] .= 0.7
+    g = zeros(d)
+    t.centres.pullback!(g, x, cot)
+    @test g[t.shared] ≈ [0.0, J * (0.2exp(-0.6) + 0.7)]
+    @test iszero(g[t.effects])
+    @test Base.invokelatest(model.feature_pullback.prepared, x, cot, model.data) ≈ g
+
+    # The automatically assembled pool also finds the nonlinear dependence
+    # among the linear and redundant columns.
+    ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
+    N = 128
+    X = randn(Xoshiro(28), N, d)
+    GX = similar(X)
+    for b in 1:N
+        gb = zeros(d)
+        t.density(gb, X[b, :])
+        GX[b, :] .= gb
+    end
+    methods = ext.few_methods(t; directions = 2, rows = N)
+    chart, _ = ext.few_refit(methods, X, GX, ones(N), ext.few_omega(J, J); chains = repeat(1.0:8; inner = 16))
+    @test chart.DF[:, at(:bend)] ≈ fill(-1 / noise^2, J) atol = 1e-5
+    @test iszero(chart.DF[:, setdiff(eachindex(names), [at(:bend)])])
+    @test ext.few_inverse(methods, chart, ext.few_frame(methods, chart, x).x) ≈ x atol = 2e-12
+    declared = merge(cell, (; centre_features = (:bend,), centre_candidates = :model))
+    td = Target(built, plan; cells = (; z = declared))
+    @test PreWarmupHMC.centre_declared(td) == 1
+    @test_throws ArgumentError PreWarmupHMC.configured_family(td, per_effect)
+    @test :bend ∉ PreWarmupHMC.centre_candidate_names(td)
+    @test PreWarmupHMC.centre_candidate_names(td) == Tuple(filter(!=(:bend), names))
+    # Moving a candidate into the declared terms preserves the native binding types.
+    @test typeof(td) === typeof(t)
+    binding_d = ext.online_bindings(td).candidate_cells
+    @test typeof(binding_d) === typeof(ext.online_bindings(t).candidate_cells)
+    cell_ids, declared_counts = binding_d(X, (;))
+    @test (cell_ids, declared_counts) == (ones(J), [1.0])
+    cell_ids[1] = declared_counts[1] = 0.0
+    @test binding_d(X, (;)) == (ones(J), [1.0])
+    @test PreWarmupHMC.centre_width(Target(built, plan; cells = (; z = merge(cell, (; coupled = false))))) == 0
+end
+
+@testset "a later cell picks an earlier cell's nonlinear value" begin
+    ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
+    data = (; u = [0.3, -0.2], v = [0.1, 0.5, -0.4], y = [0.2, -0.1, 0.4, 0.0])
+    binding = LEVEL_CENTRE_MODEL(; k = 2, m = 3, n = 4) | data
+    plan = binding isa ReactiveKernelsPPL.StructuralPlan ? binding : bind_data(binding)
+    built = build_kernel(plan)
+    plain = (; location = 0.0, log_scale = 0.0, target = 0.0)
+    auto = merge(plain, (; coupled = true))
+    offer(name) = merge(auto, (; centre_candidates = (name,)))
+    @test_throws ArgumentError Target(built, plan; cells = (; a = offer(:lift_a), b = offer(:lift_b)))
+    @test_throws ArgumentError Target(built, plan; cells = (; a = plain, b = offer(:own_b)))
+    # With no explicit order the automatic pool can read uncoupled effects.
+    two = Target(built, plan; cells = (; z = auto, b = plain, a = plain))
+    @test two.centres.levels == [[5, 6, 7, 8, 9], [1, 2, 3, 4]]
+    @test :lift_z in PreWarmupHMC.centre_candidate_names(two)
+    # A tuple places b before z. The default pool for b then sees a but never b itself.
+    cells = (; a = plain, b = auto, z = offer(:lift_z))
+    t = Target(built, plan; cells)
+    model = PreWarmupHMC.online_rkppl_model(built, plan; cells)
+    @test t.centres.levels == [[1, 2], [3, 4, 5], [6, 7, 8, 9]]
+    @test Base.invokelatest(model.chart_levels.prepared, model.data) == Tuple(t.centres.levels)
+    names = PreWarmupHMC.centre_candidate_names(t)
+    @test names == PreWarmupHMC.centre_candidate_names(model)
+    @test :lift_b in names && :own_b ∉ names && :lift_a ∉ names
+    J, d, N, Kb = length(t.effects), length(t.names), 128, 2
+    rng = Xoshiro(91)
+    X = 0.5randn(rng, N, d)
+    GX = similar(X)
+    for i in 1:N
+        g = zeros(d)
+        t.density(g, X[i, :])
+        GX[i, :] .= g
+    end
+    chains = repeat(1.0:8; inner = 16)
+    w = ones(N)
+    m = ext.few_methods(t; directions = Kb, rows = N)
+    chart, _ = ext.few_refit(m, X, GX, w, zeros(0, 0); chains)
+    k = only(findall(==(:lift_z), names))
+    @test iszero(chart.DF[1:5, k])
+    @test chart.DF[6:9, k] ≈ fill(-1 / 0.3^2, 4) atol = 1e-5
+    family = PreWarmupHMC.configured_family(t, PreWarmupHMC.FewChartFamily(Kb))
+    @test family.levels == 3
+    required = ext.online_min_rows(t, family)
+    @test required == 2 * (1 + family.centre_read + Kb)
+    early, _ = ext.few_refit(m, X, GX, Float64.(1:N .<= required), zeros(0, 0); chains)
+    @test maximum(abs, early.B) < 1e-7
+    @test isdiag(early.Lp) && all(isfinite, early.Lp) && all(>(0), diag(early.Lp))
+    fc = ext.online_frame_control(ext.online_default_control(t, family), t.effects, t.shared, t.form, (;))
+    b = ext.online_chart_bindings(t, family; rows = N, settings = PreWarmupHMC.OnlineSettings(chains = 8))
+    control, stats = b.refit(X, GX, w, chains, 4, fc)
+    row = fill(NaN, ext.online_trace_length(length(stats)))
+    report = (; trace = ext.online_trace_refit(row, stats, true))
+    @test PreWarmupHMC.centre_picks(t, control).z == PreWarmupHMC.centre_picks(model, report).z == (:lift_z,)
+    @test !hasproperty(PreWarmupHMC.centre_picks(t, report), :a)
+    r = 0.2randn(rng, d)
+    mapped = ext.few_frame(m, chart, r)
+    @test ext.few_inverse(m, chart, mapped.x) ≈ r atol = 2e-12
+    h = 1e-6
+    function derivative(i)
+        up, down = copy(r), copy(r)
+        up[i] += h
+        down[i] -= h
+        (ext.few_frame(m, chart, up).f - ext.few_frame(m, chart, down).f) / (2h)
+    end
+    @test mapped.g ≈ derivative.(1:d) rtol = 2e-6 atol = 2e-7
+end
+
+@testset "a single effect has no residual diagonal after the level fit" begin
+    ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
+    N, J = 24, 4
+    rng = Xoshiro(211)
+    T, Z = randn(rng, N, 1), randn(rng, N, J)
+    x = vec(T)
+    y = x .* Z[:, 1]
+    z = x .* Z[:, 2] .+ x.^2
+    F = hcat(zeros(N), y, zeros(N, 2), zeros(N, 2), z, z)
+    G = -5 .* Z .- 4 .* (F[:, 1:J] .+ F[:, J+1:end])
+    cells, counts = [0.0, 2.0, 3.0, 3.0], zeros(3)
+    acc = ext.few_level_start_candidates(Z, T, F, 3, counts, 0, 2)
+    for (i, idx) in enumerate(([1], [2], [3, 4]))
+        acc = ext.few_level_fit_candidates_put(acc, Z, G, ones(N, J), T, F, ones(N), 1, idx, i - 1,
+                                                repeat(1.0:4; inner = 6), cells, counts, 0, 2, 0.0)
+    end
+    @test acc[7] == [0, 0, 1, 0, 2, 0]
+    @test iszero(acc[1][1:2])
+    @test acc[6] ≈ [0 0; -4 0; 0 -4; 0 -4] atol = 1e-5
 end

@@ -241,9 +241,8 @@ function PreWarmupHMC.online_rkppl_model(built::NamedTuple, plan; cells::NamedTu
         append!(coupled, fill(PreWarmupHMC.cell_coupled(site, cell), length(owned)))
         loc_ep = record_wanted(cell.location)
         ls_ep = record_wanted(cell.log_scale)
-        centre_features = PreWarmupHMC.cell_centre_features(site, cell)
         push!(cell_records, (; site, count = length(owned), owned, target = target_val, pieces, loc = loc_ep,
-                               ls = ls_ep, centre_features))
+                               ls = ls_ep))
     end
     isempty(effects) && throw(ArgumentError("`cells` names no effects"))
     allunique(effects) || throw(ArgumentError("cells must own disjoint coordinates"))
@@ -510,7 +509,7 @@ function PreWarmupHMC.online_rkppl_model(built::NamedTuple, plan; cells::NamedTu
     pullback_rows = PureKernel(getfield(@__MODULE__, pb_rows_k_sym);
                                have = (:X, :CMU, :CLS, :CL, :data), want = :OUT)
 
-    centres = _rkppl_centres(built, bp, cell_records, effects, size_ports, has_data, rec_name, backend)
+    centres = _rkppl_centres(built, bp, cells, cell_records, effects, size_ports, has_data, rec_name, backend)
     (; density, prior, pullback, prior_rows, pullback_rows, centres...,
        data, data_names = raw_names, derived_names,
        names, effects, shared, form, coupled, layout = layout_kernel)
@@ -527,34 +526,18 @@ end
 end
 
 # The model graph supplies the basis and its derivative. Slots are reused
-# between cells, with zero padding, rather than forming an all-cell basis.
-function _rkppl_centres(built, bp, records, effects, size_ports, has_data, rec_name, backend)
+# between cells, with zero padding, rather than forming an all-cell basis: the declared features first (slot k a
+# cell's k-th), then one slot for each centre candidate any cell names (Target's layout, target_centres).
+function _rkppl_centres(built, bp, cells, records, effects, size_ports, has_data, rec_name, backend)
     R = ReactiveKernelsPPL
-    width = maximum(r -> length(r.centre_features), records; init = 0)
-    names = unique(Symbol[f for r in records for f in r.centre_features])
+    blocks = accumulate((r, rec) -> last(r) .+ (1:rec.count), records; init = 0:0)
+    (; layout, slots, wanted, exemplar) = PreWarmupHMC.centre_layout(built, bp, cells, blocks, effects)
+    (; width, declared, counts) = layout
+    pool, names = layout.candidates, wanted
     wants = Tuple(unique([names; size_ports]))
     arg_syms = [Symbol(:_f_, i) for i in eachindex(wants)]
     args = Dict(w => a for (w, a) in zip(wants, arg_syms))
-    scalars = Dict{Symbol,Bool}()
-    levels = fill(1, length(records))
-    if width > 0
-        query = R.prepare_query(built, bp, Tuple(names))
-        u0 = zeros(built.layout.total)
-        # which cells' effects each cell's features read, and so the chart's levels (src/target.jl)
-        owners = Dict(i => c for (c, rec) in enumerate(records) for i in rec.owned)
-        reads = [PreWarmupHMC.centre_feature_reads(built, bp, rec.centre_features, owners) for rec in records]
-        levels = PreWarmupHMC.centre_levels([rec.site for rec in records], [rec.centre_features for rec in records],
-                                            reads)
-        raw = Base.invokelatest(query, u0)
-        vals = length(names) == 1 ? (raw,) : raw
-        by_name = Dict(zip(names, vals))
-        for rec in records, name in rec.centre_features
-            v = by_name[name]
-            v isa Real || (v isa AbstractVector && length(v) == rec.count) || throw(ArgumentError(
-                "centre feature `$name` must be scalar or a vector with $(rec.count) entries"))
-            scalars[name] = v isa Real
-        end
-    end
+    levels = layout.levels
     spec_name, pack_name, cut_name = gensym(:centre_features), gensym(:pack_features), gensym(:feature_cut)
     if width == 0
         Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $spec_name(q, data) = begin
@@ -570,8 +553,10 @@ function _rkppl_centres(built, bp, records, effects, size_ports, has_data, rec_n
         total = length(lens) == 1 ? only(lens) : Expr(:call, :+, lens...)
         push!(body, :(F = zeros($total, $width)), :(offset = 0))
         for (i, rec) in enumerate(records)
-            for (k, name) in enumerate(rec.centre_features)
-                val = scalars[name] ? args[name] : :($(args[name])[j])
+            for (k, at, logged) in slots[i]
+                arg = args[names[at]]
+                val = exemplar[at] isa Real ? arg : :($arg[j])
+                logged && (val = :(log($val)))
                 push!(body, :(for j in 1:$(lens[i])
                     F[offset + j, $k] = $val
                 end))
@@ -591,6 +576,36 @@ function _rkppl_centres(built, bp, records, effects, size_ports, has_data, rec_n
             $lhs = $call
             features = $pack_name($(arg_syms...))
         end))
+        if !isempty(pool)
+            # Each effect's cell (its position among the cells) where the cell names candidates, else 0, from the cells'
+            # lengths under the data (read at the first row, as every row has the same).
+            cells_body = Any[]
+            for (i, rec) in enumerate(records)
+                push!(cells_body, :($(lens[i]) = $(_rkppl_length_expr(rec.pieces, args))))
+            end
+            push!(cells_body, :(out = zeros($total)), :(offset = 0))
+            for (i, rec) in enumerate(records)
+                length(slots[i]) > counts[i] && push!(cells_body, :(for j in 1:$(lens[i])
+                    out[offset + j] = $(Float64(i))
+                end))
+                push!(cells_body, :(offset = offset + $(lens[i])))
+            end
+            push!(cells_body, :(counts = zeros($(length(records)))))
+            for (i, rec) in enumerate(records)
+                push!(cells_body, :(counts[$i] = $(counts[i])))
+            end
+            push!(cells_body, :((out, counts)))
+            cells_fn, cells_name = gensym(:candidate_cells_fn), gensym(:candidate_cells)
+            Core.eval(@__MODULE__, :(ReactiveKernels.@traceable function $cells_fn($(arg_syms...))
+                $(cells_body...)
+            end))
+            Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $cells_name(X, data) = begin
+                q = few_row(X, 1)
+                $lhs = $call
+                out = $cells_fn($(arg_syms...))
+            end))
+            candidate_cells = PureKernel(getfield(@__MODULE__, cells_name); have = (:X, :data), want = :out)
+        end
     end
     spec = getfield(@__MODULE__, spec_name)
     features = PureKernel(spec; have = (:q, :data), want = :features)
@@ -659,14 +674,16 @@ function _rkppl_centres(built, bp, records, effects, size_ports, has_data, rec_n
     Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $pb_rows_name(X, C, data) = begin
         out = $pb_rows_fn(X, C, data)
     end))
-    chart = (; centre_width = width, features,
+    cells_part = isempty(pool) ? (;) :
+        (; centre_declared = declared, centre_maximum = layout.maximum, centre_candidates = pool, centre_cells = layout.cells,
+           centre_sites = layout.sites, centre_counts = counts, candidate_cells)
+    chart = (; centre_width = width, cells_part..., features,
        feature_pullback = PureKernel(getfield(@__MODULE__, pb_name); have = (:q, :C, :data), want = :out),
        feature_rows = PureKernel(getfield(@__MODULE__, rows_name); have = (:X, :data), want = :out),
        feature_pullback_rows = PureKernel(getfield(@__MODULE__, pb_rows_name); have = (:X, :C, :data), want = :out))
-    maximum(levels) == 1 && return chart
+    maximum(levels; init = 1) == 1 && return chart
     kernel, fn = _rkppl_chart_levels(built, bp, records, levels, size_ports, has_data, rec_name)
     got = Base.invokelatest(fn, R.entry_data(bp))
-    blocks = accumulate((r, rec) -> last(r) .+ (1:rec.count), records; init = 0:0)
     expected = Tuple(PreWarmupHMC.centre_level_positions(levels, blocks))
     got == expected || error("online_rkppl_model: the chart's levels it derived from ReactiveKernelsPPL's layout give " *
                              "$got on the exemplar's data, not the cells' $expected; please report this")

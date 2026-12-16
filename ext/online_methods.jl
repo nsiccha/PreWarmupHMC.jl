@@ -2081,6 +2081,12 @@ end
 (b::NativeFeaturePullbackRows)(X, C, data)::Matrix{Float64} =
     _native_feature_pullback_rows(b.pullback!, X, C, b.J, b.d, b.F)
 
+struct NativeCandidateCells <: Function
+    cells::Vector{Float64}
+    counts::Vector{Float64}
+end
+(b::NativeCandidateCells)(X, data) = (copy(b.cells), copy(b.counts))
+
 struct NativeChartLevels{L} <: Function
     levels::NTuple{L,Vector{Int}}
 end
@@ -2105,7 +2111,9 @@ function online_bindings(@nospecialize(t::Target))
        feature_rows = NativeFeatureRows(values!, J, F),
        feature_pullback = NativeFeaturePullback(pullback!, d, F),
        feature_pullback_rows = NativeFeaturePullbackRows(pullback!, J, d, F),
-       chart_levels = NativeChartLevels(Tuple(collect(Int, l) for l in levels)))
+       chart_levels = NativeChartLevels(Tuple(collect(Int, l) for l in levels)),
+       candidate_cells = NativeCandidateCells(collect(Float64, PreWarmupHMC.centre_cells(t)),
+                                               PreWarmupHMC.centre_counts(t)))
 end
 
 """

@@ -216,25 +216,26 @@ end
     OnlineWindow(d, n)
 
 The latest `n` learned draws, oldest overwritten first: model points `X` (rows), the model's gradients `GX`, the
-transition each was made at `S` and its log density `LP`.
+transition each was made at `S`, its log density `LP` and its chain `C` (0 for none).
 """
 mutable struct OnlineWindow
     X::Matrix{Float64}
     GX::Matrix{Float64}
     S::Vector{Float64}
     LP::Vector{Float64}
+    C::Vector{Float64}
     next::Int
     filled::Int
 end
 
-OnlineWindow(d::Integer, n::Integer) = OnlineWindow(zeros(n, d), zeros(n, d), zeros(n), zeros(n), 0, 0)
+OnlineWindow(d::Integer, n::Integer) = OnlineWindow(zeros(n, d), zeros(n, d), zeros(n), zeros(n), zeros(n), 0, 0)
 
-function Base.push!(W::OnlineWindow, x::AbstractVector, gx::AbstractVector, s::Real, lp::Real)
+function Base.push!(W::OnlineWindow, x::AbstractVector, gx::AbstractVector, s::Real, lp::Real, chain::Real = 0)
     n = length(W.S)
     i = W.next + 1
     W.X[i, :] .= x
     W.GX[i, :] .= gx
-    W.S[i], W.LP[i] = s, lp
+    W.S[i], W.LP[i], W.C[i] = s, lp, chain
     W.next = (W.next + 1) % n
     W.filled = min(n, W.filled + 1)
     W
@@ -592,7 +593,7 @@ function online_warmup(t::Target, x0::AbstractMatrix, nuts::OnlineTransition, rn
         use = falses(length(new_rows))                                      # the rows learned from
         for (i, (x, gx, lp)) in enumerate(new_rows)
             if all(isfinite, x) && isfinite(lp) && all(isfinite, gx)
-                push!(W, x, gx, transitions, lp)
+                push!(W, x, gx, transitions, lp, div(i - 1, n) + 1)     # `new_rows` holds n rows a chain
                 use[i] = lp >= learn_edge
             end
         end
@@ -745,7 +746,7 @@ function online_warmup(t::Target, x0::AbstractMatrix, nuts::OnlineTransition, rn
         Wk = OnlineWindow(d, window_size(s))
         all_kept = [(q.round, c, q) for c in 1:C for q in S.kept[c]]
         sort!(all_kept; by = item -> (item[1], item[2]))
-        for (_, _, q) in all_kept
+        for (_, c, q) in all_kept
             if chart === nothing
                 x, gx, lp = q.r, q.g, q.f
             else
@@ -753,7 +754,7 @@ function online_warmup(t::Target, x0::AbstractMatrix, nuts::OnlineTransition, rn
                 lp = q.f - chart_log_volume(t, chart_parts(t, chart, x))
             end
             if all(isfinite, x) && isfinite(lp) && all(isfinite, gx)
-                push!(Wk, x, gx, 1.0, lp)
+                push!(Wk, x, gx, 1.0, lp, c)
             end
         end
         kw = Float64.(Wk.S .> 0)

@@ -121,21 +121,37 @@ the caller.
 
 ## The warm-up
 
-For a coupled cell whose conditional centre bends with the shared parameters, declare named model quantities:
+For a coupled cell, the default few-directions chart learns how its conditional centre bends with the shared
+parameters. With `centre_candidates = :model` (the default), it considers each named scalar or cell-length vector
+in the model that reads only shared coordinates, data or effects in earlier levels. It also considers
+the log of each such value the model graph proves positive. The graph supplies the values and their first derivatives.
+
+To keep a quantity in every fit, declare it in `centre_features`. To restrict the optional terms, name them in
+`centre_candidates`. For example, if the model defines `curve`, `interaction` and `rate`, the following cell
+always uses `curve` and lets the chart choose from the other two.
 
 ```julia
 cells = (effects = (location = 0.0, log_scale = :effect_log_scale, target = 0.0,
-                    coupled = true, centre_features = (:curve, :interaction)),)
+                    coupled = true, centre_features = (:curve,), centre_candidates = (:interaction, :rate)),)
 ```
 
 Each feature is scalar or has its cell's effect-vector shape. It may read data, shared parameters and other cells'
-effects, but not its own cell's. The sampler learns its coefficient; the model graph supplies the value and
-derivative. Declare products explicitly as model quantities. Omitting `centre_features` keeps the linear centre.
+effects. The sampler rejects terms that depend on the cell's own effects. Define products explicitly in the model.
 
 The few-directions chart maps cells in dependency order. If a feature of cell B reads effects of cell A, the
 chart maps A first and uses its model values to compute B's centre. Declaration order is irrelevant. Cells
 whose effects no feature reads share the last level. Each level fits its own directions. The sampler rejects
 cycles and names the cells and features involved.
+
+Both explicit tuples establish the order. The automatic pool can also put uncoupled cells first when
+a candidate reads their effects. It skips unresolved reads and never uses effects of the same or a later level.
+The candidate tuple adds no logs. To keep the linear centre, set `centre_candidates = :none` and omit
+`centre_features`.
+
+At each refit the chart trains on odd chains and scores on even chains, then swaps the groups. For each cell it
+adds the candidate that most reduces held-out centre loss, stopping when none improves it by at least 1%.
+`PreWarmupHMC.FewChartFamily(8; centre_slots = 8)` allows eight slots per cell. Declared terms count first and
+are always retained, even if they exceed the limit.
 
 Both the resumable entries and `online_warmup` with `ending = :evidence` fit chart candidates without the
 newest segment, then compare them on that segment. They check changes in shared positions and gradients,
@@ -169,6 +185,12 @@ function warmup(entries, seeds, state)
 end
 state, draws = warmup(entries, seeds, PreWarmupHMC.online_start(entries, x0[:, 1:16]))
 ```
+
+Inside the loop, `PreWarmupHMC.centre_picks(model, reports)` gives each cell's proposed names at a refit,
+even if the sampler rejects the chart. With candidate slots it returns `nothing` between refits.
+`PreWarmupHMC.centre_picks(model, state.control)` gives the names with nonzero coefficients in the active chart.
+Regenerate emitted entries and start a fresh state when upgrading to automatic centres. The learning window
+now records chain identifiers and the trace appends candidate indices after its scalar fields.
 
 Each call's `reports` also hold `progress`, `learning` and the latest diagnostics. The last look's estimates are
 `state.ess_bulk`, `state.ess_tail` and `state.rhat`. For all kept draws, `state.n_kept_divergent` counts divergences
