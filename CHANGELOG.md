@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.1.42
+
+- **Chains stepped in groups move data that grows with the number of chains, not with its square.**
+  Each group used to take and return arrays for all chains, whichever it stepped, and
+  `online_absorb` copied the whole record once per group. `online_group` now takes and returns its
+  own chains only.
+  - **`online_join(E, record, parts, groups)` replaces `online_absorb`.** It puts all groups' parts
+    back into the record in one call. The compiled entry `groups.absorb` is gone.
+  - **A host that runs emitted entries cuts and joins the arrays itself.** `groups.per_chain` names
+    the group entry's inputs and outputs that hold something a chain. Each is one unbroken block a
+    chain along its last axis, in chain order and all of one size, so a block's size is the array's
+    length over the number of chains. The other inputs are the same for every group. The entry no
+    longer takes `mine`: it steps every chain it is given.
+  - `online_group` takes the chains' numbers (`[1, 3]`, `1:4`) or, as before, a mask over all chains.
+- **The learning buffer holds a draw per column:** the state's `LX` and `LGX` are now coordinates by
+  draws. An ended transition writes its own column, where it used to copy every chain's buffer.
+  Regenerate emitted entries and start new states after upgrading.
+- **Native groups called from several tasks run one after another.** They share buffers with the
+  model's native functions, so running them at once could mix up their results, although the
+  documentation allowed it. Emitted entries are not affected.
+
 ## 0.1.41
 
 - **Chains no longer wait for each other while the chart is learned.** Learning used to run

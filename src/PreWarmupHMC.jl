@@ -177,14 +177,20 @@ With the default window of 16,000 rows (when `settings.window` is 0) that was ab
 scoring and 8 MB for sampling. A smaller `rows` (at least the family's `min_rows`) or `settings.window` reduces
 window storage proportionally. Fewer chains or a smaller `capacity` reduce storage for kept draws.
 
-With `groups = true` the result also holds, in `groups`, three entries that run the chains in groups:
-[`online_group`](@ref) steps any subset of the chains from one barrier to the next, [`online_absorb`](@ref) copies a
-group's chains into the coordinator's record, and [`online_coordinate`](@ref) does the work at a barrier. Every grouping
-gives the draws `step` gives, bit for bit. The entries are `groups.group`, `groups.absorb` and `groups.coordinate`,
-emitted as `step` is (`cpp_source(entries.groups.group; bindings = (; bindings.variates, bindings.advance_model,
-bindings.advance_frame, bindings.model_rows, bindings.frame_rows, bindings.sits))`, `cpp_source(entries.groups.absorb)`,
-`cpp_source(entries.groups.coordinate; bindings)`). A group's entry holds only its chains' state, the barrier's few
-values and its buffers for the barrier; the window and the store stay with the coordinator.
+With `groups = true` the result also holds, in `groups`, two entries that run the chains in groups:
+[`online_group`](@ref) steps any of the chains from one barrier to the next, and [`online_coordinate`](@ref) does the
+work at a barrier. Every grouping gives the draws `step` gives, bit for bit. The entries are `groups.group` and
+`groups.coordinate`, emitted as `step` is (`cpp_source(entries.groups.group; bindings = (; bindings.variates,
+bindings.advance_model, bindings.advance_frame, bindings.model_rows, bindings.frame_rows, bindings.sits))`,
+`cpp_source(entries.groups.coordinate; bindings)`).
+
+A group's entry takes and returns its own chains only, with the barrier's few values that all groups share, so what
+the groups move at a barrier grows with the number of chains and not with its square; the window and the store stay
+with the coordinator. `groups.per_chain` names the entry's `inputs` and `outputs` that hold something a chain. Each of
+those arrays is one unbroken block a chain along its last axis (an emitted entry's memory, column-major, holds them one
+after another), in chain order and all of one size: its length over the number of chains. So a host that runs emitted
+entries cuts a group's blocks out of each input in `per_chain.inputs`, passes the others whole, and writes each
+output's blocks back to the same chains' places in its record, as [`online_join`](@ref) does natively.
 
 With the model's `layout` (a pure kernel `data -> (effects, shared, form)`; a `model` record's own, as
 [`online_rkppl_model`](@ref) gives it) the result also holds `entry_inputs`, a fourth entry that gives a dataset's
@@ -204,8 +210,8 @@ effects chart's refit; see `entries.inputs.levels`) and the inputs entry takes `
 prepared for the settings they are built with.
 
 The chain count of a call is the columns of `X0` for `start` and `carried`, of the state's `R` for the others. `seeds`,
-`mine`, `carried`'s `log_step` and every input that holds one entry or one column a chain (the state's `F`, `X`,
-`log_step`, `next_t`, `warming`, `kept` and the like, a group's part in `absorb`) must hold as many, or the call throws
+`carried`'s `log_step` and every input that holds one entry or one column a chain (the state's `F`, `X`,
+`log_step`, `next_t`, `warming`, `kept` and the like) must hold as many, or the call throws
 `DimensionMismatch`: an emitted entry, which takes arrays of any length, returns status 1 and writes no output.
 """
 function online_entries end
@@ -515,28 +521,33 @@ Neither fraction is a share of a preset warm-up length; there is none, and no re
 function online_step end
 
 """
-    online_group(E, seeds, record, mine; data = E.inputs.data) -> part
+    online_group(E, seeds, record, chains; data = E.inputs.data) -> part
 
-One group's step, for entries built with `online_entries(...; groups = true)`: the chains `mine` (a `Bool` mask over
-the chains) from the last barrier to the next, from their state in `record` and the last barrier's values there: the
-rounds to the end of the batch, in learning as in the stream. It returns the group's
-chains' state and what the barrier needs; pass it to [`online_absorb`](@ref) with the same `mine`. Groups read nothing
-of each other, so they can run at once (threads, workers, devices), each from the same `record`.
+One group's step, for entries built with `online_entries(...; groups = true)`: the chains `chains` (their numbers, or a
+`Bool` mask over all chains) from the last barrier to the next, from their state in `record` and the last barrier's
+values there: the rounds to the end of the batch, in learning as in the stream. `seeds` and `record` are all chains'.
+The result holds these chains only, in the order given: their state and what the barrier needs. Pass it to
+[`online_join`](@ref) with the same `chains`.
+
+Groups read nothing of each other, so emitted entries can run them at once (workers, devices), each from the same
+record. Natively the groups of one `E` run one after another, also when called from several tasks: they share the
+model's native functions, whose buffers one group uses at a time. The entry is prepared once for each size of group.
 """
 function online_group end
 
 """
-    online_absorb(E, record, part, mine) -> record
+    online_join(E, record, parts, groups) -> record
 
-Copies the chains `mine` of a group's `part` ([`online_group`](@ref)) into the coordinator's `record`.
+Puts the `parts` that [`online_group`](@ref) returned for the `groups` back into the coordinator's `record`, all in one
+call: `parts[i]` holds the chains `groups[i]`. No chain may be in two groups. The given `record` stays as it is.
 """
-function online_absorb end
+function online_join end
 
 """
     online_coordinate(E, seeds, record; stop = false, data = E.inputs.data, carried = nothing) -> (record, reports)
 
 The work at a barrier, for entries built with `online_entries(...; groups = true)`. Once every chain has run since the
-last barrier ([`online_group`](@ref), then [`online_absorb`](@ref)), it does what that phase needs:
+last barrier ([`online_group`](@ref), then [`online_join`](@ref)), it does what that phase needs:
 
 - in learning: the window, the refit, the step sizes and the evidence that ends learning;
 - in the stream: it replays the warming chains' reports in (round, chain) order through the pooled step size, merges
@@ -547,14 +558,12 @@ Then it prepares what the next stretch needs before any group runs: the first st
 
     record, reports = online_coordinate(E, seeds, online_start(E, X0))
     while !reports.finished
-        parts = [online_group(E, seeds, record, m) for m in masks]     # at once, if wanted
-        for (m, p) in zip(masks, parts)
-            record = online_absorb(E, record, p, m)
-        end
+        parts = [online_group(E, seeds, record, g) for g in groups]
+        record = online_join(E, record, parts, groups)
         record, reports = online_coordinate(E, seeds, record)
     end
 
-`masks` is any partition of the chains, and it may change from one barrier to the next. Every grouping gives the
+`groups` is any partition of the chains, such as `[1:4, 5:8]`, and it may change from one barrier to the next. Every grouping gives the
 draws [`online_step`](@ref) gives, bit for bit.
 
 `stop`, `data` and `carried` are as for `online_step`. A `stop` after the groups have run keeps their stretch. The

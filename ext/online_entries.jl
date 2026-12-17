@@ -139,8 +139,8 @@ end
     learned = false
     transitions = 0
     segments = 0
-    LX = online_nan_matrix(learn_slots * C, dim)
-    LGX = online_nan_matrix(learn_slots * C, dim)
+    LX = online_nan_matrix(dim, learn_slots * C)
+    LGX = online_nan_matrix(dim, learn_slots * C)
     LLP = online_nan_fill(learn_slots * C)
     Lcount = online_int_zeros(C)
     Lacc = online_zeros(C)
@@ -327,8 +327,8 @@ end
     last_move = -1.0
     transitions = 0
     segments = 0
-    LX = online_nan_matrix(learn_slots * C, dim)
-    LGX = online_nan_matrix(learn_slots * C, dim)
+    LX = online_nan_matrix(dim, learn_slots * C)
+    LGX = online_nan_matrix(dim, learn_slots * C)
     LLP = online_nan_fill(learn_slots * C)
     Lcount = online_int_zeros(C)
     Lacc = online_zeros(C)
@@ -514,14 +514,18 @@ end
 # The step's routines are written once, here, and spliced into the points that run them:
 #
 # - `online_step_point`: every chain, from a state to the next report point (`step`);
-# - `online_group_point`: the chains `mine`, from the last barrier to the next (`group`);
-# - `online_absorb_point`: a group's chains copied into the coordinator's record (`absorb`);
-# - `online_coord_point`: the work at a barrier, from every chain's state and the groups' records (`coordinate`).
+# - `online_group_point`: a group's chains, from the last barrier to the next (`group`);
+# - `online_coord_point`: the work at a barrier, from every chain's state and what the groups left (`coordinate`).
 #
 # ReactiveKernelMethods compiles a point's routine with every parameter of the point as an input, so a group's point
 # has only what a group reads and writes: the window and the store (several MB at EpiNow2's sizes) stay with the
 # coordinator. Between two barriers a chain reads nothing of the others (`barrier!`), so the groups can run at once,
 # and any grouping gives the draws `step` gives.
+#
+# A group's entry takes and returns its own chains only, so what the groups move at a barrier grows with the chains and
+# not with their square. Every array that holds something a chain (`GROUP_SLICED`) is one unbroken block a chain along
+# its last axis, in chain order, all blocks of one size: the host cuts out a group's blocks and puts the returned ones
+# back (natively `online_group` and `online_join`).
 
 # What the step takes that is the same on every call.
 const STEP_FIXED = (:seeds, :n_seg, :max_depth, :effects, :shared, :form, :default_control, :band, :bulk_band,
@@ -548,25 +552,28 @@ const GROUP_CHAINS = (:R, :F, :G, :X, :LP, :GX, :next_t, :step, :start, :PR, :PF
 #   its trajectories (`w_div`), each sampling chain's kept draws (`g_*`, model coordinates; `g_n` a chain);
 # - `ran`: the chains that have run since the last barrier.
 const GROUP_OUT = (:r_round, :r_acc, :r_step, :r_n, :g_X, :g_F, :g_G, :g_round, :g_acc, :g_steps, :g_div, :g_n, :w_div, :ran)
-# What a group reads besides: the fixed inputs it uses, its chains (`mine`) and the last barrier's values.
+# What a group reads besides: the fixed inputs it uses and the last barrier's values.
 const GROUP_FIXED = (:seeds, :n_seg, :max_depth, :effects, :shared, :form, :target, :growth, :own_gain,
-    :rounds_per_batch, :data, :mine, :phase, :control, :inverse_mass, :metric_directions, :metric_variances,
+    :rounds_per_batch, :data, :phase, :control, :inverse_mass, :metric_directions, :metric_variances,
     :warming, :own_step, :rounds, :log_step)
 const GROUP_BINDINGS = (:variates, :advance_model, :advance_frame, :model_rows, :frame_rows, :sits)
+# The inputs of a group's entry that hold one block a chain, its outputs among them. It shares the others with every
+# other group.
+const GROUP_OUTPUTS = (GROUP_CHAINS..., GROUP_OUT...)
+const GROUP_SLICED = (:seeds, :warming, :own_step, :log_step, GROUP_OUTPUTS...)
 
 # Each point's parameters, in order.
 const STEP_PARAMS = (STEP_FIXED..., ONLINE_STATE..., ONLINE_REPORTS..., STEP_BINDINGS...)
 const GROUP_PARAMS = (GROUP_FIXED..., GROUP_CHAINS..., GROUP_OUT..., GROUP_BINDINGS...)
 const COORD_PARAMS = (STEP_FIXED..., ONLINE_STATE..., GROUP_OUT..., ONLINE_REPORTS..., STEP_BINDINGS...)
 
-# The inputs that hold one entry a chain, and one column a chain, under the names every point takes them by (a group's
-# part in `absorb` with the prefix `b_`). The chain count of a call is the record's, the columns of `R`, and each of
+# The inputs that hold one entry a chain, and one column a chain, under the names every point takes them by. The chain count of a call is the record's, the columns of `R`, and each of
 # these a point takes must hold as many. A natively prepared entry refuses any other call already, since its
 # preparation fixes every input's axes; an emitted one sizes its arrays at run time, so without
 # the check a `seeds` one short ran one chain fewer and returned status 0. The blocks of a kind a chain (the store
 # `KS`, the learning buffer `LX`, a batch's `r_*` and `g_*`) are sized by run-time settings and left to the bounds
 # checks.
-const CHAIN_ENTRIES = (:seeds, :mine, :F, :LP, :log_step, :next_t, :lp_now, :step, :own_reports, :own_steps,
+const CHAIN_ENTRIES = (:seeds, :F, :LP, :log_step, :next_t, :lp_now, :step, :own_reports, :own_steps,
     :own_metric_since, :own_step_since, :own_start, :completed, :own_step, :warming, :settled_pooled, :start, :PF,
     :Pacc, :Pn, :Pdiv, :ended_round, :kept, :kept_divergent, :counted, :kstored, :Lcount, :Lacc, :Lsteps, :Ldiv, :r_n, :g_n, :w_div,
     :ran, TREE_ENTRIES...)
@@ -577,10 +584,9 @@ const CHAIN_COLUMNS = (:R, :G, :X, :GX, :PR, :PG, TREE_COLUMNS...)
 # assigns it to `chains_checked` first and leaves its `C = length(seeds)` as it is: each routine writes `C` by that
 # one recipe, which keeps it a size JAX knows while it traces (ReactiveKernelMethods 0.1.53's `jax_source(...; data)`).
 function online_chains_checked(params)
-    named(f) = (s = String(f); startswith(s, "b_") ? Symbol(s[3:end]) : f)
     foldl(params; init = :(size(R, 2))) do C, f
-        named(f) in CHAIN_ENTRIES ? :(online_same_chains($C, length($f))) :
-        named(f) in CHAIN_COLUMNS && f !== :R ? :(online_same_chains($C, size($f, 2))) : C
+        f in CHAIN_ENTRIES ? :(online_same_chains($C, length($f))) :
+        f in CHAIN_COLUMNS && f !== :R ? :(online_same_chains($C, size($f, 2))) : C
     end
 end
 
@@ -638,18 +644,18 @@ const ROUTINE_SEARCH = :(search!(todo) = begin
 end)
 
 # Learning in rounds, so that chains never wait for each other.
-# Each chain in `mine` runs its own transitions at its own step size, one
+# Each chain runs its own transitions at its own step size, one
 # after another, from the last barrier to the end of the batch (`rounds_per_batch` rounds), as the stream does: a
 # chain whose trajectory ends starts its next one in the next round, and a trajectory still running at the batch end
 # goes on in the next batch. So every chain reaches a barrier after the same number of rounds, whatever its
-# trajectories' lengths, and none waits for another. Each ended transition puts its row (model coordinates) in its
-# chain's block of `learn_slots` rows of the learning buffer (`LX`, `LGX`, `LLP`; chain c's in rows
+# trajectories' lengths, and none waits for another. Each ended transition puts its draw (model coordinates) in its
+# chain's block of `learn_slots` columns of the learning buffer (`LX`, `LGX`, `LLP`; chain c's in columns
 # `(c - 1) learn_slots + 1 ..`, the newest overwriting the oldest), and adds to its chain's acceptance, leapfrog steps
 # and divergences since the last barrier (`Lacc`, `Lsteps`, `Ldiv`; `Lcount` transitions).
 const SEGMENT_HEAD = quote
     dim = size(R, 1)
     C = length(seeds)
-    slots = div(size(LX, 1), C)
+    slots = div(size(LX, 2), C)
     charted = control[1] != 0.0
     fc = online_frame_control(control, effects, shared, form, data)
     threshold = 1000.0
@@ -661,11 +667,9 @@ const LEARN_ROUNDS = quote
         now_round = now_round + 1
         next_round = now_round + 1
         for c in 1:C
-            if mine[c]
-                advance!(c)
-            end
+            advance!(c)
         end
-        done = online_tree_done(Ttree, mine)
+        done = online_tree_done(Ttree)
         for c in 1:C
             if done[c]
                 land!(c)
@@ -695,9 +699,9 @@ const LEARN_ROUNDS = quote
                 new_LP = online_first(LRLP)
                 LP[c] = new_LP
                 slot = (c - 1) * slots + Lcount[c] % slots + 1
-                LX = online_with_rows(LX, slot, LRX)
-                LGX = online_with_rows(LGX, slot, LRGX)
-                LLP = online_with_entries(LLP, slot, LRLP)
+                LX[:, slot] = new_X
+                LGX[:, slot] = new_GX
+                LLP[slot] = new_LP
                 new_count = Lcount[c] + 1
                 Lcount[c] = new_count
                 acc_c = Pacc[c]
@@ -717,7 +721,7 @@ end
 
 # At a batch end once the chains have ended at least `n_seg` transitions a chain since the last barrier, together (a
 # chain stuck in a long trajectory may have ended none): the window, the refit where one is due, the step sizes and the evidence that
-# ends learning (`online_warmup`'s loop body from the window on), from the learning buffer's rows. A chain's
+# ends learning (`online_warmup`'s loop body from the window on), from the learning buffer. A chain's
 # acceptance is its mean since the last barrier, or `target` (which leaves its step size as it is) if it ended no
 # transition. The clock `transitions` moves by the transitions a chain on average. The buffer is emptied for the next.
 const LEARN_BARRIER = quote
@@ -725,12 +729,12 @@ const LEARN_BARRIER = quote
     acceptance = online_mean_or(Lacc, Lcount, target)
     steps_taken = online_copy(Lsteps)
     seg_div = online_copy(Ldiv)
-    NX = online_copy(LX)
-    NGX = online_copy(LGX)
+    NX = online_transpose(LX)
+    NGX = online_transpose(LGX)
     NLP = online_copy(LLP)
-    LX = online_nan_matrix(size(NX, 1), dim)
-    LGX = online_nan_matrix(size(NGX, 1), dim)
-    LLP = online_nan_fill(length(NLP))
+    LX = online_nan_matrix(dim, slots * C)
+    LGX = online_nan_matrix(dim, slots * C)
+    LLP = online_nan_fill(slots * C)
     Lcount = online_int_zeros(C)
     Lacc = online_zeros(C)
     Lsteps = online_int_zeros(C)
@@ -1292,7 +1296,7 @@ const ROUTINE_LOOK = :(look!(forced) = begin
 end)
 
 # A group's stretch of the stream, from the last barrier to the next (`rounds_per_batch` rounds): the rounds in which a
-# trajectory of a chain in `mine` ends, in order. A warming chain's report is recorded for the pooled step size and
+# trajectory ends, in order. A warming chain's report is recorded for the pooled step size and
 # sets its own next step size, as the pooled step size's method would (`online_own_next`); a sampling chain's
 # trajectory end is a kept draw. No chain reads another's state, so the coordinator, replaying the reports in (round,
 # chain) order (`online_reports_at`), finds every warming chain's own step size as the group did.
@@ -1306,11 +1310,9 @@ const GROUP_STREAM = quote
         now_round = now_round + 1
         next_round = now_round + 1
         for c in 1:C
-            if mine[c]
-                advance!(c)
-            end
+            advance!(c)
         end
-        done = online_tree_done(Ttree, mine)
+        done = online_tree_done(Ttree)
         for c in 1:C
             if done[c]
                 new_R = online_column(PR, c)
@@ -1365,7 +1367,7 @@ end
     # One batch of learning rounds of every chain, then, once they have ended enough transitions, the window, the
     # refit, the step sizes and the evidence that ends learning (`online_warmup`'s loop body).
     learn!() = begin
-        $(online_statements(SEGMENT_HEAD, :(mine = online_bools(C, true)), LEARN_ROUNDS)...)
+        $(online_statements(SEGMENT_HEAD, LEARN_ROUNDS)...)
         rounds = next_batch + 0
         trace = online_nan_like(trace)
         if online_int_sum(Lcount) >= n_seg * C
@@ -1394,7 +1396,6 @@ end
         kept_F = online_zeros(buf)
         kept_G = online_zeros_matrix(dim, buf)
         nobody_arrived = online_zeros(C)
-        everyone = online_bools(C, true)
         charted = control[1] != 0.0
         fc = online_frame_control(control, effects, shared, form, data)
         yielded = false
@@ -1406,7 +1407,7 @@ end
                 advance!(c)
             end
             was_warming = online_copy(warming)
-            done = online_tree_done(Ttree, everyone)
+            done = online_tree_done(Ttree)
             ended = online_ended(done, was_warming)
             if online_any(ended)
                 ended_mask = online_mask_float(ended)
@@ -1521,7 +1522,7 @@ end
     end
 end
 
-# A group's step: the chains `mine` from the last barrier to the next, from their state and the last
+# A group's step: the chains it is given from the last barrier to the next, from their state and the last
 # barrier's values. In learning (phase 1) one segment of each; in the stream (phase 3) the rounds to the end of the
 # batch (`GROUP_STREAM`). In any other phase it runs nothing: the coordinator's call before it moves the run on.
 @eval @kernel online_group_point($(GROUP_PARAMS...)) = begin
@@ -1537,45 +1538,7 @@ end
         if phase == 3
             $(online_statements(GROUP_STREAM)...)
         end
-        ran = online_or(ran, mine)
-    end
-end
-
-# A group's chains, copied from its record (`b_` and the name) into the coordinator's: chain `c`'s columns, entries or
-# rows of every field a group returns (`GROUP_CHAINS`, `GROUP_OUT`). Of the kept draws' positions and gradients
-# (`ABSORB_KEPT`), `rounds_per_batch` columns a chain, only the columns that hold draws are copied, one by one.
-const ABSORB_FIELDS = (GROUP_CHAINS..., GROUP_OUT...)
-const ABSORB_KEPT = (:g_X, :g_G)
-online_absorbed(f::Symbol) = Symbol(:b_, f)
-const ABSORB_PARAMS = (:mine, :n_seg, :rounds_per_batch, ABSORB_FIELDS..., map(online_absorbed, ABSORB_FIELDS)...)
-online_absorb_part(f::Symbol) =
-    f in (:R, :G, :X, :GX, :PR, :PG) || f in TREE_COLUMNS ? (:online_take_columns, :one) :
-    f in (:LX, :LGX) ? (:online_take_rows, :ls) :
-    f === :LLP ? (:online_take_entries, :ls) :
-    f in (:r_round, :r_acc, :r_step, :g_F, :g_round, :g_acc, :g_steps, :g_div) ? (:online_take_entries, :W) :
-    (:online_take_entries, :one)
-
-@eval @kernel online_absorb_point($(ABSORB_PARAMS...)) = begin
-    absorb!() = begin
-        chains_checked = $(online_chains_checked(ABSORB_PARAMS))
-        one = 1
-        ls = div(size(LX, 1), length(mine))
-        W = rounds_per_batch + 0
-        C = length(mine)
-        for c in 1:C
-            if mine[c]
-                taken = b_g_n[c] + 0
-                for j in 1:taken
-                    slot = (c - 1) * W + j
-                    new_kept_X = online_column(b_g_X, slot)
-                    g_X[:, slot] = new_kept_X
-                    new_kept_G = online_column(b_g_G, slot)
-                    g_G[:, slot] = new_kept_G
-                end
-            end
-        end
-        $(map(f -> (h = online_absorb_part(f); :($f = $(h[1])($f, $(online_absorbed(f)), mine, $(h[2])))),
-              filter(f -> !(f in ABSORB_KEPT), ABSORB_FIELDS))...)
+        ran = online_bools(C, true)
     end
 end
 
@@ -1584,7 +1547,7 @@ end
 # evidence (`LEARN_BARRIER`). In the stream: the reports replayed in (round, chain) order through the pooled step
 # size, the kept draws merged in that order, the barrier's endings (`barrier!`), the window and the store, and the
 # look. Then the first searches (phase 0) or the stream's start (phase 2). A host calls `start` or `carried`, then
-# `coordinate`, then each group, `absorb` for each and `coordinate`, until `finished`.
+# `coordinate`, then each group and, with every group's blocks back in the record, `coordinate`, until `finished`.
 @eval @kernel online_coord_point($(COORD_PARAMS...)) = begin
     $ROUTINE_SEARCH
 

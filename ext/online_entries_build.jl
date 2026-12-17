@@ -227,7 +227,7 @@ are the step entry's inputs that stay the same on every call but the seeds, `sta
 right shapes and `reports0` the empty reports. With the model's `layout`, `entry_inputs` is the entry that gives a
 dataset's inputs from its runtime data (online_inputs.jl), compiled with `entry_inputs_bindings` and prepared natively
 (`entry_inputs_prepared`, by ReactiveKernels for data of any size); `nothing` without one. With `groups = true`,
-`groups` holds the group, absorb and coordinate entries; `nothing` without.
+`groups` holds the group and coordinate entries; `nothing` without.
 
 Each entry is compiled when it is first read and prepared when it is first run (or its prepared form first read), and
 then kept, so entries hold only what their calls need: a compiled entry keeps an example of every value it computes
@@ -289,7 +289,7 @@ entry_built(E::OnlineEntries, kind::Symbol, part::Symbol = :compiled) =
 
 # An exemplar of the state (`ONLINE_STATE`): its layout and cold-start defaults, for `d` coordinates, `C` chains,
 # `J` effects, `p` shared values, a window of `N` rows, `F` flat segments, a chart's control of `L` numbers, a
-# store of `K` kept draws a chain and a learning buffer of `learn_slots` rows a chain (`2 settings.segment`).
+# store of `K` kept draws a chain and a learning buffer of `learn_slots` columns a chain (`2 settings.segment`).
 function online_state_exemplar(d, C, J, p, N, F, L, K, rank = 8; learn_slots::Integer = 10, max_depth::Integer = 10)
     k = min(d, rank)
     z, i, b, M = zeros(C), zeros(Int, C), fill(false, C), zeros(d, C)
@@ -298,8 +298,8 @@ function online_state_exemplar(d, C, J, p, N, F, L, K, rank = 8; learn_slots::In
        inverse_mass = ones(d), metric_directions = zeros(d, k), metric_variances = ones(k),
        WX = zeros(N, d), WGX = zeros(N, d), WS = zeros(N), WLP = zeros(N), WC = zeros(N), wnext = 0,
        wfilled = 0, lp_now = fill(-Inf, C), learning_reference = zeros(C, 4 * p + 1), refit_at = 0.0, in_since = -1.0, ring = zeros(F), losses = 0.0, mark = 0.0, since = -1.0,
-       last_move = -1.0, learned = false, transitions = 0, segments = 0, LX = fill(NaN, learn_slots * C, d),
-       LGX = fill(NaN, learn_slots * C, d), LLP = fill(NaN, learn_slots * C), Lcount = i, Lacc = z, Lsteps = i,
+       last_move = -1.0, learned = false, transitions = 0, segments = 0, LX = fill(NaN, d, learn_slots * C),
+       LGX = fill(NaN, d, learn_slots * C), LLP = fill(NaN, learn_slots * C), Lcount = i, Lacc = z, Lsteps = i,
        Ldiv = i, learned_at = 0, n_nuts = 0, n_first_step = 0,
        n_model_evaluations = 0, n_divergent = 0, n_kept_divergent = 0, n_kept_nuts = 0, step = z, pool_count = 0.0, metric_since = 0.0,
        step_count = 0.0, step_weight = 0.0, inverse_step = 0.0, pool_log_step = 0.0, step_lag = 0.0, step_since = 0.0,
@@ -349,7 +349,7 @@ function weigh_entry(d::Integer, N::Integer, ess_target::Real; prepare::Bool = t
 end
 
 # The exemplars of every local value one entry computes, for compiling it: `kind` is an entry kind (`:start`,
-# `:carried`, `:draws`, `:frame`, `:result`, `:step`) or `:groups` for the group, absorb and coordinate entries'. Only
+# `:carried`, `:draws`, `:frame`, `:result`, `:step`) or `:groups` for the group and coordinate entries'. Only
 # that kind's are made, since some are as large as the window or the chains' store.
 function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol, rank, numbers::Integer)
     kind in (:start, :carried, :draws, :scaled_draws, :frame, :result, :step, :groups) || throw(ArgumentError("no entry $kind"))
@@ -452,19 +452,18 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol, rank, nu
         rhat_all = 0.0, awhich = (bC, 0), acounted = bC, acut = 0, astored = 0, adiag = (0.0, 0.0, 0.0, false),
         afinite = false, gradients = 0.0, z_agree = 0.0, need = 0.0, agreement = (0.0, false), z_cut = 0.0, reached_b = false,
         # chains in groups: a segment's chains and divergences, a group's stretch of the stream, the
-        # coordinator's replay and merge, the absorb entry's widths
-        mine = bC, chain_div = 0, seg_div = zeros(Int, C), slot = 0, acc_c = 0.0, acc_r = 0.0, step_r = 0.0,
+        # coordinator's replay and merge
+        chain_div = 0, seg_div = zeros(Int, C), slot = 0, acc_c = 0.0, acc_r = 0.0, step_r = 0.0,
         raw = 0.0, own_c = 0.0, own_now = 0.0, new_w = 0, new_n = 0,
         at = (zeros(C), zeros(C), zeros(C), false, zeros(Int, C)), r_used = zeros(Int, C),
-        step_at = zeros(C), order_count = (zeros(Int, B), 0), order = zeros(Int, B), all_ran = false, one = 0, W = 0,
+        step_at = zeros(C), order_count = (zeros(Int, B), 0), order = zeros(Int, B), all_ran = false,
         span = 0, r = 0,
         # every point: its chain count, checked
         chains_checked = 0)
     # each point takes the hints of its locals: a name it holds as a parameter takes its input's layout
     hints_for(params) = NamedTuple(k => v for (k, v) in pairs(step) if !(k in params))
     kind === :step ? hints_for(STEP_PARAMS) :
-    (; group = hints_for(GROUP_PARAMS), coord = hints_for(COORD_PARAMS),
-       absorb = (; chains_checked = 0, C = 0, one = 0, ls = 0, W = 0, taken = 0, slot = 0, new_kept_X = v, new_kept_G = v))
+    (; group = hints_for(GROUP_PARAMS), coord = hints_for(COORD_PARAMS))
 end
 
 # An exemplar of what a group leaves for the barrier (`GROUP_OUT`), for `d` coordinates, `C` chains and batches of `W`
@@ -675,32 +674,45 @@ function build_entry_part(E::OnlineEntries, kind::Symbol, ::Val{:value})
     end
     kind === :groups || throw(ArgumentError("no part $kind"))
     q.groups || return nothing
-    online_group_entries(entry_part(E, :step, :inputs), plan_state(q), E.bindings, plan_hints(q, :groups),
-                         q.d, q.C, q.n_seg, q.rounds_per_batch; q.prepare)
+    online_group_entries(entry_part(E, :step, :inputs), E.bindings, q)
 end
 
-# The group, absorb and coordinate entries, from the step's inputs and its start state's layout.
-function online_group_entries(step_inputs, state0, bindings, hints, d, C, n, W; prepare::Bool)
-    out0 = online_group_out_exemplar(d, C, n, W)
-    group_inputs = merge(NamedTuple{GROUP_FIXED}(map(k -> k === :mine ? fill(true, C) : step_inputs[k], GROUP_FIXED)),
-                         NamedTuple{GROUP_CHAINS}(map(k -> state0[k], GROUP_CHAINS)), out0)
-    group = compile_state_transition(online_group_point, :group!, group_inputs;
-                                     bindings = NamedTuple{GROUP_BINDINGS}(map(k -> bindings[k], GROUP_BINDINGS)),
-                                     hints = hints.group, outputs = (GROUP_CHAINS..., GROUP_OUT...))
-    record0 = merge(state0, out0)
-    fields = NamedTuple{ABSORB_FIELDS}(map(k -> record0[k], ABSORB_FIELDS))
-    absorb_inputs = merge((; mine = fill(true, C), n_seg = n, rounds_per_batch = W), fields,
-                          NamedTuple{map(online_absorbed, ABSORB_FIELDS)}(values(fields)))
-    absorb = compile_state_transition(online_absorb_point, :absorb!, absorb_inputs; hints = hints.absorb,
-                                      outputs = ABSORB_FIELDS)
+# The group and coordinate entries, from the step's inputs and the entries' plan `q`. `group` is compiled for a group of
+# all `q.C` chains; an emitted one sizes its arrays at run time and takes any number. `steppers` prepares it natively for
+# each size of group that runs.
+function online_group_entries(step_inputs, bindings, q)
+    out0 = online_group_out_exemplar(q.d, q.C, q.n_seg, q.rounds_per_batch)
+    group_bindings = NamedTuple{GROUP_BINDINGS}(map(k -> bindings[k], GROUP_BINDINGS))
+    function group_of(C)
+        sized = merge(q, (; C))
+        record = merge(plan_state(sized), online_group_out_exemplar(q.d, C, q.n_seg, q.rounds_per_batch))
+        inputs = NamedTuple{(GROUP_FIXED..., GROUP_OUTPUTS...)}(map((GROUP_FIXED..., GROUP_OUTPUTS...)) do k
+            k === :seeds ? collect(eltype(step_inputs.seeds), 1:C) : k in GROUP_SLICED ? record[k] : step_inputs[k]
+        end)
+        entry = compile_state_transition(online_group_point, :group!, inputs; bindings = group_bindings,
+                                         hints = plan_hints(sized, :groups).group, outputs = GROUP_OUTPUTS)
+        entry, inputs
+    end
+    group, group_inputs = group_of(q.C)
     coordinate = compile_state_transition(online_coord_point, :coordinate!, merge(step_inputs, out0); bindings,
-                                          hints = hints.coord, outputs = (ONLINE_STATE..., :ran, ONLINE_REPORTS...))
-    # The group and coordinate entries read the model's `data`, which `prepare_with_data` declares the same for every
-    # call of a run (so one preparation runs any dataset of the model, as `online_step`'s does); absorb reads none.
-    (; group, absorb, coordinate, group_prepared = prepare ? prepare_with_data(group) : nothing,
-     absorb_prepared = prepare ? prepare_julia(absorb) : nothing,
-     coordinate_prepared = prepare ? prepare_with_data(coordinate) : nothing, out0, group_inputs, absorb_inputs)
+                                          hints = plan_hints(q, :groups).coord, outputs = (ONLINE_STATE..., :ran, ONLINE_REPORTS...))
+    # The entries read the model's `data`, which `prepare_with_data` declares the same for every call of a run (so one
+    # preparation runs any dataset of the model, as `online_step`'s does).
+    (; group, coordinate, per_chain = (; inputs = GROUP_SLICED, outputs = GROUP_OUTPUTS),
+     steppers = GroupSteppers(C -> prepare_with_data(C == q.C ? group : first(group_of(C))), Dict{Int,Any}(), ReentrantLock()),
+     coordinate_prepared = q.prepare ? prepare_with_data(coordinate) : nothing, out0, group_inputs)
 end
+
+# The group entry prepared natively, by the number of chains it steps: a preparation fixes every input's axes. Each is
+# made when a group of its size first runs, and then kept. The preparations, and the model's native functions that all
+# of them call, work in buffers of their own, so `lock` is held while a group runs.
+struct GroupSteppers
+    prepare::Any
+    prepared::Dict{Int,Any}
+    lock::ReentrantLock
+end
+with_stepper(f, s::GroupSteppers, C::Int) =
+    lock(() -> f(get!(() -> s.prepare(C), s.prepared, C)), s.lock)
 
 function PreWarmupHMC.online_entries(model::NamedTuple; chains::Integer,
                                      settings::OnlineSettings = PreWarmupHMC.default_settings(model; chains),
@@ -982,7 +994,7 @@ function online_carried_rule(E::OnlineEntries, carried)
     rule
 end
 
-# The group, absorb and coordinate entries of `E`, prepared natively.
+# The group and coordinate entries of `E`, prepared natively.
 function online_grouped(E::OnlineEntries)
     E.groups === nothing && throw(ArgumentError(
         "these entries were built without the group entries; rebuild them with `groups = true`"))
@@ -991,40 +1003,68 @@ function online_grouped(E::OnlineEntries)
     E.groups
 end
 
-function PreWarmupHMC.online_group(E::OnlineEntries, seeds::AbstractVector{<:Integer}, record::NamedTuple,
-                                   mine::AbstractVector{Bool}; data::NamedTuple = E.inputs.data)
-    G = online_grouped(E)
-    out = transition!(G.group_prepared; online_group_inputs(E, seeds, record, mine; data)...)
-    outputs_of(out, (GROUP_CHAINS..., GROUP_OUT...))
-end
-
-# Every input of the group entry for the chains `mine` of `record` (the C++ entry takes them all).
-function online_group_inputs(E::OnlineEntries, seeds, record::NamedTuple, mine::AbstractVector{Bool};
-                             data::NamedTuple = E.inputs.data)
-    length(mine) == E.chains || throw(DimensionMismatch("`mine` has $(length(mine)) entries for $(E.chains) chains"))
-    r = merge(E.groups.out0, record)
-    fixed = map(GROUP_FIXED) do k
-        k === :seeds ? collect(Int64, seeds) : k === :data ? data : k === :mine ? collect(Bool, mine) :
-        haskey(E.inputs, k) ? E.inputs[k] : r[k]
+# The chains of a group, as the caller names them (their numbers, or a mask over all chains), as their numbers.
+function group_chains(E::OnlineEntries, chains::AbstractVector{<:Integer})
+    if eltype(chains) === Bool
+        length(chains) == E.chains ||
+            throw(DimensionMismatch("the mask has $(length(chains)) entries for $(E.chains) chains"))
+        return findall(chains)
     end
-    names = (GROUP_CHAINS..., GROUP_OUT...)
-    merge(NamedTuple{GROUP_FIXED}(fixed), NamedTuple{names}(map(k -> r[k], names)))
+    all(in(1:E.chains), chains) && allunique(chains) ||
+        throw(ArgumentError("a group is distinct chains of 1:$(E.chains), got $chains"))
+    collect(Int, chains)
 end
 
-function PreWarmupHMC.online_absorb(E::OnlineEntries, record::NamedTuple, part::NamedTuple,
-                                    mine::AbstractVector{Bool})
+# The columns (a vector's entries) that the blocks of `chains` take in an array of `C` blocks, one a chain, along its last
+# axis.
+function chain_columns(A::AbstractArray, C::Integer, chains)
+    width, rest = divrem(size(A, ndims(A)), C)
+    rest == 0 || throw(DimensionMismatch("an array of size $(size(A)) holds no equal blocks for $C chains"))
+    [(c - 1) * width + j for c in chains for j in 1:width]
+end
+chain_blocks(A::AbstractVector, C::Integer, chains) = A[chain_columns(A, C, chains)]
+chain_blocks(A::AbstractMatrix, C::Integer, chains) = A[:, chain_columns(A, C, chains)]
+
+function PreWarmupHMC.online_group(E::OnlineEntries, seeds::AbstractVector{<:Integer}, record::NamedTuple,
+                                   chains::AbstractVector{<:Integer}; data::NamedTuple = E.inputs.data)
     G = online_grouped(E)
-    out = transition!(G.absorb_prepared; online_absorb_inputs(E, record, part, mine)...)
-    merge(G.out0, record, outputs_of(out, ABSORB_FIELDS))
+    inputs = online_group_inputs(E, seeds, record, chains; data)
+    with_stepper(G.steppers, length(inputs.seeds)) do prepared
+        outputs_of(transition!(prepared; inputs...), GROUP_OUTPUTS)
+    end
 end
 
-# Every input of the absorb entry: the coordinator's fields, the group's (`b_` and the name) and `mine`.
-function online_absorb_inputs(E::OnlineEntries, record::NamedTuple, part::NamedTuple, mine::AbstractVector{Bool})
-    length(mine) == E.chains || throw(DimensionMismatch("`mine` has $(length(mine)) entries for $(E.chains) chains"))
+# Every input of the group entry for the chains `chains` of `record`, as any host passes them: the blocks of those chains
+# (`GROUP_SLICED`), and what every group shares.
+function online_group_inputs(E::OnlineEntries, seeds, record::NamedTuple, chains::AbstractVector{<:Integer};
+                             data::NamedTuple = E.inputs.data)
+    mine = group_chains(E, chains)
+    isempty(mine) && throw(ArgumentError("a group needs at least one chain"))
+    r = merge(E.groups.out0, record, (; seeds = collect(Int64, seeds), data))
+    names = (GROUP_FIXED..., GROUP_OUTPUTS...)
+    NamedTuple{names}(map(names) do k
+        k in GROUP_SLICED ? chain_blocks(r[k], E.chains, mine) :
+        k !== :data && haskey(E.inputs, k) ? E.inputs[k] : r[k]
+    end)
+end
+
+function PreWarmupHMC.online_join(E::OnlineEntries, record::NamedTuple, parts, groups)
+    length(parts) == length(groups) ||
+        throw(DimensionMismatch("$(length(parts)) parts for $(length(groups)) groups"))
+    chains = map(g -> group_chains(E, g), groups)
+    allunique(Iterators.flatten(chains)) || throw(ArgumentError("a chain is in more than one of the groups $chains"))
     r = merge(E.groups.out0, record)
-    merge((; mine = collect(Bool, mine), n_seg = E.inputs.n_seg, rounds_per_batch = E.inputs.rounds_per_batch),
-          NamedTuple{ABSORB_FIELDS}(map(k -> r[k], ABSORB_FIELDS)),
-          NamedTuple{map(online_absorbed, ABSORB_FIELDS)}(map(k -> part[k], ABSORB_FIELDS)))
+    merge(r, NamedTuple{GROUP_OUTPUTS}(map(GROUP_OUTPUTS) do k
+        A = copy(r[k])
+        for (part, mine) in zip(parts, chains)
+            block = part[k]
+            columns = chain_columns(A, E.chains, mine)
+            size(block) == (size(A)[1:end-1]..., length(columns)) || throw(DimensionMismatch(
+                "a part's `$k` has size $(size(block)) for $(length(mine)) of $(E.chains) chains, whose array has $(size(A))"))
+            A isa AbstractVector ? (A[columns] = block) : (A[:, columns] = block)
+        end
+        A
+    end))
 end
 
 function PreWarmupHMC.online_coordinate(E::OnlineEntries, seeds::AbstractVector{<:Integer}, record::NamedTuple;

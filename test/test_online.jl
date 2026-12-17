@@ -891,6 +891,19 @@ end
             # a finished state stays finished
             again, _ = Base.invokelatest(P_ONLINE.online_step, E, seeds, s)
             @test isequal(again, s)
+            # a group is distinct chains of the run, or a mask over all of them, and a joined part must fit its group
+            let record = first(Base.invokelatest(P_ONLINE.online_coordinate, E, seeds, Base.invokelatest(P_ONLINE.online_start, E, x0)))
+                step_group(g) = Base.invokelatest(P_ONLINE.online_group, E, seeds, record, g)
+                join(parts, groups) = Base.invokelatest(P_ONLINE.online_join, E, record, parts, groups)
+                for g in ([0, 1], [4, 5], [2, 2], Int[], falses(4))
+                    @test_throws ArgumentError step_group(g)
+                end
+                @test_throws DimensionMismatch step_group([true, false, true])
+                part = step_group([1, 2])
+                @test_throws ArgumentError join([part, part], [[1, 2], [2, 3]])
+                @test_throws DimensionMismatch join([part], [[1, 2], [3, 4]])
+                @test_throws DimensionMismatch join([part], [[1, 2, 3]])
+            end
             # Chains in groups: the same run with the chains in groups between barriers, the grouping
             # changing at every barrier, gives the step's kept draws, its looks and its final state, bit for bit
             groupings = ([1:4], [1:2, 3:4], [[1], [2], [3], [4]], [[1, 3], [2, 4]])
@@ -899,18 +912,39 @@ end
             chart_updates = unrefitted = 0
             while !rep.finished && barriers < 5000
                 barriers += 1
-                masks = [Bool[c in g for c in 1:4] for g in groupings[mod1(barriers, length(groupings))]]
-                parts = [Base.invokelatest(P_ONLINE.online_group, E, seeds, record, m) for m in masks]
-                for (m, p) in zip(masks, parts)
-                    record = Base.invokelatest(P_ONLINE.online_absorb, E, record, p, m)
+                groups = groupings[mod1(barriers, length(groupings))]
+                parts = [Base.invokelatest(P_ONLINE.online_group, E, seeds, record, g) for g in groups]
+                if barriers <= 2 * length(groupings)
+                    # a part holds its own chains only, one block a chain in every array; joining leaves the rest as it was
+                    per_chain, untouched = E.groups.per_chain, deepcopy(record)
+                    @test all(zip(groups, parts)) do (g, p)
+                        keys(p) == per_chain.outputs && all(keys(p)) do k
+                            whole = haskey(record, k) ? record[k] : E.groups.out0[k]
+                            4 * size(p[k], ndims(p[k])) == length(g) * size(whole, ndims(whole))
+                        end
+                    end
+                    for (g, p) in zip(groups, parts)
+                        one = Base.invokelatest(P_ONLINE.online_join, E, record, [p], [g])
+                        others = setdiff(1:4, g)
+                        @test all(per_chain.outputs) do k
+                            before_k = haskey(record, k) ? record[k] : E.groups.out0[k]
+                            isequal(EXT_ONLINE.chain_blocks(one[k], 4, g), p[k]) &&
+                                isequal(EXT_ONLINE.chain_blocks(one[k], 4, others), EXT_ONLINE.chain_blocks(before_k, 4, others))
+                        end
+                    end
+                    mask = Bool[c in groups[end] for c in 1:4]
+                    issorted(groups[end]) &&
+                        @test isequal(Base.invokelatest(P_ONLINE.online_group, E, seeds, record, mask), parts[end])
+                    @test isequal(record, untouched)
                 end
+                record = Base.invokelatest(P_ONLINE.online_join, E, record, parts, groups)
                 before = record
                 record, rep = Base.invokelatest(P_ONLINE.online_coordinate, E, seeds, record)
                 # learning in rounds: a batch that ended too few transitions ends no segment and has a NaN trace row
                 if before.phase == 1 && !isnan(rep.trace[1])
                     trace = NamedTuple{Tuple(Symbol.(EXT_ONLINE.ONLINE_TRACE_FIELDS))}(Tuple(rep.trace))
                     # each chain's mean acceptance over the segment; the target for a chain that ended none
-                    # (a group's chains have absorbed this batch's transitions into `record` before its end)
+                    # (the groups' transitions of this batch are joined into `record` before its end)
                     before_acc = [n > 0 ? a / n : settings.target for (a, n) in zip(before.Lacc, before.Lcount)]
                     @test trace.step_size_median ≈ exp(median(before.log_step))
                     # The chart and the metric are fitted on one schedule, once the transitions have grown by
@@ -1924,11 +1958,9 @@ end
                         n = 0
                         while !rep.finished && n < 5000
                             n += 1
-                            masks = [Bool[c in g for c in 1:4] for g in groupings_r[mod1(n, length(groupings_r))]]
-                            parts = [P_ONLINE.online_group(E, seeds_r, record, m; data) for m in masks]
-                            for (m, p) in zip(masks, parts)
-                                record = P_ONLINE.online_absorb(E, record, p, m)
-                            end
+                            groups = groupings_r[mod1(n, length(groupings_r))]
+                            parts = [P_ONLINE.online_group(E, seeds_r, record, g; data) for g in groups]
+                            record = P_ONLINE.online_join(E, record, parts, groups)
                             record, rep = P_ONLINE.online_coordinate(E, seeds_r, record; data)
                         end
                         record, rep, n

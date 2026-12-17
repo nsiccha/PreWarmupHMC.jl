@@ -40,10 +40,8 @@ using Random
         if k > 0
             record, _ = P.online_coordinate(E, seeds, s)
             @test record.phase == 1 && metric(record) == metric(s)
-            for mask in ([true, false, true, false], [false, true, false, true])
-                part = P.online_group(E, seeds, record, mask)
-                record = P.online_absorb(E, record, part, mask)
-            end
+            groups = ([true, false, true, false], [false, true, false, true])
+            record = P.online_join(E, record, [P.online_group(E, seeds, record, g) for g in groups], groups)
             full, _ = P.online_step(E, seeds, s)
             grouped, _ = P.online_coordinate(E, seeds, record)
             @test all(key -> isequal(full[key], grouped[key]), ext.ONLINE_STATE)

@@ -93,10 +93,8 @@ using ReactiveKernelMethods, Random
         if batch == 2
             @test isequal(PreWarmupHMC.online_step(E, seeds, deepcopy(previous)), (serial, report))
         end
-        for mask in (Bool[1, 0, 1, 0], Bool[0, 1, 0, 1])
-            part = PreWarmupHMC.online_group(E, seeds, r, mask)
-            r = PreWarmupHMC.online_absorb(E, r, part, mask)
-        end
+        groups = ([1, 3], [2, 4])
+        r = PreWarmupHMC.online_join(E, r, [PreWarmupHMC.online_group(E, seeds, r, g) for g in groups], groups)
         r, grouped = PreWarmupHMC.online_coordinate(E, seeds, r)
         @test all(k -> isequal(serial[k], r[k]), ext.ONLINE_STATE)
         @test r.inverse_mass == fit.inverse_mass && r.control == fit.control && r.metric_applied == 2

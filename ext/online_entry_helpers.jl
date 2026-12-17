@@ -83,24 +83,6 @@ end
     B
 end
 
-# Rows `first .. first + size(M, 1) - 1` of `A` replaced by the rows of `M`, and of `v` by `w`.
-@traceable function online_with_rows(A, first, M)
-    B = copy(A)
-    for k in 1:size(M, 1)
-        for i in 1:size(M, 2)
-            B[first + k - 1, i] = M[k, i]
-        end
-    end
-    B
-end
-@traceable function online_with_entries(v, first, w)
-    u = copy(v)
-    for k in 1:length(w)
-        u[first + k - 1] = w[k]
-    end
-    u
-end
-
 # ---------------------------------------------------------------- the step-size search (`first_step_size`)
 
 # The settings of the dual averaging that ReactiveKernelMethods' step-size search starts from its step size
@@ -948,13 +930,6 @@ end
     end
     s
 end
-@traceable function online_or(a, b)
-    out = fill(false, length(a))
-    for i in 1:length(a)
-        out[i] = a[i] | b[i]
-    end
-    out
-end
 @traceable function online_add_counts(a, b)
     out = fill(0, length(a))
     for i in 1:length(a)
@@ -1059,49 +1034,6 @@ end
     out = copy(old)
     for j in 1:count
         out[j] = div(order[j] - 1, width) + 1
-    end
-    out
-end
-
-# The absorb entry's copies, from a group's record `B` into the coordinator's `A`: chain `c`'s `width` entries
-# (vectors), columns (matrices with a chain's columns side by side) or rows (with a chain's rows one under another),
-# for every chain in `mine`.
-@traceable function online_take_entries(A, B, mine, width)
-    out = copy(A)
-    for c in 1:length(mine)
-        if mine[c]
-            for j in 1:width
-                out[(c - 1) * width + j] = B[(c - 1) * width + j]
-            end
-        end
-    end
-    out
-end
-@traceable function online_take_columns(A, B, mine, width)
-    out = copy(A)
-    for c in 1:length(mine)
-        if mine[c]
-            for j in 1:width
-                k = (c - 1) * width + j
-                for i in 1:size(A, 1)
-                    out[i, k] = B[i, k]
-                end
-            end
-        end
-    end
-    out
-end
-@traceable function online_take_rows(A, B, mine, height)
-    out = copy(A)
-    for c in 1:length(mine)
-        if mine[c]
-            for j in 1:height
-                k = (c - 1) * height + j
-                for i in 1:size(A, 2)
-                    out[k, i] = B[k, i]
-                end
-            end
-        end
     end
     out
 end

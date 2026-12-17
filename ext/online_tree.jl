@@ -10,7 +10,7 @@
 # field, `Ttree`, with one column a chain, as the first stage holds its walkers (`first_walker_get`): the scalars,
 # counts and flags first, one row each in the slots' order (a count as its value, at most 2^max_depth, and a flag as 1
 # or 0), then the vectors, then the checkpoints, each column-major. A chain's tree is written back by one indexed
-# write of its own column, a group's absorb copies its chains' columns like any other's, and a fresh tree is a zero
+# write of its own column, a group takes and returns its chains' columns like any other's, and a fresh tree is a zero
 # column. One field keeps the entries small: ReactiveKernelMethods compiles a point into one Julia function with each
 # routine written out at every call, so a state field a slot (38 of them) added several statements a slot at every
 # `begin!` and `advance!`.
@@ -114,12 +114,12 @@ tree_pack_small(s) = (x = :(tree.$s); k = TREE_KINDS[findfirst(==(s), TREE_SLOTS
     column
 end
 
-# The chains in `mine` whose tree reported `done` on its last call (it is no longer in a transition).
-@eval @traceable function online_tree_done(T, mine)
-    C = length(mine)
+# The chains whose tree reported `done` on its last call (it is no longer in a transition).
+@eval @traceable function online_tree_done(T)
+    C = size(T, 2)
     out = fill(false, C)
     for c in 1:C
-        out[c] = mine[c] & (T[$(tree_row(:in_transition)), c] < 0.5)
+        out[c] = T[$(tree_row(:in_transition)), c] < 0.5
     end
     out
 end
