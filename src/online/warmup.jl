@@ -15,15 +15,17 @@
 """
     OnlineSettings(; chains = 16, segment = 5, ending = :evidence, flat_segments = 8, flat_tol = 0.1, cap = 4000,
                    bulk = 10.0, learn = :bulk, tolerance = 1.1, warm = 500, final = 100, draws = 500, keep = 0.5,
-                   forget = 1.0, levels = 4, window = 0, max_depth = 10, rounds_per_batch = 64, ess = 400.0,
-                   rhat = 1.01, look = 50, capacity = 1000, refit_growth = 0.1)
+                   forget = 1.0, levels = 4, metric_rank = 8, window = 0, max_depth = 10, rounds_per_batch = 64,
+                   ess = 400.0, rhat = 1.01, look = 50, capacity = 1000, refit_growth = 0.1)
 
 The settings of the warm-up, with their defaults. The chart is learned in segments of
 `segment` transitions per chain. With `ending = :evidence` no warm-up count is set:
 
-- learning ends when the loss on held-out draws levels off ([`online_end`](@ref), `flat_segments`, `flat_tol`) and
-  shared positions and gradients are stable across chains. The clock starts once more than half of the chains are
-  within `bulk * sqrt(d / 2)` of the upper quartile of the chains' log densities ([`in_bulk`](@ref));
+- learning ends when the loss on held-out draws levels off ([`online_end`](@ref), `flat_segments`, `flat_tol`),
+  shared positions and gradients are stable across chains, and every chain is in the bulk: within `bulk * sqrt(d / 2)`
+  of the upper quartile of the chains' log densities ([`in_bulk`](@ref)), or learning has waited for the others as
+  long again as the evidence took ([`outwaited`](@ref)). The clock starts once more than half of the chains are in
+  the bulk;
 - then one stream of batched-nuts' warm-up without a budget, which settles one step size within a factor `tolerance`,
   ends warm-up chain by chain and yields the kept draws until the median chain has `draws` of them; the chains that
   count have at least half the median number, cut to the shortest of them ([`pooled_stream!`](@ref),
@@ -51,6 +53,9 @@ on this schedule all of them together cost a fixed multiple of the last, and lea
 length. A segment without a refit scores the incumbent on its new draws for the evidence: the current chart, or
 before the first chart the diagonal metric (`initial_diagonal`). `refit_growth = 0` refits after every segment, the
 former rule.
+
+In the resumable entries `metric_rank` bounds the number of directions on top of the diagonal
+in each frame. Zero fits a diagonal alone. Metric updates use bulk rows even with `learn = :band`.
 
 The resumable entries ([`online_entries`](@ref)) check the stream at batch boundaries every `look` kept draws of the
 median chain. The standard rule requires the minimum bulk and tail effective sample sizes (ESS) across coordinates
@@ -87,6 +92,7 @@ Base.@kwdef struct OnlineSettings
     keep::Float64 = 0.5
     forget::Float64 = 1.0
     levels::Int = 4
+    metric_rank::Int = 8
     window::Int = 0
     max_depth::Int = 10
     rounds_per_batch::Int = 64
@@ -107,7 +113,9 @@ window_size(s::OnlineSettings) =
 
 The evidence that ends learning, updated once per segment by [`online_end`](@ref): the transition from which more than
 half of the chains have been in the bulk (`in_since`, `nothing` while no more than half are), the watched losses since
-(`recent`), and the last mark (`mark`, `since`).
+(`recent`), the last mark (`mark`, `since`), and the transition at which the chains were last found to have moved
+(`last_move`, `nothing` while they have not: [`online_learning_shift`](@ref), whose caller then empties `recent` and sets
+the mark to the segment's loss).
 """
 mutable struct OnlineEnd
     flat_segments::Int
@@ -117,8 +125,10 @@ mutable struct OnlineEnd
     mark::Union{Nothing,Float64}
     since::Union{Nothing,Int}
     learned::Bool
+    last_move::Union{Nothing,Int}
 end
-OnlineEnd(; flat_segments = 8, flat_tol = 0.1) = OnlineEnd(flat_segments, flat_tol, nothing, Float64[], nothing, nothing, false)
+OnlineEnd(; flat_segments = 8, flat_tol = 0.1) =
+    OnlineEnd(flat_segments, flat_tol, nothing, Float64[], nothing, nothing, false, nothing)
 
 """
     online_end(E, transitions, most, loss) -> E
@@ -131,9 +141,15 @@ of the segment's chains in the bulk when a chart was taken in it (else `nothing`
    more than half are again, everything is forgotten.
 2. The loss watched is the median of the last `flat_segments` losses. Whenever it falls more than `flat_tol` below its
    value at the last mark, the mark moves to now.
-3. Learning ends when at least `2 flat_segments` losses were seen and the time since `in_since` has doubled since
-   the last mark: no improvement beyond `flat_tol` during the later half of the time since `in_since`. A chain outside
-   the bulk does not hold this up.
+3. Learning ends when at least `2 flat_segments` losses were seen and the time since the start has doubled since the
+   last mark: no improvement beyond `flat_tol` during the later half of it. The start is `in_since`, or the last move of
+   the chains if that came later: the losses before a move no longer count, so the time before it does not either. With
+   the time counted from `in_since` throughout, a move late in learning would double its length.
+
+A chain outside the bulk does not hold up this flag, but its caller does not end learning while there is one, until
+it has waited for it as long again as the evidence took ([`outwaited`](@ref)): the stream's chart no longer changes,
+and a chain that has not reached the bulk by then may never reach it (on `pilots`, two chains left 70 log-density
+units below the others stayed there through 3.9 million gradients of the stream).
 """
 function online_end(E::OnlineEnd, transitions::Integer, most::Bool, loss)
     E.in_since = most ? something(E.in_since, Int(transitions)) : nothing
@@ -151,9 +167,24 @@ function online_end(E::OnlineEnd, transitions::Integer, most::Bool, loss)
         end
     end
     E.learned = E.since !== nothing && length(E.recent) >= 2 * E.flat_segments &&
-                transitions - E.in_since >= 2 * (E.since - E.in_since)
+                (from = max(E.in_since, something(E.last_move, E.in_since));
+                 transitions - from >= 2 * (E.since - from))
     E
 end
+
+"""
+    outwaited(E, transitions) -> Bool
+
+Whether learning has waited long enough for the chains outside the bulk ([`online_end`](@ref)'s caller): the time
+since the start (`in_since`, or the chains' last move if that came later) has doubled twice since the last mark, once
+for the evidence and once more for them. A chain that cannot move, or that its own small step size keeps where it is,
+is then left to the stream, which counts a chain only once it has ended its warm-up in the bulk. Without the bound, one
+chain of `pilots` (16 chains, 16 rounds a batch) held learning to the cap of 4,000 transitions, 50 log-density units
+below the others; the stream then brought it in.
+"""
+outwaited(E::OnlineEnd, transitions::Integer) =
+    E.since !== nothing && E.in_since !== nothing &&
+    (from = max(E.in_since, something(E.last_move, E.in_since)); transitions - from >= 4 * (E.since - from))
 
 """
     learn_from(E, transitions, most) -> s
@@ -392,11 +423,14 @@ end
                   max_rounds = nothing, stop_rule = nothing, initial_diagonal = false) -> OnlineRun
 
 The warm-up that learns its chart while it runs, from starting points `x0` (model coordinates, one column per chain),
-then the kept draws. `nuts` is an [`OnlineTransition`](@ref); `rng` supplies every variate: an `AbstractRNG` (a
+then the kept draws. NUTS runs with the unit metric, in the model's coordinates and then in the chart's frame.
+Unlike the resumable entries, this loop learns in segments of whole transitions, adapts no metric in the chart's frame
+(`settings.metric_rank` is not read) and by default compares its first chart with no diagonal benchmark.
+`nuts` is an [`OnlineTransition`](@ref); `rng` supplies every variate: an `AbstractRNG` (a
 `UInt64` key per transition, standard normals for the step-size searches, in the loop's order) or
 [`OnlineSeeds`](@ref) (counter-based, one seed per chain, as the resumable entries draw them).
 
-By default this loop starts with unit inverse mass. To match the resumable entries, pass
+By default this loop starts with unit inverse mass. For a diagonal one until the first chart, pass
 `initial_diagonal = true` with `ending = :evidence` and the per-effect [`segment_online_nuts`](@ref)
 transition with [`OnlineSeeds`](@ref). This fits an inverse mass from the starts and their gradients, refreshes it and searches
 all step sizes at barriers with at least two usable rows until a full fit is possible, and requires
@@ -688,12 +722,14 @@ function online_warmup(t::Target, x0::AbstractMatrix, nuts::OnlineTransition, rn
             shifted, tested = online_learning_shift(learning_reference, moments)
             if shifted
                 learning_reference = moments
+                E.last_move = transitions
                 empty!(E.recent)
                 E.mark = loss
                 E.since = scored ? transitions : nothing
             end
             online_end(E, transitions, most, tested ? loss : nothing)
-            E.learned &= tested && !shifted && scored
+            # no chain left outside the bulk, until learning has waited for it as long again as the evidence took
+            E.learned &= tested && !shifted && scored && (all(inside) || outwaited(E, transitions))
             capped = transitions >= s.cap
             row["learn_from"], row["most_in_since"], row["losses_since_clean"] = first_in, E.in_since, length(E.recent)
             row["loss_mark"], row["loss_mark_at"], row["learned"] = E.mark, E.since, E.learned

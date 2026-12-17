@@ -18,7 +18,6 @@ end
     end
     v
 end
-
 # Column `j` of a matrix as a matrix of one row, and entry `j` of a vector as a vector of one entry: one ended
 # transition's position, gradient and log density, as the chart's `model_rows` takes rows.
 @traceable function online_column_rows(A, j)
@@ -32,6 +31,17 @@ end
 @traceable function online_entry_vector(v, j)
     out = zeros(1)
     out[1] = v[j]
+    out
+end
+
+# Each chain's mean: `total[c] / count[c]`, or `otherwise` for a chain with no count (a chain that ended no transition
+# since the last barrier, whose acceptance then leaves its step size as it is).
+@traceable function online_mean_or(total, count, otherwise)
+    C = length(total)
+    out = zeros(C)
+    for c in 1:C
+        out[c] = ifelse(count[c] > 0, total[c] / max(count[c], 1), otherwise)
+    end
     out
 end
 
@@ -510,7 +520,10 @@ end
     variance = ones(dim)
     W = sum(w)
     if W > 0.0
-        anchor = online_live_anchor(w)
+        anchor = 1
+        for b in 1:length(w)
+            anchor = ifelse(w[b] > 0.0, b, anchor)
+        end
         for i in 1:dim
             x = online_diagonal_moments(X[:, i], w, W, anchor)
             g = online_diagonal_moments(GX[:, i], w, W, anchor)
@@ -526,26 +539,22 @@ end
 end
 
 # Cold starts and fallback from a carried chart use the same finite columns and already evaluated gradients.
-@traceable function online_start_metric(starts, LP, gradients)
-    X = online_transpose(starts)
-    GX = online_transpose(gradients)
-    w = zeros(length(LP))
-    for c in 1:length(LP)
-        w[c] = ifelse(online_row_finite(X, GX, LP, c), 1.0, 0.0)
+# Skip the fit when the caller supplies the metric or a carried chart is valid.
+@traceable function online_start_metric(starts, LP, gradients, rank, fit_initial)
+    d = size(starts, 1)
+    k = min(d, rank)
+    initial = (zeros(d), ones(d), zeros(d, k), ones(k), 0)
+    if fit_initial
+        X = online_transpose(starts)
+        GX = online_transpose(gradients)
+        w = zeros(length(LP))
+        for c in 1:length(LP)
+            w[c] = ifelse(online_row_finite(X, GX, LP, c), 1.0, 0.0)
+        end
+        omega = few_omega(d, online_metric_width(d, k))
+        initial = online_metric_fit(X, GX, w, omega, k, log(1.5))
     end
-    fit = online_diagonal_fit(X, GX, w)
-    (fit[1], fit[2], online_count_positive(w))
-end
-
-# A learned chart has unit frame mass. A saved chart can carry its own diagonal in frame order.
-@traceable function online_active_mass(control, variance, frame_mass)
-    dim = length(variance)
-    out = zeros(dim)
-    charted = control[1] != 0.0
-    for i in 1:dim
-        out[i] = ifelse(charted, frame_mass[i], variance[i])
-    end
-    out
+    initial
 end
 
 # The diagonal metric's loss on a segment's new draws, the one a chart's is (`online_new_draw_loss`) in the frame
@@ -876,16 +885,30 @@ end
 
 # How close learning is to ending if the chart improves no further: `online_end`'s rule read as a fraction. 0 while no
 # more than half of the chains are in the bulk (`in_since` -1). Then the smaller of the losses watched over the
-# `2 flat_segments` the rule needs and, once there is a mark (`since` >= 0), the transitions since `in_since` over twice
-# those from `in_since` to the mark; before the mark the first ratio is below 1/2 and at it both are 1/2. 1 once
-# learning is `over` (by the evidence, or at the cap). It falls back to 1/2 when the mark moves, because the chart
-# improved, and to 0 when the chains leave the bulk.
-@traceable function online_learning(transitions, in_since, losses, since, flat_segments, over)
+# `2 flat_segments` the rule needs and, once there is a mark (`since` >= 0), the transitions since the start
+# (`in_since`, or the chains' last move if that came later) over twice those from the start to the mark; before the mark
+# the first ratio is below 1/2 and at it both are 1/2. While a chain is outside the bulk, never more than the larger
+# of `share_in`, the share of chains in the bulk, and how long learning has waited for it over the wait's bound
+# (`online_outwaited`). 1 once learning is `over` (by the evidence, or at the cap). It falls back to 1/2 when the mark
+# moves, because the chart improved, and to 0 when the chains leave the bulk.
+@traceable function online_learning(transitions, in_since, last_move, losses, since, flat_segments, share_in, over)
     counted = min(1.0, losses / (2.0 * flat_segments))
-    span = since - in_since
-    timed = ifelse(span > 0.0, min(1.0, (transitions - in_since) / (2.0 * span)), 1.0)
-    evidence = ifelse(since >= 0.0, min(counted, timed), counted)
+    from = max(in_since, last_move)
+    span = since - from
+    timed = ifelse(span > 0.0, min(1.0, (transitions - from) / (2.0 * span)), 1.0)
+    waited = ifelse(since >= 0.0, ifelse(span > 0.0, min(1.0, (transitions - from) / (4.0 * span)), 1.0), 0.0)
+    outside = ifelse(share_in >= 1.0, 1.0, max(share_in, waited))
+    evidence = min(outside, ifelse(since >= 0.0, min(counted, timed), counted))
     ifelse(over, 1.0, ifelse(in_since >= 0.0, evidence, 0.0))
+end
+
+# Whether learning has waited long enough for the chains outside the bulk: the time since the start (`in_since`, or
+# the chains' last move if that came later) has doubled twice since the last mark (`since`), once for the evidence
+# (`online_end_point`) and once more for them. A chain that cannot move, or that its own small step size keeps where
+# it is, is then left to the stream, which counts a chain only once it has ended its warm-up in the bulk.
+@traceable function online_outwaited(transitions, in_since, last_move, since)
+    from = max(in_since, last_move)
+    (since >= 0.0) & (in_since >= 0.0) & (transitions - from >= 4.0 * (since - from))
 end
 
 # ---------------------------------------------------------------- the stream
@@ -953,17 +976,6 @@ end
         end
     end
     (out, added)
-end
-
-# The round in which the earliest trajectory of a chain in `mine` ends (a group's next round), or `none` if none does.
-@traceable function online_lowest_end_in(start, Pn, mine, none)
-    out = none
-    for c in 1:length(start)
-        if mine[c]
-            out = min(out, start[c] + Pn[c] - 1)
-        end
-    end
-    out
 end
 
 # A group's records hold `width` entries a chain, chain `c`'s first `n[c]` in `(c - 1) width + 1 ..`, in the order of
@@ -1094,22 +1106,6 @@ end
     out
 end
 
-@traceable function online_lowest_end(start, Pn)
-    out = start[1] + Pn[1] - 1
-    for c in 2:length(start)
-        out = min(out, start[c] + Pn[c] - 1)
-    end
-    out
-end
-@traceable function online_ends_at(start, Pn, round)
-    C = length(start)
-    out = fill(false, C)
-    for c in 1:C
-        out[c] = start[c] + Pn[c] - 1 == round
-    end
-    out
-end
-
 # The ended chains as 0/1 and their acceptance (0 where not finite or not ended).
 @traceable function online_mask_float(mask)
     C = length(mask)
@@ -1182,13 +1178,6 @@ end
 @traceable online_frame_control(control, effects, shared, form, data) = (; control, effects, shared, form, data)
 # Its fields besides `control`, in order: what the model's kernels read, and what a family's `unpack` takes after it.
 const FRAME_FIELDS = (:effects, :shared, :form, :data)
-
-# The state of the segment's step-size rule for a step size that stays as it is handed (`dual_averaging_state` with
-# `adapting = false`).
-@traceable function online_fixed_adaptation(step_size)
-    (; mu = log(10.0) + log(step_size), m = 1, hbar = 0.0, log_step = log(step_size), log_step_bar = 0.0,
-       averaged_step_size = step_size, adapting = false, target_acceptance = 0.8, gamma = 0.05, t0 = 10, kappa = 0.75)
-end
 
 # Whether `control` holds a carried chart: non-zero flag, every entry finite, and a positive diagonal of `L`.
 @traceable function online_control_valid(control, J, p)

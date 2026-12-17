@@ -39,8 +39,10 @@ using ReactiveKernelMethods, Random
     unit = PreWarmupHMC.carried_start(E, fit.X0, fit.control)
     @test unit.phase == 2 && unit.inverse_mass == ones(2) && unit.metric_applied == 0
 
-    # The coordinator exposes the searched steps and first pending trajectories.
-    # Replay both from their original counter and the fitted metric.
+    # The coordinator exposes the searched steps and the first trajectories, which start at the stream's first round.
+    # Replay both from their original counter and the fitted metric. A trajectory advances one leapfrog step a round
+    # (learning in rounds): each chain's tree is pinned to the fitted metric, and run to its end from the coordinator's
+    # state it gives the draw of the segment with that metric.
     seeds = Int64[111, 222, 333, 444]
     r, _ = PreWarmupHMC.online_coordinate(E, seeds, s0)
     @test r.phase == 3 && r.n_first_step > 0
@@ -49,16 +51,34 @@ using ReactiveKernelMethods, Random
     R_fit, _, G_fit = b.frame_rows(permutedims(D), permutedims(GD), zeros(n), fc)
     @test fit.inverse_mass ≈ vec(std(R_fit; dims = 1) ./ std(G_fit; dims = 1)) rtol = 1e-12
     nuts = PreWarmupHMC.segment_online_nuts(t; max_depth = settings.max_depth)
+    D_max = E.inputs.max_depth
     differs = false
     for c in eachindex(seeds)
         p = b.variates(seeds[c], 0, 1, 2, 0)[1][:, 1]
-        step, _ = b.search_frame(p, s0.R[:, c], fit.inverse_mass, fc, ext.online_search_settings(E.inputs.target),
-                                 exp(E.inputs.log_first_step), E.inputs.target, 220, 1e6, 1e-250, 1e-290)
+        step, _ = b.search_frame(p, s0.R[:, c], fit.inverse_mass, s0.metric_directions, s0.metric_variances, fc,
+                                 ext.online_search_settings(E.inputs.target), exp(E.inputs.log_first_step),
+                                 E.inputs.target, 220, 1e6, 1e-250, 1e-290)
         @test r.step[c] ≈ step
         args = (nuts, s0.R[:, c], s0.F[c], s0.G[:, c], r.step[c], fit.control, seeds[c], 1, 1)
         next = ext.segment_run(args...; inverse_mass = fit.inverse_mass)
-        @test r.PR[:, c] == next.positions[:, 1] && r.Pacc[c] == next.acceptance_rates[1]
-        differs |= r.Pacc[c] != ext.segment_run(args...).acceptance_rates[1]
+        @test r.Tim[:, c] == fit.inverse_mass && r.Tcontrol[:, c] == fit.control && r.Tt[c] == 1 && r.Pn[c] == 0
+        @test r.PR[:, c] == s0.R[:, c]
+        tree = ext.online_tree_take(r.Ttree, c, size(r.R, 1))
+        U = ext.online_unvec(r.TU[:, c], 2, size(r.TS, 1))
+        v = b.variates(seeds[c], r.Tt[c], 1, 2, D_max)
+        q, lp, g, steps = r.PR[:, c], r.PF[c], r.PG[:, c], 0
+        while true
+            out = ext.segment_advance(nuts, tree, v, 1, q, lp, g, r.step[c], r.Tim[:, c], U, r.TS[:, c],
+                                      r.Tcontrol[:, c], D_max, 1000.0)
+            tree, q, lp, g, steps = out.tree, copy(out.position), out.logdensity, copy(out.gradient), steps + 1
+            if out.done
+                @test q == next.positions[:, 1] && out.acceptance_rate == next.acceptance_rates[1]
+                @test out.n_states == steps
+                differs |= out.acceptance_rate != ext.segment_run(args...).acceptance_rates[1]
+                break
+            end
+            steps < 2^D_max || error("chain $c's tree did not end")
+        end
     end
     @test differs
 

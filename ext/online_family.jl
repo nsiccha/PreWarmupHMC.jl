@@ -170,16 +170,23 @@ end
 # The effects chart's usable charts (`chart_valid`): non-zero flag, every number finite, a positive diagonal of `L`.
 @traceable online_effect_valid(control, effects, shared) = online_control_valid(control, length(effects), length(shared))
 
-# The refit's seven numbers for the trace (`online_trace_refit`).
+# The refit's seven numbers for the trace (`online_trace_refit`). A model without effects has no effect losses and no
+# `rho`: those four are NaN, as in the few chart's trace when it has no losses.
 @traceable function online_refit_trace(effect_loss, pop_loss, effects_kept, gaussian_kept, rho)
     out = zeros(7)
-    out[1] = online_maximum(effect_loss)
-    out[2] = online_heap_median(effect_loss)
+    out[1] = NaN
+    out[2] = NaN
+    out[6] = NaN
+    out[7] = NaN
+    if length(effect_loss) > 0
+        out[1] = online_maximum(effect_loss)
+        out[2] = online_heap_median(effect_loss)
+        out[6] = online_minimum(rho)
+        out[7] = online_maximum(rho)
+    end
     out[3] = online_maximum(pop_loss)
     out[4] = 1.0 * effects_kept
     out[5] = ifelse(gaussian_kept, 1.0, 0.0)
-    out[6] = online_minimum(rho)
-    out[7] = online_maximum(rho)
     out
 end
 

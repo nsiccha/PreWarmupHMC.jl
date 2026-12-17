@@ -18,8 +18,11 @@ include("toy.jl")
     if Base.find_package("ReactiveKernelMethods") !== nothing
         include("test_saved_metric.jl")
         include("test_centre_features.jl")
+        include("test_no_cells.jl")
         include("test_native_specialization.jl")
         include("test_precompile_workload.jl")
+        include("test_online_metric.jl")
+        include("test_metric_entries.jl")
     end
     include("test_first.jl")
     include("test_completion.jl")

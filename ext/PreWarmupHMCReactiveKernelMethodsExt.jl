@@ -533,6 +533,7 @@ include("online_nuts.jl")
 include("online_methods.jl")
 include("online_maps.jl")
 include("online_entry_helpers.jl")
+include("online_tree.jl")
 include("online_ess.jl")
 include("online_entries.jl")
 include("online_daily.jl")
@@ -546,6 +547,8 @@ include("few_chart.jl")
 include("few_family.jl")
 # The few-directions chart in levels, where centre features read other cells' effects.
 include("few_levels.jl")
+# The metric the chains run with: a diagonal plus a few directions, fitted from draws and gradients.
+include("online_metric.jl")
 # The entry that gives a dataset's inputs from its runtime data (a family's rule, the model's layout).
 include("online_inputs.jl")
 # The first stage: L-BFGS lanes to the pooled MALA level, then every step a draw.

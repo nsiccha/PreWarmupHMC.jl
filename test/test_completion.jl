@@ -297,7 +297,7 @@ end
 
         @testset "keywords the route cannot honour are refused by name, before any chain starts" begin
             rngs = [Xoshiro(i) for i in 1:4]
-            # refused: callback controls a windowed run. Chart observation is read-only (decision 1emej1c).
+            # refused: callback controls a windowed run. Chart observation is read-only.
             e = refusal(() -> complete(rngs, t8; adaptation = :chart, init = pool8, n_draws = 100, checkpoint_dir = "x",
                                        scale_centering = true, callback = nothing, max_admitted_log_mass_gap = 10,
                                        nonlinear_adapt = true))
@@ -306,7 +306,7 @@ end
                       "nonlinear_adapt")
                 @test occursin("`$k`", e.msg)
             end
-            # refused: a one-event observer, Treebars parent and string title are required when set (1emej1c).
+            # refused: a one-event observer, Treebars parent and string title are required when set.
             for kw in ((; on_progress = () -> true), (; progress = 42), (; description = 42))
                 @test refusal(() -> complete(rngs, t8; adaptation = :chart, init = pool8, kw...)) isa ArgumentError
             end

@@ -219,11 +219,18 @@ end
     # and share identical workspace types across distinct targets and chart families.
     nuts_eff = PreWarmupHMC.segment_online_nuts(t1_plain; max_depth = 4, family = PreWarmupHMC.EffectChartFamily())
     nuts_few = PreWarmupHMC.segment_online_nuts(t2_brm; max_depth = 4, family = PreWarmupHMC.FewChartFamily(4))
-    p_eff = ext.segment_prepared(nuts_eff, 4)
-    p_few = ext.segment_prepared(nuts_few, 4)
-    @test p_eff.oracle isa ReactiveKernelMethods._BoundJuliaOracle
-    @test p_few.oracle isa ReactiveKernelMethods._BoundJuliaOracle
-    @test typeof(p_eff.native) === typeof(p_few.native)
+    for rank in (0, 2)
+        p_eff = ext.segment_prepared(nuts_eff, 4, rank)
+        p_few = ext.segment_prepared(nuts_few, 4, rank)
+        @test p_eff.oracle isa ReactiveKernelMethods._BoundJuliaOracle
+        @test p_few.oracle isa ReactiveKernelMethods._BoundJuliaOracle
+        @test typeof(p_eff.native) === typeof(p_few.native)
+        # The one-leapfrog-step NUTS the entries run binds its oracle the same way, so its prepared type is shared too.
+        a_eff = ext.advance_prepared(nuts_eff, rank)
+        a_few = ext.advance_prepared(nuts_few, rank)
+        @test a_eff.oracle isa ReactiveKernelMethods._BoundJuliaOracle
+        @test typeof(a_eff) === typeof(a_few)
+    end
 
     rnuts_1 = PreWarmupHMC.reactive_online_nuts(t1_plain; max_depth = 4)
     rnuts_2 = PreWarmupHMC.reactive_online_nuts(t2_brm; max_depth = 4)
@@ -231,8 +238,8 @@ end
     @test rnuts_2.oracle isa ReactiveKernelMethods._BoundJuliaOracle
     @test typeof(rnuts_1.native) === typeof(rnuts_2.native)
 
-    srch_eff = ext.online_native_search(t1_plain, nuts_eff.frame, nuts_eff.control_length)
-    srch_few = ext.online_native_search(t2_brm, nuts_few.frame, nuts_few.control_length)
+    srch_eff = ext.online_native_search(t1_plain, nuts_eff.frame, nuts_eff.control_length, 2)
+    srch_few = ext.online_native_search(t2_brm, nuts_few.frame, nuts_few.control_length, 2)
     @test srch_eff.oracle isa ReactiveKernelMethods._BoundJuliaOracle
     @test srch_few.oracle isa ReactiveKernelMethods._BoundJuliaOracle
     @test typeof(srch_eff.ws) === typeof(srch_few.ws)

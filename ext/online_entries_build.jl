@@ -63,24 +63,23 @@ map_prepared(maps::OnlineMapMethods, kind::Symbol, N::Integer) =
     get!(() -> prepare_with_data(online_map_method(maps.target, maps.bindings, kind, Int(N), maps.data)),
          maps.prepared, (kind, Int(N)))
 
-# The NUTS segment's arguments, in the order the entries call `segment_model` and `segment_frame`.
-const SEGMENT_ARGUMENTS = (:variates, :position, :logdensity, :gradient, :step_size, :inverse_mass, :adaptation, :control,
-                           :n_transitions, :max_depth, :divergence_threshold)
-
 # The step-size search's arguments, in the order the entries call `search_model` and `search_frame`
 # (`nuts_step_size_search_inputs(search; cached = false)` of the `:prewarmuphmc` rule), and what they read of its result.
-const SEARCH_ARGUMENTS = (:normals, :position, :inverse_mass, :control, :settings, :initial_step_size,
+const SEARCH_ARGUMENTS = (:normals, :position, :inverse_mass, :metric_directions, :metric_variances,
+                          :control, :settings, :initial_step_size,
                           :acceptance_threshold, :max_iterations, :max_step_size, :min_step_size, :step_size_floor)
 const SEARCH_FOUND = (:step_size, :search_iterations)
 
 # ReactiveKernelMethods' step-size search with PreWarmupHMC's rule (Stan's heuristic, `first_step_size`) on `target`.
-online_search_method(target) = nuts_step_size_search_method(; value_and_gradient = target, rule = :prewarmuphmc)
+online_search_method(target) =
+    nuts_step_size_search_method(; value_and_gradient = target, rule = :prewarmuphmc, metric = :lowrank)
 
 # The search's portable entry (`nuts_step_size_search_kernel`, for a target written as graphs) for positions of length
 # `d` and the chart record `fc`, without a cached log density and gradient: the search evaluates them at the start.
-function online_search_kernel(target, d, fc)
+function online_search_kernel(target, d, fc, rank)
     K = nuts_step_size_search_kernel(online_search_method(target); cached = false, normals = zeros(d),
-                                     position = zeros(d), control = fc, inverse_mass = ones(d), initial_step_size = 1.0)
+                                     position = zeros(d), control = fc, inverse_mass = ones(d), initial_step_size = 1.0,
+                                     metric_directions = zeros(d, rank), metric_variances = ones(rank))
     K.have == SEARCH_ARGUMENTS || throw(ArgumentError(
         "the entries call the step-size search with $(SEARCH_ARGUMENTS), but it takes $(K.have)"))
     K
@@ -96,9 +95,9 @@ function (s::NativeSearch)(args...)::Tuple{Float64,Int}
 end
 
 # The same search on a frame density's Julia function (`online_frame_function`), prepared natively (ReactiveKernelMethods'
-# native route: the method resolved with its workspace as locals): `(normals, position, inverse_mass, control vector,
+# native route: the method resolved with its workspace as locals): `(normals, position, D, U, S, control vector,
 # settings, step, ...) -> (step_size, search_iterations)`, in the order of `SEARCH_ARGUMENTS`. `L`: the control's length.
-function online_native_search(@nospecialize(t::Target), frame, L::Integer)
+function online_native_search(@nospecialize(t::Target), frame, L::Integer, rank::Integer)
     d = dimension(t)
     m = online_search_method(online_joint_target(frame))
     inputs = nuts_step_size_search_inputs(m; cached = false)
@@ -106,7 +105,8 @@ function online_native_search(@nospecialize(t::Target), frame, L::Integer)
         "the entries call the step-size search with $(SEARCH_ARGUMENTS), but it takes $(inputs)"))
     program = resolve_method(m; valid = inputs, outputs = SEARCH_FOUND, locals = nuts_step_size_search_locals(m))
     prototypes = nuts_step_size_search_prototypes(m; normals = zeros(d), position = zeros(d), control = zeros(L),
-                                                  inverse_mass = ones(d), initial_step_size = 1.0)
+                                                  inverse_mass = ones(d), initial_step_size = 1.0,
+                                                  metric_directions = zeros(d, rank), metric_variances = ones(rank))
     ws = prepare_julia(program, prototypes; gradient = :eval)
     oracle = bind_julia_oracle(ws, NativeFrameOracle(frame))
     NativeSearch(ws, oracle)
@@ -120,30 +120,15 @@ tuple_of(out, names::Tuple) = Tuple(outputs_of(out, names))
 
 # Non-parametric native entry bindings: keep `Target`, `SegmentOnlineNUTS`, `OnlineStepMethods` and chart-family types
 # out of `start`, `carried`, `step`, `group` and `coordinate` workspaces so one compiled driver serves all models.
-native_variates(seed, first, n, dim, D) = nuts_variates(seed, first, n, dim, D)
-
-const SegmentTraceTuple = Tuple{Matrix{Float64},Matrix{Float64},Vector{Float64},Vector{Float64},
-                                Vector{Int},Vector{Int},Vector{Bool}}
-struct NativeSegment <: Function
-    nuts::Any
-    L::Int
-    charted::Bool
-end
-function (b::NativeSegment)(v, r, f, g, step, inverse_mass, adaptation, fc, n, D, threshold)::SegmentTraceTuple
-    ctrl = b.charted ? fc.control : zeros(b.L)
-    res = segment_tapes(b.nuts, v, r, f, g, step, ctrl, n; inverse_mass)
-    (res.positions, res.gradients, res.logdensities, res.acceptance_rates, res.depths, res.gradient_counts,
-     res.divergences)
-end
-
 struct NativeSearchCall <: Function
     search::Any
     L::Int
     charted::Bool
 end
-function (b::NativeSearchCall)(p, r, inverse_mass, fc, settings, e, threshold, rounds, most, least, floor)::Tuple{Float64,Int}
+function (b::NativeSearchCall)(p, r, inverse_mass, U, S, fc, settings, e, threshold, rounds, most, least,
+                               floor)::Tuple{Float64,Int}
     ctrl = b.charted ? fc.control : zeros(b.L)
-    b.search(p, r, inverse_mass, ctrl, settings, e, threshold, rounds, most, least, floor)
+    b.search(p, r, inverse_mass, U, S, ctrl, settings, e, threshold, rounds, most, least, floor)
 end
 
 struct NativeFrameVG <: Function
@@ -168,10 +153,10 @@ const BookEndTuple = Tuple{Float64,Vector{Float64},Float64,Float64,Float64,Bool}
 struct NativeBookEnd <: Function
     prepared::Any
 end
-function (b::NativeBookEnd)(transitions, most, taken, loss, in_since, ring, losses, mark, since, flat_segments,
-                            flat_tol)::BookEndTuple
+function (b::NativeBookEnd)(transitions, most, taken, loss, in_since, ring, losses, mark, since, last_move,
+                            flat_segments, flat_tol)::BookEndTuple
     tuple_of(transition!(b.prepared; transitions, most, taken, loss, in_since, ring, losses, mark,
-                         since, flat_segments, flat_tol), END_OUTPUTS)
+                         since, last_move, flat_segments, flat_tol), END_OUTPUTS)
 end
 
 const BookPooledTuple = Tuple{Float64,Float64,Float64,Float64,Float64,Float64,Float64,Float64,
@@ -192,19 +177,26 @@ function (b::NativeBookPooled)(ended, acceptance, step, count, metric_since, ste
 end
 
 """
-    online_native_bindings(t, nuts, chart, steps; vg_model, frame, L) -> NamedTuple
+    online_native_bindings(t, nuts, chart, steps; vg_model, frame, L, rank) -> NamedTuple
 
-The entries' bindings for a target given as Julia functions: the NUTS segment of `nuts` (a `SegmentOnlineNUTS`, the
-transition the plain loop takes with `OnlineSeeds`), ReactiveKernelMethods' step-size search, the model and frame
-densities (`vg_model`, `frame`), the chart's bindings `chart` (`online_chart_bindings`) and the
-bookkeeping of `steps` (`online_step_methods`), all run natively. `L` is the control's length.
+The entries' bindings for a target given as Julia functions: the NUTS of `nuts` (a `SegmentOnlineNUTS`, the
+transition the plain loop takes with `OnlineSeeds`) one leapfrog step a call (`advance_bindings`),
+ReactiveKernelMethods' step-size search, the model and frame densities (`vg_model`, `frame`), the chart's bindings
+`chart` (`online_chart_bindings`) and the bookkeeping of `steps` (`online_step_methods`), all run natively. `L` is the
+control's length.
 """
-function online_native_bindings(@nospecialize(t::Target), nuts, chart, steps; vg_model, frame, L::Integer)
+function online_native_bindings(@nospecialize(t::Target), nuts, chart, steps; vg_model, frame, L::Integer,
+                                rank::Integer)
     len = Int(L)
-    search = online_native_search(t, frame, len)
-    (; variates = native_variates,
-       segment_model = NativeSegment(nuts, len, false),
-       segment_frame = NativeSegment(nuts, len, true),
+    # The entries' NUTS runs one leapfrog step a round (online_tree.jl), with the tree of TREE_RULE. Model coordinates
+    # take a zero control, a chart its own.
+    nuts isa SegmentOnlineNUTS && nuts.rule === TREE_RULE || throw(ArgumentError(
+        "the entries run NUTS with the $(repr(TREE_RULE)) stopping rule: build `nuts` with " *
+        "segment_online_nuts(t; rule = $(repr(TREE_RULE)))"))
+    (; advance_model, advance_frame) = advance_bindings(advance_prepared(nuts, Int(rank)), nuts, zeros(len))
+    search = online_native_search(t, frame, len, rank)
+    (; variates = native_variates(),
+       advance_model, advance_frame,
        search_model = NativeSearchCall(search, len, false),
        search_frame = NativeSearchCall(search, len, true),
        vg_model,
@@ -296,24 +288,29 @@ entry_built(E::OnlineEntries, kind::Symbol, part::Symbol = :compiled) =
     lock(() -> haskey(getfield(E, :built), (kind, part)), getfield(E, :lock))
 
 # An exemplar of the state (`ONLINE_STATE`): its layout and cold-start defaults, for `d` coordinates, `C` chains,
-# `J` effects, `p` shared values, a window of `N` rows, `F` flat segments, a chart's control of `L` numbers and a
-# store of `K` kept draws a chain.
-function online_state_exemplar(d, C, J, p, N, F, L, K)
+# `J` effects, `p` shared values, a window of `N` rows, `F` flat segments, a chart's control of `L` numbers, a
+# store of `K` kept draws a chain and a learning buffer of `learn_slots` rows a chain (`2 settings.segment`).
+function online_state_exemplar(d, C, J, p, N, F, L, K, rank = 8; learn_slots::Integer = 10, max_depth::Integer = 10)
+    k = min(d, rank)
     z, i, b, M = zeros(C), zeros(Int, C), fill(false, C), zeros(d, C)
-    (; phase = 0, R = M, F = z, G = M, X = M, LP = z, GX = M, log_step = z, next_t = i, control = zeros(L),
+    head = (; phase = 0, R = M, F = z, G = M, X = M, LP = z, GX = M, log_step = z, next_t = i, control = zeros(L),
        next_control = zeros(L), uncharted_centre = zeros(d), uncharted_var = ones(d), uncharted_rows = 0,
+       inverse_mass = ones(d), metric_directions = zeros(d, k), metric_variances = ones(k),
        WX = zeros(N, d), WGX = zeros(N, d), WS = zeros(N), WLP = zeros(N), WC = zeros(N), wnext = 0,
        wfilled = 0, lp_now = fill(-Inf, C), learning_reference = zeros(C, 4 * p + 1), refit_at = 0.0, in_since = -1.0, ring = zeros(F), losses = 0.0, mark = 0.0, since = -1.0,
-       learned = false, transitions = 0, segments = 0, learned_at = 0, n_nuts = 0, n_first_step = 0,
+       last_move = -1.0, learned = false, transitions = 0, segments = 0, LX = fill(NaN, learn_slots * C, d),
+       LGX = fill(NaN, learn_slots * C, d), LLP = fill(NaN, learn_slots * C), Lcount = i, Lacc = z, Lsteps = i,
+       Ldiv = i, learned_at = 0, n_nuts = 0, n_first_step = 0,
        n_model_evaluations = 0, n_divergent = 0, n_kept_divergent = 0, n_kept_nuts = 0, step = z, pool_count = 0.0, metric_since = 0.0,
        step_count = 0.0, step_weight = 0.0, inverse_step = 0.0, pool_log_step = 0.0, step_lag = 0.0, step_since = 0.0,
        own_reports = z, own_steps = z, own_metric_since = z, own_step_since = z, own_start = z, completed = z,
        own_step = z, anchor = 0.0, pool_settled = false, warming = ones(C), pool_change = NaN, pool_error = NaN,
        settled_pooled = z,
-       start = i, PR = M, PF = z, PG = M, Pacc = z, Pn = i, Pdiv = b, ended_round = i, kept = i, kept_divergent = i, records = 0,
-       first_batch = true, rounds = 0, pool_round = 0, counted = b, cut = 0, status = 0, KS = zeros(d, K * C),
+       start = i, PR = M, PF = z, PG = M, Pacc = z, Pn = i, Pdiv = b)
+    tail = (; ended_round = i, kept = i, kept_divergent = i, records = 0, first_batch = true, rounds = 0, pool_round = 0, counted = b, cut = 0, status = 0, KS = zeros(d, K * C),
        kstored = i, kstride = 1, look_mark = 0.0, ess_bulk = NaN, ess_tail = NaN, rhat = NaN, stopped = false,
-       inverse_mass = ones(d), metric_applied = 0)
+       metric_applied = 0)
+    merge(head, tree_state_exemplar(d, C, L, k, max_depth), tail)
 end
 
 # An exemplar of the reports (`ONLINE_REPORTS`), for `d` coordinates and a kept draws' buffer of `B`.
@@ -354,25 +351,29 @@ end
 # The exemplars of every local value one entry computes, for compiling it: `kind` is an entry kind (`:start`,
 # `:carried`, `:draws`, `:frame`, `:result`, `:step`) or `:groups` for the group, absorb and coordinate entries'. Only
 # that kind's are made, since some are as large as the window or the chains' store.
-function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol, numbers::Integer)
+function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol, rank, numbers::Integer)
     kind in (:start, :carried, :draws, :scaled_draws, :frame, :result, :step, :groups) || throw(ArgumentError("no entry $kind"))
     v = zeros(d)
     tapes(k, depth) = (zeros(d, k), fill(false, depth, k), zeros((1 << depth) - 1, k), zeros(depth, k))
-    seg(k) = (zeros(d, k), zeros(d, k), zeros(k), zeros(k), zeros(Int, k), zeros(Int, k), fill(false, k))
     # the refit's control and its trace numbers (online_refit_numbers)
     refitted = (zeros(L), zeros(numbers))
     nC, bC, bn = n * C, fill(false, C), fill(false, n * C)
+    # the learning buffer: `2n` rows a chain
+    sC = 2n * C
+    bs = fill(false, sC)
     frame(k) = (zeros(k, d), zeros(k), zeros(k, d))
-    start() = merge(online_state_exemplar(d, C, J, p, N, F, L, K), online_reports_exemplar(d, B, numbers),
+    k_metric = min(d, rank)
+    start() = merge(online_state_exemplar(d, C, J, p, N, F, L, K, rank; learn_slots = 2n, max_depth = D),
+                    online_reports_exemplar(d, B, numbers),
                     (; starts = zeros(d, C), C = 0, dim = 0, fc, x0c = v, at = (0.0, v), chains_checked = 0,
-                       initial = (v, v, 0)))
+                       initial = (v, v, zeros(d, k_metric), ones(k_metric), 0)))
     kind === :start && return start()
     kind === :carried && return merge(start(),
                                       (; carried_control = zeros(L), carried_log_step = zeros(C), valid = false,
                                          cfc = fc, XT = zeros(C, d), csits = false, GXT = zeros(C, d),
                                          cinto = frame(C), cand_R = zeros(d, C), cand_F = zeros(C),
                                          cand_G = zeros(d, C), saved_mass = v, saved_valid = fill(false, d),
-                                         metric = (v, 0)))
+                                         metric = (v, 0), saved_metric_mass = v))
     # a chart from carried draws: the window's `N` rows as the exemplar's number of draws
     if kind in (:draws, :scaled_draws)
         fit = (; D = zeros(d, N), GD = zeros(d, N), logw = zeros(N), ndraws = 0, w = zeros(N),
@@ -394,37 +395,45 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol, numbers:
                                   carried = 0, got = (zeros(d, N), zeros(N), zeros(N), 0, 0, 0, 0.0),
                                   X_next = zeros(d, N), lw_next = zeros(N), lp_next = zeros(N), n_next = 0, fresh = 0,
                                   fresh_wanted = 0, ess_next = 0.0)
-    step = (; active_mass = v, adaptation = online_fixed_adaptation(1.0),
+    step = (;
         # search!
         dim = 0, C = 0, charted = false, fc, single_count = 0, no_depth = 0, longest = 0, e = 0.0, seed_c = Int64(0),
         first_c = 0, normals = tapes(1, 0), new_next_t = 0, p0 = v, r0 = v, search_rounds = 0, search_max = 0.0,
         search_min = 0.0, search_floor = 0.0, search_settings = online_search_settings(0.8), found = (0.0, 0),
         tries = 0, new_log_step = 0.0,
         # learn!
-        n = 0, threshold = 0.0, acceptance = zeros(C), steps_taken = zeros(Int, C), divergent = 0,
-        NX = zeros(nC, d), NGX = zeros(nC, d), NLP = zeros(nC), tapes = tapes(n, D), rc = v, f_c = 0.0, gc = v,
-        step_c = 0.0, seg = seg(n), SP = zeros(d, n), SG = zeros(d, n), SL = zeros(n), SA = zeros(n),
-        SN = zeros(Int, n), SD = fill(false, n), total = 0.0, taken_steps = 0, a = 0.0, new_R = v, new_F = 0.0,
-        new_G = v, SPT = zeros(n, d), SGT = zeros(n, d), mapped = (zeros(n, d), zeros(n, d), zeros(n)),
-        RX = zeros(n, d), RGX = zeros(n, d), RLP = zeros(n), first_row = 0, new_X = v, new_GX = v, new_LP = 0.0,
+        threshold = 0.0, acceptance = zeros(C), steps_taken = zeros(Int, C), divergent = 0,
+        NX = zeros(sC, d), NGX = zeros(sC, d), NLP = zeros(sC), rc = v, f_c = 0.0, gc = v,
+        step_c = 0.0, new_R = v, new_F = 0.0, new_G = v, new_X = v, new_GX = v, new_LP = 0.0,
         new_lp_now = 0.0, edge = 0.0, t_now = 0.0,
-        pushed = (zeros(N, d), zeros(N, d), zeros(N), zeros(N), 0, 0, bn, zeros(N)), row_chains = zeros(nC), use = bn, evidence = true,
+        pushed = (zeros(N, d), zeros(N, d), zeros(N), zeros(N), 0, 0, bs, zeros(N)), row_chains = zeros(sC), use = bs, evidence = true,
         book = (0.0, bC, bC, false, 0.0, zeros(N), zeros(C)), arrived = bC, inside = bC, most = false, first_in = 0.0,
-        w = zeros(N), next_log_step = zeros(C), watched = bn, learn_edge = 0.0,
+        w = zeros(N), next_log_step = zeros(C), watched = bs, learn_edge = 0.0,
         row = zeros(online_trace_length(numbers)), taken = false, scored = false, train_w = zeros(N), refit_now = false,
-        found_anew = false, new_effect = 0.0, new_population = 0.0, previous = fc, fit = refitted,
+        metric_edge = 0.0, metric_rows = (zeros(N), bs),
+        changed_frame = false, metric_changed = false, active_fc = fc, training_frame = frame(N),
+        watched_frame = frame(sC), updated_metric = (v, zeros(d, k_metric), ones(k_metric), false),
+        new_effect = 0.0, new_population = 0.0, previous = fc, fit = refitted,
         new_control = zeros(L), nfc = fc, XT = zeros(C, d),
-        GXT = zeros(C, d), into = frame(C), fresh = frame(nC), losses_new = (0.0, 0.0), again = bC, searched = 0,
-        fresh_old = frame(nC), losses_old = (0.0, 0.0), selected = (false, false, 0.0, 0.0),
+        GXT = zeros(C, d), into = frame(C), fresh = frame(sC), losses_new = (0.0, 0.0), again = bC, searched = 0,
+        fresh_old = frame(sC), losses_old = (0.0, 0.0), selected = (false, false, 0.0, 0.0),
         losses_diag = (0.0, 0.0), can_fit = false, window_rows = 0, refit_diagonal = false, uncharted = (v, v),
         moments = zeros(C, 4*p+1), stability = (false, false), shifted = false, stable_test = false,
-        loss_now = 0.0, flat = 0.0, ending = (0.0, zeros(F), 0.0, 0.0, 0.0, false), learning_over = false,
-        # begin!
-        single = tapes(1, D), single_out = seg(1), new_PR = v, new_PF = 0.0, new_PG = v, new_Pacc = 0.0, new_Pn = 0,
-        new_Pdiv = false,
+        loss_now = 0.0, flat = 0.0, ending = (0.0, zeros(F), 0.0, 0.0, 0.0, false), n_inside = 0, learning_over = false,
+        # learning in rounds: one ended transition's row, the buffer's counts
+        slots = 0, one_R = zeros(1, d), one_G = zeros(1, d), one_F = zeros(1),
+        mapped_one = (zeros(1, d), zeros(1, d), zeros(1)), LRX = zeros(1, d), LRGX = zeros(1, d), LRLP = zeros(1),
+        new_count = 0, new_acc = 0.0, new_steps = 0, new_div = 0, learn_total = 0, per_chain = 0.0,
+        # begin!, advance! (one leapfrog step of a tree, online_tree.jl) and land! (an ended transition across a refit)
+        new_PR = v, new_PF = 0.0, new_PG = v, new_Pacc = 0.0, new_Pn = 0, new_Pdiv = false, pin_U = zeros(d * k_metric),
+        no_steps = 0, t_c = 0, leaf_count = 0, leaf_variates = tapes(1, D), q_c = v, lp_c = 0.0, g_c = v, im_c = v,
+        U_flat = zeros(d * k_metric), S_c = zeros(k_metric), U_c = zeros(d, k_metric), control_c = zeros(L), fc_c = fc,
+        leaf_column = 0, pinned = zeros(L), pfc = fc, from_pinned = (zeros(1, d), zeros(1, d), zeros(1)),
+        land_X = zeros(1, d), land_GX = zeros(1, d), land_LP = zeros(1), cfc = fc, lands = false, into_now = frame(1),
+        tree_hints(d, k_metric, D)...,
         # stream_start!, stream!, step!
         N = 0, bad_step = bC, buf = 0, kept_F = zeros(B), kept_G = zeros(d, B),
-        pool = (zeros(C), 0.0, zeros(C), 0.0), first_round = 0, yielded = false, lowest = 0, next_batch = 0,
+        pool = (zeros(C), 0.0, zeros(C), 0.0), first_round = 0, yielded = false, next_batch = 0,
         now_round = 0, next_round = 0, was_warming = zeros(C), done = bC, ended = bC, ended_mask = zeros(C),
         ended_acc = zeros(C), in_bulk_now = zeros(C),
         pooled = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, zeros(C), zeros(C), zeros(C), zeros(C), zeros(C), zeros(C),
@@ -432,7 +441,6 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol, numbers:
         nobody_arrived = zeros(C), was_settled = false, nobody_done = bC, before = zeros(C), after_round = 0,
         got = 0, new_kept_X = v, new_kept_F = 0.0, new_kept_G = v, new_kept_acc = 0.0, new_kept_steps = 0,
         new_kept_div = false, new_kept = 0, kd_add = (zeros(Int, C), 0), new_step = 0.0, warm_over = false, at_batch = false,
-        one_R = zeros(1, d), one_G = zeros(1, d), one_F = zeros(1), mapped_one = (zeros(1, d), zeros(1, d), zeros(1)),
         one_X = zeros(1, d), one_GX = zeros(1, d), one_LP = zeros(1), kstamp = 0.0,
         kpushed = (zeros(N, d), zeros(N, d), zeros(N), zeros(N), 0, 0, zeros(N)),
         firsts = (0, 0.0), which = (bC, 0, 0.0), ffc = fc, RT = zeros(C, d), fpoints = zeros(C, d), kw = zeros(N),
@@ -445,7 +453,7 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol, numbers:
         afinite = false, gradients = 0.0, z_agree = 0.0, need = 0.0, agreement = (0.0, false), z_cut = 0.0, reached_b = false,
         # chains in groups: a segment's chains and divergences, a group's stretch of the stream, the
         # coordinator's replay and merge, the absorb entry's widths
-        mine = bC, chain_div = 0, seg_div = zeros(Int, C), none = 0, slot = 0, acc_c = 0.0, acc_r = 0.0, step_r = 0.0,
+        mine = bC, chain_div = 0, seg_div = zeros(Int, C), slot = 0, acc_c = 0.0, acc_r = 0.0, step_r = 0.0,
         raw = 0.0, own_c = 0.0, own_now = 0.0, new_w = 0, new_n = 0,
         at = (zeros(C), zeros(C), zeros(C), false, zeros(Int, C)), r_used = zeros(Int, C),
         step_at = zeros(C), order_count = (zeros(Int, B), 0), order = zeros(Int, B), all_ran = false, one = 0, W = 0,
@@ -456,14 +464,13 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol, numbers:
     hints_for(params) = NamedTuple(k => v for (k, v) in pairs(step) if !(k in params))
     kind === :step ? hints_for(STEP_PARAMS) :
     (; group = hints_for(GROUP_PARAMS), coord = hints_for(COORD_PARAMS),
-       absorb = (; chains_checked = 0, C = 0, one = 0, n = 0, W = 0, taken = 0, slot = 0, new_kept_X = v, new_kept_G = v))
+       absorb = (; chains_checked = 0, C = 0, one = 0, ls = 0, W = 0, taken = 0, slot = 0, new_kept_X = v, new_kept_G = v))
 end
 
-# An exemplar of what a group leaves for the barrier (`GROUP_OUT`), for `d` coordinates, `C` chains, segments of `n`
-# transitions and batches of `W` rounds.
+# An exemplar of what a group leaves for the barrier (`GROUP_OUT`), for `d` coordinates, `C` chains and batches of `W`
+# rounds (`n` is no longer read: a group's learning rows go to the state's learning buffer).
 online_group_out_exemplar(d, C, n, W) =
-    (; NX = zeros(n * C, d), NGX = zeros(n * C, d), NLP = zeros(n * C), acceptance = zeros(C),
-       steps_taken = zeros(Int, C), seg_div = zeros(Int, C), r_round = zeros(Int, W * C), r_acc = zeros(W * C),
+    (; r_round = zeros(Int, W * C), r_acc = zeros(W * C),
        r_step = zeros(W * C), r_n = zeros(Int, C), g_X = zeros(d, W * C), g_F = zeros(W * C), g_G = zeros(d, W * C),
        g_round = zeros(Int, W * C), g_acc = zeros(W * C), g_steps = zeros(Int, W * C), g_div = fill(false, W * C),
        g_n = zeros(Int, C), w_div = zeros(Int, C), ran = fill(false, C))
@@ -499,6 +506,7 @@ function PreWarmupHMC.online_entries(@nospecialize(t::Target); chains::Integer,
     settings.learn in (:bulk, :band) || throw(ArgumentError("settings.learn is $(repr(settings.learn)); :bulk or :band"))
     settings.ess > 0 || throw(ArgumentError("the stream ends when the bulk and tail ESS reach settings.ess > 0"))
     settings.look > 0 || throw(ArgumentError("the stream looks every settings.look > 0 kept draws of the median chain"))
+    settings.metric_rank >= 0 || throw(ArgumentError("metric_rank must be nonnegative"))
     K = Int(settings.capacity)
     (K >= 16 && iseven(K)) ||
         throw(ArgumentError("the store holds settings.capacity kept draws a chain, an even number of at least 16"))
@@ -516,6 +524,9 @@ function PreWarmupHMC.online_entries(@nospecialize(t::Target); chains::Integer,
         nuts isa SegmentOnlineNUTS && nuts.control_length != L && throw(ArgumentError(
             "`nuts` runs on a chart control of $(nuts.control_length) numbers, but $(family)'s is $L: build it with " *
             "segment_online_nuts(t; family) for the same family"))
+        nuts isa SegmentOnlineNUTS && nuts.rule !== TREE_RULE && throw(ArgumentError(
+            "`nuts` stops by the $(repr(nuts.rule)) rule, but the entries' trees are $(repr(TREE_RULE))'s: build it " *
+            "with segment_online_nuts(t; rule = $(repr(TREE_RULE)))"))
         bindings = NativeEntryBindings(t, family, settings, nuts, Int(refit_tasks))
     end
     # the kept draws of a call: up to one a chain in every round of a batch, since the stream yields only at its barriers
@@ -547,7 +558,7 @@ function PreWarmupHMC.online_entries(@nospecialize(t::Target); chains::Integer,
     end
     # Every entry is compiled and prepared from this on its first use (`build_entry_part`), so entries hold only what
     # their calls need.
-    plan = (; d, C, J, p, N, F, L, K, buffer, n_seg = Int(settings.segment), max_depth = Int(max_depth),
+    plan = (; d, C, J, p, N, F, L, K, buffer, settings.metric_rank, n_seg = Int(settings.segment), max_depth = Int(max_depth),
             rounds_per_batch = Int(settings.rounds_per_batch), levels = Int(settings.levels),
             ess = Float64(settings.ess), effects, shared, form, default_control, min_rows = sized.min_rows, fc, data,
             prepare, groups, numbers = online_refit_numbers(t, family))
@@ -557,11 +568,12 @@ end
 
 # The exemplars of the values one entry computes (`entry_hints`), for the entries' sizes: made for its compilation and
 # dropped after it, since a compiled entry keeps its own examples.
-plan_hints(q, kind) = entry_hints(q.d, q.C, q.J, q.p, q.N, q.F, q.L, q.n_seg, q.max_depth, q.buffer, q.K, q.fc, kind, q.numbers)
+plan_hints(q, kind) = entry_hints(q.d, q.C, q.J, q.p, q.N, q.F, q.L, q.n_seg, q.max_depth, q.buffer, q.K, q.fc, kind, q.metric_rank, q.numbers)
 
 # The state of the right shapes, in the order of `ONLINE_STATE`, without running the cold start: what the step and group
 # entries are compiled for. The cold start returns a state of exactly this layout.
-plan_state(q) = (s = online_state_exemplar(q.d, q.C, q.J, q.p, q.N, q.F, q.L, q.K);
+plan_state(q) = (s = online_state_exemplar(q.d, q.C, q.J, q.p, q.N, q.F, q.L, q.K, q.metric_rank;
+                                           learn_slots = 2 * q.n_seg, max_depth = q.max_depth);
                  NamedTuple{ONLINE_STATE}(map(k -> s[k], ONLINE_STATE)))
 
 # An entry's constant inputs.
@@ -569,11 +581,12 @@ function build_entry_part(E::OnlineEntries, kind::Symbol, ::Val{:inputs})
     q = getfield(E, :plan)
     (; d, C, N, L, K, F, buffer, effects, shared, form, default_control, data) = q
     kind === :start ? (; X0 = zeros(d, C), rows = N, default_control, effects, shared, form, flat_segments = F,
-                        trace_length = online_trace_length(q.numbers), buffer, capacity = K, data) :
+                        trace_length = online_trace_length(q.numbers), buffer, learn_slots = 2 * q.n_seg, capacity = K,
+                        q.metric_rank, fit_initial = true, q.max_depth, data) :
     kind === :carried ? (; X0 = zeros(d, C), control = zeros(L), log_step = zeros(C), saved_mass = ones(d),
                           saved_valid = fill(false, d), rows = N, default_control,
                           effects, shared, form, flat_segments = F, trace_length = online_trace_length(q.numbers), buffer,
-                          capacity = K, data) :
+                          learn_slots = 2 * q.n_seg, capacity = K, q.metric_rank, q.max_depth, data) :
     kind in (:draws, :scaled_draws) ? (; D = zeros(d, N), GD = zeros(d, N), logw = zeros(N), ndraws = N, chains = C, default_control,
                         effects, shared, form, q.min_rows, levels = q.levels, data) :
     kind === :frame ? (; D = zeros(d, N), GD = zeros(d, N), control = zeros(L), effects, shared, form, data) :
@@ -604,7 +617,7 @@ function build_entry_part(E::OnlineEntries, kind::Symbol, ::Val{:binding})
     nuts = source.nuts === nothing ? PreWarmupHMC.segment_online_nuts(t; max_depth = q.max_depth, family) : source.nuts
     frame = source.nuts === nothing ? nuts.frame : online_frame_function(t, family)
     steps = PreWarmupHMC.online_step_methods(q.d, q.C, q.N; settings)
-    online_native_bindings(t, nuts, chart, steps; vg_model, frame, L = q.L)
+    online_native_bindings(t, nuts, chart, steps; vg_model, frame, L = q.L, rank = min(q.d, q.metric_rank))
 end
 
 function frame_bindings(E::OnlineEntries)
@@ -704,15 +717,21 @@ function PreWarmupHMC.online_entries(model::NamedTuple; chains::Integer,
 end
 
 """
-    online_start(E, X0; data = E.start_inputs.data) -> state
+    online_start(E, X0; metric = nothing, data = E.start_inputs.data) -> state
 
 The start entry: every chain's log density and gradient at its starting point (columns of `X0`, model coordinates)
-under `data`, with the initial diagonal metric fitted from the finite columns and their gradients.
+under `data`, with the initial metric fitted from the finite columns and their gradients.
+Pass `metric = stage.metric` to use the first stage's completed draws, including when
+some lanes are still travelling. Use the same `metric_rank` in both stages.
 """
-function PreWarmupHMC.online_start(E::OnlineEntries, X0::AbstractMatrix; data::NamedTuple = E.start_inputs.data)
+function PreWarmupHMC.online_start(E::OnlineEntries, X0::AbstractMatrix; metric = nothing,
+                                  data::NamedTuple = E.start_inputs.data)
     E.start_prepared === nothing && throw(ArgumentError(
         "these entries were built with `prepare = false` (for emission only); rebuild with `prepare = true` to run natively"))
-    outputs_of(transition!(E.start_prepared; X0 = collect(Float64, X0), data), (ONLINE_STATE..., ONLINE_REPORTS...))
+    seed = metric === nothing ? nothing : online_metric_seed(metric, size(X0, 1), E.start_inputs.metric_rank)
+    state = outputs_of(transition!(E.start_prepared; X0 = collect(Float64, X0), fit_initial = seed === nothing, data),
+                       (ONLINE_STATE..., ONLINE_REPORTS...))
+    seed === nothing ? state : merge(state, seed)
 end
 
 """
@@ -1205,25 +1224,27 @@ function PreWarmupHMC.online_closed_bindings(@nospecialize(t::Target), model; ch
     # frame's takes
     fc = online_frame_control(online_default_control(t, family), effects, shared, form, data)
     unpack = nameof(chart.unpack)
-    # The NUTS segment's portable entry (`nuts_segment_kernel`, what `nuts_segment_cpp_source` emits): its workspaces
-    # are created inside the call, so it takes only the segment's arguments. Its result carries the trace and the
-    # state; the entries read the trace as a tuple, so `tupled` wraps the kernel's specification.
-    function segment(target, control)
-        m = nuts_segment_method(; value_and_gradient = target)
-        K = nuts_segment_kernel(m; variates = nuts_variates(0, 1, 1, d, max_depth), position = zeros(d),
-                                logdensity = 0.0, gradient = zeros(d), step_size = 0.1, inverse_mass = ones(d),
-                                adaptation = ONLINE_FIXED_STEP, control, n_transitions = 1,
-                                max_depth = Int(max_depth), divergence_threshold = 1000.0)
-        K.have == SEGMENT_ARGUMENTS || throw(ArgumentError(
-            "the entries call the NUTS segment with $(SEGMENT_ARGUMENTS), but it takes $(K.have)"))
+    # The one-step NUTS's portable entry (ReactiveKernelMethods' `nuts_advance_kernel`, online_tree.jl): one leapfrog
+    # step of a chain's tree a call. Its result is one record; the entries read it as a tuple, so `tupled` wraps the
+    # kernel's specification.
+    settings.metric_rank >= 0 || throw(ArgumentError("metric_rank must be nonnegative"))
+    rank = min(d, settings.metric_rank)
+    function advance(target, control)
+        K = nuts_advance_kernel(; value_and_gradient = target, rule = TREE_RULE, metric = :lowrank,
+                                variates = nuts_variates(0, 1, 1, d, max_depth), position = zeros(d), logdensity = 0.0,
+                                gradient = zeros(d), step_size = 0.1, inverse_mass = ones(d), control,
+                                max_depth = Int(max_depth), divergence_threshold = 1000.0,
+                                metric_directions = zeros(d, rank), metric_variances = ones(rank))
+        K.have == ADVANCE_ARGUMENTS || throw(ArgumentError(
+            "the entries call the one-step NUTS with $(ADVANCE_ARGUMENTS), but it takes $(K.have)"))
         K.spec
     end
     # The step-size search's portable entry (`nuts_step_size_search_kernel`), its result read as a tuple likewise.
-    search(target, control) = online_search_kernel(target, d, control).spec
+    search(target, control) = online_search_kernel(target, d, control, rank).spec
     variates = nuts_variates_kernel()
     (; variates,
-       segment_model = tupled(segment(vg_model, fc), SEGMENT_ARGUMENTS, SEGMENT_TRACE),
-       segment_frame = unpacking(segment(chart.vg_frame, chart.record), SEGMENT_ARGUMENTS, SEGMENT_TRACE, unpack),
+       advance_model = tupled(advance(vg_model, fc), ADVANCE_ARGUMENTS, ADVANCE_RESULT),
+       advance_frame = unpacking(advance(chart.vg_frame, chart.record), ADVANCE_ARGUMENTS, ADVANCE_RESULT, unpack),
        search_model = tupled(search(vg_model, fc), SEARCH_ARGUMENTS, SEARCH_FOUND),
        search_frame = unpacking(search(chart.vg_frame, chart.record), SEARCH_ARGUMENTS, SEARCH_FOUND, unpack),
        vg_model, vg_frame = unpacking(chart.vg_frame.spec, (:position, :control), (:logdensity, :gradient), unpack),
@@ -1232,7 +1253,7 @@ function PreWarmupHMC.online_closed_bindings(@nospecialize(t::Target), model; ch
                              :evidence, :keep, :forget, :band, :bulk_band, :target, :gain, :floor_log_step,
                              :learn_bulk), SEGMENT_OUTPUTS),
        book_end = closed(steps.ending, NamedTuple(), (:transitions, :most, :taken, :loss, :in_since, :ring, :losses,
-                         :mark, :since, :flat_segments, :flat_tol), END_OUTPUTS),
+                         :mark, :since, :last_move, :flat_segments, :flat_tol), END_OUTPUTS),
        book_pooled = closed(steps.pooled, NamedTuple(), (:ended, :acceptance, :step, :count, :metric_since,
                             :step_count, :step_weight, :inverse_step, :log_step, :step_lag, :step_since, :own_reports,
                             :own_steps, :own_metric_since, :own_step_since, :own_start, :completed, :own_step, :anchor,

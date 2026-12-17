@@ -76,6 +76,9 @@ function _rkppl_cell_length_pieces(built, owned::Vector{Int}, size_ports::Vector
     Any[length(owned)]
 end
 
+# The sum of `terms` as an expression: `0` for none (a model without cells), the term itself for one.
+_rkppl_sum_expr(terms) = isempty(terms) ? 0 : length(terms) == 1 ? only(terms) : Expr(:call, :+, terms...)
+
 # Julia expression computing a cell's runtime length from `arg_map::Dict{Symbol,Symbol}` (mapping port symbols in
 # `prior_wants` to the `@traceable` helper's argument symbols).
 function _rkppl_length_expr(pieces, arg_map::Dict{Symbol,Symbol})
@@ -90,7 +93,7 @@ function _rkppl_length_expr(pieces, arg_map::Dict{Symbol,Symbol})
             push!(terms, :(max(0, $hi_ex - $lo_ex + 1)))
         end
     end
-    length(terms) == 1 ? only(terms) : Expr(:call, :+, terms...)
+    _rkppl_sum_expr(terms)
 end
 
 function _rkppl_cell_len_expr(rec, is_scalar::Dict{Symbol,Bool}, arg_map::Dict{Symbol,Symbol})
@@ -169,7 +172,7 @@ function _rkppl_layout_kernel(built, bp, cell_runs, targets, total, has_data::Bo
             append!(body, [:($(args[r]) = v[$i]) for (i, r) in enumerate(reads)])
         end
     end
-    push!(body, :(d = $(ex(total))), :(n = $(length(counts) == 1 ? only(counts) : Expr(:call, :+, counts...))),
+    push!(body, :(d = $(ex(total))), :(n = $(_rkppl_sum_expr(counts))),
           :(effects = fill(0, n)), :(form = zeros(n)), :(taken = fill(0, d)), :(o = 0))
     for (runs, target) in zip(cell_runs, targets), (lo, hi) in runs
         push!(body, :(for k in $(ex(lo)):$(ex(hi))
@@ -199,9 +202,10 @@ function _rkppl_layout_kernel(built, bp, cell_runs, targets, total, has_data::Bo
         getfield(@__MODULE__, fn)
 end
 
-function PreWarmupHMC.online_rkppl_model(built::NamedTuple, plan; cells::NamedTuple,
+function PreWarmupHMC.online_rkppl_model(built::NamedTuple, plan; cells::Union{Nothing,NamedTuple},
                                          noise_log_scale::Union{Nothing,Symbol} = nothing,
                                          backend = AutoEnzyme())
+    cells = something(cells, (;))
     R = ReactiveKernelsPPL
     bp = plan isa R.StructuralPlan ? plan : R.bind_data(plan)
     data = R.entry_data(bp)
@@ -244,7 +248,6 @@ function PreWarmupHMC.online_rkppl_model(built::NamedTuple, plan; cells::NamedTu
         push!(cell_records, (; site, count = length(owned), owned, target = target_val, pieces, loc = loc_ep,
                                ls = ls_ep))
     end
-    isempty(effects) && throw(ArgumentError("`cells` names no effects"))
     allunique(effects) || throw(ArgumentError("cells must own disjoint coordinates"))
     shared = setdiff(1:d, effects)
     # The layout under any runtime data (the inputs entry's binding), checked against the exemplar's.
@@ -337,7 +340,7 @@ function PreWarmupHMC.online_rkppl_model(built::NamedTuple, plan; cells::NamedTu
     for (idx, rec) in enumerate(cell_records)
         push!(pack_body, :($(len_syms[idx]) = $(_rkppl_cell_len_expr(rec, is_scalar, arg_map))))
     end
-    total_J_ex = length(len_syms) == 1 ? only(len_syms) : Expr(:call, :+, len_syms...)
+    total_J_ex = _rkppl_sum_expr(len_syms)
     push!(pack_body, :(J = $total_J_ex))
     push!(pack_body, :(mu = zeros(J)))
     push!(pack_body, :(ls = zeros(J)))
@@ -453,7 +456,7 @@ function PreWarmupHMC.online_rkppl_model(built::NamedTuple, plan; cells::NamedTu
                 push!(terms, :(cls[offset + k] * $(_rkppl_endpoint_expr(rec.ls, is_scalar, arg_map, :k))))
             end
             if !isempty(terms)
-                term_sum = length(terms) == 1 ? only(terms) : Expr(:call, :+, terms...)
+                term_sum = _rkppl_sum_expr(terms)
                 push!(inner_body, :(for k in 1:$lsym
                     h = h + $term_sum
                 end))
@@ -550,7 +553,7 @@ function _rkppl_centres(built, bp, cells, records, effects, size_ports, has_data
         for (i, rec) in enumerate(records)
             push!(body, :($(lens[i]) = $(_rkppl_length_expr(rec.pieces, args))))
         end
-        total = length(lens) == 1 ? only(lens) : Expr(:call, :+, lens...)
+        total = _rkppl_sum_expr(lens)
         push!(body, :(F = zeros($total, $width)), :(offset = 0))
         for (i, rec) in enumerate(records)
             for (k, at, logged) in slots[i]
@@ -717,7 +720,7 @@ function _rkppl_chart_levels(built, bp, records, levels, size_ports, has_data, r
     end
     outs = [Symbol(:_level_, l) for l in 1:L]
     for (l, members) in enumerate(PreWarmupHMC.centre_level_members(levels))
-        n = length(members) == 1 ? lens[only(members)] : Expr(:call, :+, lens[members]...)
+        n = _rkppl_sum_expr(lens[members])
         push!(body, :($(outs[l]) = fill(0, $n)), :(k = 0))
         for i in members
             push!(body, :(for j in 1:$(lens[i])

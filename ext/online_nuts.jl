@@ -99,16 +99,23 @@ ReactiveKernelMethods' NUTS segment on the warm-up's frame density for a `Target
 time with the step size fixed (`adapting = false`). Called as `nuts(r, f, g, step, control, key)` with
 `key = (seed, number)`: the transition reads `nuts_variates(seed, number, 1, d, max_depth)`. `run(...)` runs `n`
 transitions at once from `first`, which is the same as `n` calls (the segment continues exactly).
+`segment_advance(...)` takes one leapfrog step of a transition, the form the warm-up's entries run (`advance_bindings`,
+online_tree.jl).
 """
 struct SegmentOnlineNUTS <: OnlineTransition
     target::Any
     frame::Any              # (control, r) -> (f, g, x, lp, gx)
     control_length::Int
+    rule::Symbol
     method::Any
     program::Any
     max_depth::Int
-    # per number of transitions: the prototypes, the method prepared natively, and its bound oracle
-    prepared::Dict{Int,Any}
+    # per (number of transitions, metric rank): the prototypes, the method prepared natively, and its bound oracle (a
+    # prepared method takes inputs of its prototypes' sizes)
+    prepared::Dict{Tuple{Int,Int},Any}
+    # per metric rank: the one-leapfrog-step NUTS (`nuts_advance_method`) prepared natively with its bound oracle
+    # (`advance_prepared`)
+    advancing::Dict{Int,Any}
 end
 
 # The segment's trace: the outputs the transition reads (its state to continue from is the trace's last column).
@@ -120,19 +127,21 @@ const ONLINE_FIXED_STEP = merge(dual_averaging_state(1.0), (; adapting = false))
 function PreWarmupHMC.segment_online_nuts(@nospecialize(t::Target); max_depth::Integer = 10, rule::Symbol = :dynamichmc,
                                           family::ChartFamily = PreWarmupHMC.default_family(t))
     frame = online_frame_function(t, family)
-    method = nuts_segment_method(; value_and_gradient = online_joint_target(frame), rule)
+    method = nuts_segment_method(; value_and_gradient = online_joint_target(frame), rule, metric = :lowrank)
     program = resolve_method(method; valid = nuts_segment_inputs(method), outputs = SEGMENT_TRACE)
-    SegmentOnlineNUTS(t, frame, length(online_default_control(t, family)), method, program, Int(max_depth),
-                      Dict{Int,Any}())
+    SegmentOnlineNUTS(t, frame, length(online_default_control(t, family)), rule, method, program, Int(max_depth),
+                      Dict{Tuple{Int,Int},Any}(), Dict{Int,Any}())
 end
 
-# The segment of `k` transitions: its inputs' prototypes, the method prepared for them, and its bound oracle.
-function segment_prepared(n::SegmentOnlineNUTS, k::Int)
-    get!(n.prepared, k) do
+# The segment of `k` transitions with metrics of rank `rank`: its inputs' prototypes, the method prepared for them, and
+# its bound oracle.
+function segment_prepared(n::SegmentOnlineNUTS, k::Int, rank::Int)
+    get!(n.prepared, (k, rank)) do
         d = dimension(n.target)
         prototypes = nuts_segment_prototypes(n.method; variates = nuts_variates(0, 1, k, d, n.max_depth),
                                              position = zeros(d), logdensity = 0.0, gradient = zeros(d), step_size = 0.1,
-                                             inverse_mass = ones(d), adaptation = ONLINE_FIXED_STEP,
+                                             inverse_mass = ones(d), metric_directions = zeros(d, rank),
+                                             metric_variances = ones(rank), adaptation = ONLINE_FIXED_STEP,
                                              control = zeros(n.control_length), n_transitions = k,
                                              max_depth = n.max_depth, divergence_threshold = 1000.0)
         inputs = nuts_segment_inputs(n.method)
@@ -152,31 +161,152 @@ segment_run(n::SegmentOnlineNUTS, r, f, g, step, control, seed, first, count; in
     segment_tapes(n, nuts_variates(seed, first, count, length(r), n.max_depth), r, f, g, step, control, count; inverse_mass)
 
 """
-    segment_tapes(nuts, variates, r, f, g, step, control, n; inverse_mass = ones(length(r))) -> NamedTuple
+    segment_tapes(nuts, variates, r, f, g, step, control, n; inverse_mass, metric_directions, metric_variances)
 
-[`segment_run`](@ref) on variates already drawn (the four tapes of `nuts_variates`, `n` columns), with the diagonal
-inverse metric `inverse_mass` (one variance per frame coordinate).
+[`segment_run`](@ref) on variates already drawn. The diagonal defaults to ones. The optional
+directions in the scaled frame and their variances default to empty arrays.
 """
 function segment_tapes(n::SegmentOnlineNUTS, variates, r, f, g, step, control, count;
-                       inverse_mass::AbstractVector = ones(length(r)))
+                       inverse_mass::AbstractVector = ones(length(r)),
+                       metric_directions::AbstractMatrix = zeros(length(r), 0),
+                       metric_variances::AbstractVector = ones(size(metric_directions, 2)))
     d, k = length(r), Int(count)
     length(inverse_mass) == d || throw(DimensionMismatch(
         "the inverse metric has $(length(inverse_mass)) entries for $d coordinates"))
-    prepared = segment_prepared(n, k)
+    rank = length(metric_variances)
+    size(metric_directions) == (d, rank) || throw(DimensionMismatch(
+        "expected $d rows and $rank columns of metric directions"))
+    prepared = segment_prepared(n, k, rank)
     args = merge(prepared.prototypes, (; variates, position = collect(Float64, r),
                                   logdensity = Float64(f), gradient = collect(Float64, g), step_size = Float64(step),
                                   inverse_mass = collect(Float64, inverse_mass),
+                                  metric_directions = convert(Matrix{Float64}, metric_directions),
+                                  metric_variances = convert(Vector{Float64}, metric_variances),
                                   control = collect(Float64, control), n_transitions = k))
     out = (zeros(d, k), zeros(d, k), zeros(k), zeros(k), zeros(Int, k), zeros(Int, k), zeros(Bool, k))
     NamedTuple{SEGMENT_TRACE}(transition!(prepared.native, out, prepared.oracle; inputs = Tuple(args)))
 end
 
+# The one-leapfrog-step NUTS (ReactiveKernelMethods' `nuts_advance_method`, its native route for a target given as Julia
+# functions) prepared for one metric rank. The entries call it once a chain and round, beside a gradient of a few
+# microseconds, so every name and type is fixed here for the compiler: `I` the method's inputs in order, `O` its
+# outputs, `S` the tree's slots among them. `oracle`: the frame density bound to the workspace (`bind_julia_oracle`), so
+# the workspace's type is the same for every model and chart family. `buffers`: two sets of output buffers used in turn.
+struct PreparedAdvance{I,O,S,P<:NamedTuple,W,R,B<:Tuple}
+    prototypes::P
+    native::W
+    oracle::R
+    buffers::NTuple{2,B}
+    turn::Base.RefValue{Int}
+end
+PreparedAdvance{I,O,S}(prototypes::P, native::W, oracle::R, buffers::NTuple{2,B}) where {I,O,S,P<:NamedTuple,W,R,B<:Tuple} =
+    PreparedAdvance{I,O,S,P,W,R,B}(prototypes, native, oracle, buffers, Ref(1))
+
+function advance_prepared(n::SegmentOnlineNUTS, rank::Int)
+    get!(n.advancing, rank) do
+        d = dimension(n.target)
+        method = nuts_advance_method(; value_and_gradient = online_joint_target(n.frame), rule = n.rule, metric = :lowrank)
+        prototypes = nuts_advance_prototypes(method; variates = nuts_variates(0, 1, 1, d, n.max_depth),
+                                             position = zeros(d), logdensity = 0.0, gradient = zeros(d), step_size = 0.1,
+                                             inverse_mass = ones(d), metric_directions = zeros(d, rank),
+                                             metric_variances = ones(rank), control = zeros(n.control_length),
+                                             max_depth = n.max_depth, divergence_threshold = 1000.0)
+        inputs, outputs = nuts_advance_inputs(method), nuts_advance_outputs(method)
+        slots = keys(nuts_advance_state(zeros(d), n.max_depth; rule = n.rule))
+        native = prepare_julia(resolve_method(method; valid = inputs, outputs), prototypes; gradient = :eval)
+        oracle = bind_julia_oracle(native, NativeFrameOracle(n.frame))
+        buffer() = map(name -> (x = prototypes[name]; x isa AbstractArray ? similar(x) : nothing), outputs)
+        PreparedAdvance{inputs,outputs,slots}(prototypes, native, oracle, (buffer(), buffer()))
+    end
+end
+
+# `values(nt)`, whose type Julia 1.10 loses past 32 fields; a step's inputs are more than that.
+field_values(nt::NamedTuple{K}) where {K} = ntuple(i -> getfield(nt, i), Val(length(K)))
+
+# One leapfrog step in the bound frame density; the result has the fields of `nuts_advance_kernel`'s.
+function (a::PreparedAdvance{I,O,S})(tree, variates, transition, r, f, g, step, inverse_mass, metric_directions,
+                                     metric_variances, control, divergence_threshold) where {I,O,S}
+    args = merge(a.prototypes, tree,
+                 (; variates, transition = Int(transition), position = convert(Vector{Float64}, r),
+                    logdensity = Float64(f), gradient = convert(Vector{Float64}, g), step_size = Float64(step),
+                    inverse_mass = convert(Vector{Float64}, inverse_mass),
+                    metric_directions = convert(Matrix{Float64}, metric_directions),
+                    metric_variances = convert(Vector{Float64}, metric_variances),
+                    control = convert(Vector{Float64}, control), divergence_threshold = Float64(divergence_threshold)))
+    a.turn[] = 3 - a.turn[]
+    out = NamedTuple{O}(transition!(a.native, a.buffers[a.turn[]], a.oracle; inputs = field_values(NamedTuple{I}(args))))
+    (; tree = NamedTuple{S}(out), out.position, out.logdensity, out.gradient, done = !out.in_transition, out.n_states,
+       out.depth, out.diverged, out.acceptance_rate)
+end
+
+function check_advance(n::SegmentOnlineNUTS, control, max_depth)
+    Int(max_depth) == n.max_depth || throw(DimensionMismatch(
+        "this NUTS was prepared for trees of depth $(n.max_depth), and was handed $max_depth"))
+    length(control) == n.control_length || throw(DimensionMismatch(
+        "this NUTS runs on a chart control of $(n.control_length) numbers and was handed $(length(control))"))
+end
+
+"""
+    segment_advance(nuts, tree, variates, transition, r, f, g, step, inverse_mass, metric_directions,
+                    metric_variances, control, max_depth, divergence_threshold) -> NamedTuple
+
+One leapfrog step of a NUTS transition from the integrator's point `(r, f, g)` (ReactiveKernelMethods'
+`nuts_advance_kernel`, run natively): `tree` is the transition's tree so far (a fresh `nuts_advance_state` at its start)
+and `variates` the transition's, its column `transition`. The result has the kernel's fields (`tree`, `position`,
+`logdensity`, `gradient`, `done`, `n_states`, `depth`, `diverged`, `acceptance_rate`); it shares buffers that the call
+after next overwrites, so read it before then. While `done` is false every input but the tree and the point must stay
+as it is; a transition's calls give the draw the segment gives for the same variates.
+"""
+function segment_advance(n::SegmentOnlineNUTS, tree, variates, transition, r, f, g, step, inverse_mass,
+                         metric_directions, metric_variances, control, max_depth, divergence_threshold)
+    check_advance(n, control, max_depth)
+    advance_prepared(n, length(metric_variances))(tree, variates, transition, r, f, g, step, inverse_mass,
+                                                  metric_directions, metric_variances, control, divergence_threshold)
+end
+
+# The entries' bindings of it for metrics of the prepared rank: in model coordinates, which take a zero control, and in a
+# chart's frame, with its own. A function of its own, since `a`'s type is known only once it has been prepared.
+function advance_bindings(a::PreparedAdvance, n::SegmentOnlineNUTS, model_control::Vector{Float64})
+    function leaf(tree, v, column, r, f, g, step, inverse_mass, U, S, control, D, threshold)
+        check_advance(n, control, D)
+        out = a(tree, v, column, r, f, g, step, inverse_mass, U, S, control, threshold)
+        (out.tree, out.position, Float64(out.logdensity), out.gradient, Bool(out.done), Int(out.n_states),
+         Int(out.depth), Bool(out.diverged), Float64(out.acceptance_rate))
+    end
+    advance_model(tree, v, column, r, f, g, step, inverse_mass, U, S, fc, D, threshold) =
+        leaf(tree, v, column, r, f, g, step, inverse_mass, U, S, model_control, D, threshold)
+    advance_frame(tree, v, column, r, f, g, step, inverse_mass, U, S, fc, D, threshold) =
+        leaf(tree, v, column, r, f, g, step, inverse_mass, U, S, fc.control, D, threshold)
+    (; advance_model, advance_frame)
+end
+
+# `nuts_variates` for the entries, which ask for a transition's variates at each of its leapfrog steps: a chain's last
+# ones are kept by its seed, and drawn again only for another transition. They depend on the arguments alone, so a kept
+# value is never stale. Read-only for the method. Like the prepared entries' other work space, for one call at a time.
+const TransitionVariates = Tuple{Matrix{Float64},Matrix{Bool},Matrix{Float64},Matrix{Float64}}
+const KEPT_VARIATES = 256
+function native_variates()
+    kept = Dict{Int,Tuple{NTuple{3,Int},TransitionVariates}}()
+    function variates(seed, first, n, dim, D)
+        Int(n) == 1 || return nuts_variates(seed, first, n, dim, D)::TransitionVariates
+        key = (Int(first), Int(dim), Int(D))
+        last = get(kept, Int(seed), nothing)
+        last !== nothing && last[1] == key && return last[2]
+        drawn = nuts_variates(seed, first, n, dim, D)::TransitionVariates
+        length(kept) >= KEPT_VARIATES && empty!(kept)
+        kept[Int(seed)] = (key, drawn)
+        drawn
+    end
+end
+
+# `online_warmup`'s `initial_diagonal`: the start's diagonal alone, with no directions.
 PreWarmupHMC.online_diagonal_rules(n::SegmentOnlineNUTS) =
-    (; start = online_start_metric, fit = online_diagonal_fit, loss = online_diagonal_loss,
+    (; start = (starts, LP, GX) -> (m = online_start_metric(starts, LP, GX, 0, true); (m[1], m[2], m[5])),
+       fit = online_diagonal_fit, loss = online_diagonal_loss,
        min_rows = online_min_rows(n.target, EffectChartFamily()))
 
 function (n::SegmentOnlineNUTS)(r, f, g, step, control, key::Tuple{<:Integer,<:Integer};
-                               inverse_mass = ones(length(r)))
+                                inverse_mass = ones(length(r)))
     # online_warmup learns the per-effect chart only: a transition of another family must not read its control
     length(control) == n.control_length || throw(ArgumentError(
         "this NUTS transition runs on a chart control of $(n.control_length) numbers and was handed " *

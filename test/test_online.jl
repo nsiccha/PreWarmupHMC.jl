@@ -542,18 +542,13 @@ end
             @test EXT_D.online_diagonal_fit(Xd, Gd, zeros(9)) == (zeros(3), ones(3))
             # the start's rows: the chains whose log density, position and gradient are finite
             initial = EXT_D.online_start_metric([1.0 2.0 3.0 4.0; 1.0 NaN 3.0 4.0], [0.0, 0.0, -Inf, 0.0],
-                                                [1.0 2.0 3.0 Inf; 1.0 2.0 3.0 4.0])
-            @test initial == (ones(2), ones(2), 1)
+                                                [1.0 2.0 3.0 Inf; 1.0 2.0 3.0 4.0], 1, true)
+            @test initial == (ones(2), ones(2), zeros(2, 1), ones(1), 1)
             # Unequal weights can round a constant's weighted mean away from its value.
             flat_x = [3.0 1.0; 3.0 2.0]
             flat_fit = EXT_D.online_diagonal_fit(flat_x, reverse(flat_x; dims = 2), [0.1, 0.2])
             @test flat_fit[1] ≈ [3.0, 5/3] && flat_fit[2] == ones(2)
             @test maximum(EXT_D.online_diagonal_loss(Xd, Gd, wd .> 0, mu_d, v_d, [1, 2], [3])) < 1e-25
-            # The chart flag selects the correct coordinate system for search and sampling.
-            saved_d = [0.25, 4.0, 9.0]
-            @test EXT_D.online_active_mass([0.0, 5.0], v_d, saved_d) == v_d
-            @test EXT_D.online_active_mass([1.0, 5.0], v_d, ones(3)) == ones(3)
-            @test EXT_D.online_active_mass([1.0, 5.0], v_d, saved_d) == saved_d
             # how much of the shared values' slopes the rows support: 1 from twice every regressor (the fewest rows
             # under the old rule), 0 at twice the others (the fewest now), linear between; the ridge on the slopes 1/support - 1
             sup(n, p, fixed) = EXT_D.online_support(ones(n), p, fixed)
@@ -640,12 +635,28 @@ end
                 for k in 1:60
                     most = k > 3 && rand(rng) > 0.05
                     loss = rand(rng) < 0.2 ? nothing : rand(rng) < 0.02 ? NaN : exp(-k / 10) + 0.1 * rand(rng)
+                    if rand(rng) < 0.05                                    # the chains moved: as `online_warmup` does
+                        scored = loss !== nothing && isfinite(loss)
+                        empty!(E.recent)
+                        E.last_move, E.mark, E.since = 5k, scored ? loss : nothing, scored ? 5k : nothing
+                    end
                     out = Base.invokelatest(P_ONLINE.online_ending, steps, E, 5k, most, loss)
                     P_ONLINE.online_end(E, 5k, most, loss)
                     @test out.in_since == E.in_since && out.losses == length(E.recent) && out.since == E.since
                     @test out.learned == E.learned && isequal(out.mark, E.mark)
                     length(E.recent) >= 8 && @test isequal(out.ring, E.recent[end-7:end])
                 end
+            end
+            # a late move of the chains: learning ends 16 losses later, not only once the whole run's length has doubled
+            let E = P_ONLINE.OnlineEnd(), ended = Int[]
+                for k in 1:140
+                    k == 100 && (empty!(E.recent); E.last_move = E.since = 500; E.mark = 1.0)
+                    out = Base.invokelatest(P_ONLINE.online_ending, steps, E, 5k, true, k < 100 ? 0.8^k : 1.0)
+                    P_ONLINE.online_end(E, 5k, true, k < 100 ? 0.8^k : 1.0)
+                    @test out.learned == E.learned
+                    E.learned && push!(ended, k)
+                end
+                @test first(ended) == 115
             end
             # one round of the step size without a budget
             for trial in 1:10
@@ -777,7 +788,7 @@ end
             @test all(r -> !r["learned"] || haskey(r, "new_effect_loss_max"), learning)
             # The chart is refitted once the transitions have grown by `refit_growth` since its last refit, so that
             # all refits together cost a fixed multiple of the last and learning's own work is linear in its length
-            # (the user's rule against quadratic cost, snag chart-learning-w-a810138b). Between refits the incumbent
+            # (refitting after every segment makes it quadratic). Between refits the incumbent
             # is scored. `refit_growth = 0` refits after every segment, the former rule.
             refits(growth) = (at = Int[];
                               Base.invokelatest(P_ONLINE.online_warmup, t, x0, nuts, Xoshiro(2);
@@ -885,7 +896,7 @@ end
             groupings = ([1:4], [1:2, 3:4], [[1], [2], [3], [4]], [[1, 3], [2, 4]])
             record, rep = Base.invokelatest(P_ONLINE.online_coordinate, E, seeds, Base.invokelatest(P_ONLINE.online_start, E, x0))
             gdraws, glooks, barriers = [Vector{Float64}[] for _ in 1:4], Vector{Float64}[], 0
-            chart_updates = 0
+            chart_updates = unrefitted = 0
             while !rep.finished && barriers < 5000
                 barriers += 1
                 masks = [Bool[c in g for c in 1:4] for g in groupings[mod1(barriers, length(groupings))]]
@@ -895,17 +906,32 @@ end
                 end
                 before = record
                 record, rep = Base.invokelatest(P_ONLINE.online_coordinate, E, seeds, record)
-                if before.phase == 1
+                # learning in rounds: a batch that ended too few transitions ends no segment and has a NaN trace row
+                if before.phase == 1 && !isnan(rep.trace[1])
                     trace = NamedTuple{Tuple(Symbol.(EXT_ONLINE.ONLINE_TRACE_FIELDS))}(Tuple(rep.trace))
+                    # each chain's mean acceptance over the segment; the target for a chain that ended none
+                    # (a group's chains have absorbed this batch's transitions into `record` before its end)
+                    before_acc = [n > 0 ? a / n : settings.target for (a, n) in zip(before.Lacc, before.Lcount)]
                     @test trace.step_size_median ≈ exp(median(before.log_step))
+                    # The chart and the metric are fitted on one schedule, once the transitions have grown by
+                    # `refit_growth` since the last refit, and stay between refits: both fits read the window, so fits
+                    # at every segment's end would cost quadratic in learning's length.
+                    fitted(r) = (r.control, r.inverse_mass, r.metric_directions, r.metric_variances)
+                    if record.transitions < (1 + settings.refit_growth) * before.refit_at
+                        @test fitted(record) == fitted(before) && record.refit_at == before.refit_at
+                        unrefitted += 1
+                    else
+                        @test record.refit_at in (before.refit_at, record.transitions)
+                        @test record.control == before.control || record.refit_at == record.transitions
+                    end
                     if before.control[1] == 0 && record.control[1] != 0
                         @test trace.step_sizes_searched == length(seeds)
                     elseif trace.step_sizes_searched == 0
                         if before.control[1] == 0
-                            @test record.log_step ≈ P_ONLINE.gain_step.(before.log_step, before.acceptance, settings.target)
+                            @test record.log_step ≈ P_ONLINE.gain_step.(before.log_step, before_acc, settings.target)
                         else
                             pool = P_ONLINE.PooledStep(before.log_step; target = settings.target)
-                            P_ONLINE.pooled_round!(pool, trues(4), before.acceptance, exp.(before.log_step))
+                            P_ONLINE.pooled_round!(pool, trues(4), before_acc, exp.(before.log_step))
                             @test record.log_step ≈ -0.5 .* log.(pool.own_step)
                             chart_updates += 1
                         end
@@ -917,12 +943,12 @@ end
                 end
             end
             @test rep.finished && barriers > length(groupings) && gdraws == draws && isequal(glooks, looks)
-            @test chart_updates > 0
+            @test chart_updates > 0 && unrefitted > 0
             @test all(k -> isequal(record[k], s[k]), EXT_ONLINE.ONLINE_STATE)
-            # A kept draw is mapped alone where its trajectory ends, never with the rest of the batch's buffer: the
-            # entries have used the map on single rows and on a segment's, whatever `rounds_per_batch` is
+            # An ended transition is mapped alone, in learning and in the stream, never with the rest of the batch's
+            # buffer: the entries have used the map on single rows only, whatever `rounds_per_batch` is
             mapped_rows = [n for (kind, n) in keys(E.bindings.model_rows.maps.prepared) if kind === :model_rows]
-            @test 1 in mapped_rows && issubset(mapped_rows, (1, E.inputs.n_seg))
+            @test mapped_rows == [1]
             # and it reaches the window in model coordinates: the newest row is the last kept draw, and every row's
             # log density and gradient are the model's there
             newest = s.wnext == 0 ? size(s.WX, 1) : s.wnext
@@ -956,21 +982,34 @@ end
                 end
                 @test used == n_of
             end
-            # Before the first chart every chain's segment runs on the diagonal metric, not only
-            # the first chain a call runs: each chain's position after the next step is its segment's on
-            # `uncharted_var`, which differs from its segment's on the unit metric
-            u1, _ = Base.invokelatest(P_ONLINE.online_step, E, seeds, Base.invokelatest(P_ONLINE.online_start, E, x0))
-            u2, report_u = Base.invokelatest(P_ONLINE.online_step, E, seeds, u1)
-            d_u, n_u, D_u = length(t.names), E.inputs.n_seg, E.inputs.max_depth
-            @test u1.control[1] == 0.0 && u1.uncharted_var != ones(d_u)
-            # The second window replaces the first segment. Refresh even when the row count has not doubled.
-            field_u(name) = report_u.trace[findfirst(==(name), EXT_ONLINE.ONLINE_TRACE_FIELDS)]
-            @test u2.control[1] == 0.0 && 2 <= u2.uncharted_rows == field_u("window_used") < 2 * u1.uncharted_rows
-            @test u2.uncharted_var != u1.uncharted_var && field_u("step_sizes_searched") == 4
-            segment_u(c, im) = E.bindings.segment_model(EXT_ONLINE.nuts_variates(seeds[c], u1.next_t[c], n_u, d_u, D_u),
-                                                        u1.R[:, c], u1.F[c], u1.G[:, c], exp(u1.log_step[c]), im,
-                                                        nothing, nothing, n_u, D_u, 1000.0)[1][:, end]
-            @test all(c -> u2.X[:, c] == segment_u(c, u1.uncharted_var) != segment_u(c, ones(d_u)), 1:4)
+            # Learning in rounds: a round is one leapfrog step of every chain, so no chain waits for
+            # another. At a batch end every chain has taken a step in each round since its trajectory started, and one whose
+            # trajectory ended started its next in the round after (`start + Pn - 1 == rounds`). A segment ends at a
+            # batch end once the chains have ended `n_seg` transitions a chain together. Every chain starts its next
+            # trajectory with the metric the last refit chose.
+            u = Base.invokelatest(P_ONLINE.online_start, E, x0)
+            refits_u = Any[]
+            while u.phase <= 1 && length(refits_u) < 2
+                u, report_u = Base.invokelatest(P_ONLINE.online_step, E, seeds, u)
+                if u.phase == 1
+                    @test all(u.start .+ u.Pn .- 1 .== u.rounds) && u.rounds % settings.rounds_per_batch == 0
+                    @test all(isfinite, u.X) && sum(u.Lcount) < E.inputs.n_seg * 4 + 4 * settings.rounds_per_batch
+                end
+                isnan(report_u.trace[1]) || push!(refits_u, (deepcopy(u), copy(report_u.trace)))
+            end
+            (u1, trace_u1), (u2, trace_u2) = refits_u
+            d_u = length(t.names)
+            @test u1.control[1] == 0.0 && u1.uncharted_var != ones(d_u) && sum(u1.Lcount) == 0
+            @test u1.wfilled > 0 && all(b -> 1.0 <= u1.WC[b] <= 4.0 && u1.WC[b] == floor(u1.WC[b]), 1:u1.wfilled)
+            @test u2.wfilled > 0 && all(b -> 1.0 <= u2.WC[b] <= 4.0 && u2.WC[b] == floor(u2.WC[b]), 1:u2.wfilled)
+            # The second window replaces rows of the first. Refresh even when the row count has not doubled.
+            field_u(name) = trace_u2[findfirst(==(name), EXT_ONLINE.ONLINE_TRACE_FIELDS)]
+            @test u2.control[1] == 0.0 && 2 <= u2.uncharted_rows == field_u("window_used")
+            @test u2.uncharted_var != u1.uncharted_var
+            if (u1.inverse_mass, u1.metric_directions, u1.metric_variances) !=
+                    (u2.inverse_mass, u2.metric_directions, u2.metric_variances)
+                @test field_u("step_sizes_searched") == 4
+            end
             # the host's stop: in the stream, a last look and the evidence's end; before it, no kept draws
             h = Base.invokelatest(P_ONLINE.online_start, E, x0)
             while h.phase != 3
@@ -1688,7 +1727,8 @@ end
                             end
                             got_fb = abi_call(f_ca, ca_s, merge(E5.carried_inputs, ds_in.carried, saved,
                                                                 (; X0 = x0, control = zeros(length(ctrl_ok)), log_step = ls_in)), sz)
-                            @test got_fb[:inverse_mass] == ones(d_) && got_fb[:metric_applied] == 0
+                            # the fallback is the cold start, whose metric is fitted from the starts (the learned metric line)
+                            @test rel(got_fb[:inverse_mass], got[:inverse_mass]) < 1e-12 && got_fb[:metric_applied] == 0
                             @test got_fb[:phase] == 0 && !got_fb[:learned] && rel(got_fb[:LP], got[:LP]) < 1e-13
                         end
                         @test rel(fs["5a"], fs["5b"]) > 0.1

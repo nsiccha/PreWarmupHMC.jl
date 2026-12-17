@@ -92,10 +92,18 @@ using Random
             @test size(r.x) == (d, 8) && !r.timed && r.status == 0
             @test all(lp -> lp > -3 * d, r.lp)                     # the end points lie in the Gaussian's bulk
             @test r.gradients == sum(r.gradients_by_lane) > 0
+            @test r.metric.rows == 8
+            @test r.metric.inverse_mass ≈ scale .^ 2
+            @test size(r.metric.directions) == (d, d)
+            diag = PreWarmupHMC.prewarmup(t, pool; chains = 8, seeds = 11:18, entries = r.entries, metric_rank = 0)
+            @test diag.x == r.x && diag.gradients == r.gradients
+            @test diag.metric.inverse_mass == r.metric.inverse_mass && isempty(diag.metric.variances)
+            @test_throws ArgumentError PreWarmupHMC.prewarmup(t, pool; chains = 8, metric_rank = -1)
             # the time bound: with none left, the draws part ends after its first call, lanes where they are
             cut = PreWarmupHMC.prewarmup(t, pool; chains = 8, seeds = 11:18, max_steps = 50, states = 512, rounds = 1,
                                          seconds = 0, entries = r.entries)
             @test cut.timed && cut.gradients < r.gradients
+            @test cut.metric.rows == count(>=(0), cut.state.stop)
             @test_throws ArgumentError PreWarmupHMC.prewarmup(t, pool[:, 1:4]; chains = 8)
             # a Target's density is bound as the online entries bind it, with the entries' data input beside it
             @test PreWarmupHMC.prewarmup(t, pool; chains = 8, seeds = 11:18, max_steps = 50, states = 512,

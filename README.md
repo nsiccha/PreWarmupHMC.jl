@@ -93,7 +93,9 @@ target = Target(built, plan; cells)
 `(effect - location) / scale` (non-centred). A cell with `coupled = true` says that the data hold its effects only in
 combination; the warm-up's chart then has shared directions for it. A model whose observation noise is a parameter
 names the model value that is the logarithm of the noise scale: `Target(built, plan; cells, noise_log_scale =
-:sigma_ls)`.
+:sigma_ls)`. A model whose parameters are all shared, such as a pooled regression, takes `cells = (;)` (or `nothing`, as
+BayesianRegressionModels' `rk_centering_cells` gives for it): its chart is then the Gaussian of those parameters
+alone.
 
 ## The lanes
 
@@ -127,12 +129,15 @@ in the model that reads only shared coordinates, data or effects in earlier leve
 the log of each such value the model graph proves positive. The graph supplies the values and their first derivatives.
 
 To keep a quantity in every fit, declare it in `centre_features`. To restrict the optional terms, name them in
-`centre_candidates`. For example, if the model defines `curve`, `interaction` and `rate`, the following cell
-always uses `curve` and lets the chart choose from the other two.
+`centre_candidates`. For example, if a model defines a coupled cell `effects` along with `curve`, `interaction` and
+`rate`, the following cell always uses `curve` and lets the chart choose from the other two (using its own variable
+name `coupled_cells` so the eight-schools `cells` above stays unchanged):
 
 ```julia
-cells = (effects = (location = 0.0, log_scale = :effect_log_scale, target = 0.0,
-                    coupled = true, centre_features = (:curve,), centre_candidates = (:interaction, :rate)),)
+coupled_cells = (effects = (location = 0.0, log_scale = :effect_log_scale, target = 0.0,
+                            coupled = true, centre_features = (:curve,),
+                            centre_candidates = (:interaction, :rate)),)
+# that model's target: Target(built, plan; cells = coupled_cells)
 ```
 
 Each feature is scalar or has its cell's effect-vector shape. It may read data, shared parameters and other cells'
@@ -159,14 +164,22 @@ using independent chains to measure uncertainty. Material movement resets the pl
 Checking shared-coordinate stability needs at least two contributing chains. The learning cap still ends
 learning without claiming it settled. A chart stays frozen throughout the retained stream. The resumable
 entries end that stream on ESS and R-hat thresholds. By default `online_warmup` ends it on a draw count.
+In the resumable entries the first chart must match or improve the diagonal benchmark's loss on the
+newest segment.
 
-On a cold start or fallback the entries fit a diagonal metric from the starts and their gradients.
-They update it as the window fills. Shrinking shared slopes and off-diagonal covariances lets them fit
-a chart earlier. The chart must match or improve the diagonal metric's loss on the newest segment.
-Both search and NUTS use `state.uncharted_var` before the first chart, then `state.inverse_mass` in the
-chart frame. A chart learned from scratch uses unit mass. A saved chart can carry its own diagonal.
-For the same initial metric in the plain loop use `initial_diagonal = true` with
-`ending = :evidence`, `OnlineSeeds` and the per-effect `segment_online_nuts` transition.
+The resumable entries adapt a diagonal and up to eight directions in the coordinates NUTS uses.
+Set `OnlineSettings(metric_rank = 0)` for a diagonal alone. A first stage can supply its estimate
+with `online_start(entries, stage.x; metric = stage.metric)`. Otherwise the estimate comes from
+the finite starts and their gradients. The sampler fits candidates on earlier bulk rows and uses
+the latest segment to compare them with the current metric and the unit metric. Each time the
+frame or metric changes, it searches for step sizes again. The sampling stream keeps both fixed.
+A saved chart starts with its own diagonal and no directions. If it fails its checks, the sampler uses
+the cold start's metric.
+
+The plain `online_warmup` loop runs NUTS with the unit metric and has no diagonal benchmark by default.
+With `initial_diagonal = true`, `ending = :evidence`, `OnlineSeeds` and the per-effect `segment_online_nuts`
+transition it fits a diagonal from the starts, uses it until the first chart, and takes that chart only if it
+matches or improves the diagonal's loss on the newest segment. It uses unit mass in the chart's frame.
 
 ```julia
 using ReactiveKernelMethods
@@ -290,7 +303,8 @@ completion.chart.source      # :draws, or :cold_fallback when the fitted chart d
 The sampler skips the first stage, fits the chart and diagonal from the draws, resamples starts evenly and
 adapts only step sizes. `completion.chart.draws` reports `frame_sd`, `metric_valid`, `metric_usable`,
 `metric_applied` and the installed `inverse_mass`. If fitting fails or the chart cannot hold the starts, the
-sampler warns, discards the correction and learns a chart from those starts during warm-up.
+sampler warns, discards the correction (the reported `inverse_mass` is then all ones) and learns a chart from
+those starts during warm-up.
 
 Both this route and `PreWarmupHMC.draws_start` default to `metric = :diagonal`. Seeded trajectories can change.
 For unit mass in a valid chart pass `draws = (; D, GD, metric = :unit)` or use

@@ -13,6 +13,10 @@ model writes the effect (`target`: `1.0` centered, `0.0` noncentered):
 A location or log scale is a number or the name of a model value that is a scalar or has the effect array's shape.
 It may depend on the shared parameters only (every coordinate that is not an effect); this is checked.
 
+A model whose parameters are all shared, such as a pooled regression, has no cells: `cells = (;)`, or `nothing` as
+BayesianRegressionModels' `rk_centering_cells` gives for it. Its chart is then the Gaussian of the shared parameters
+alone.
+
 A cell may also say `coupled = true`: the data hold its effects only in combination, as for the coefficients of a
 Gaussian process or a spline, not each effect by its own observations, as for a hierarchical model's groups.
 
@@ -494,8 +498,9 @@ function target_centres(built, plan, cells, blocks, effects, backend)
        levels = centre_level_positions(layout.levels, blocks), values!, pullback!)
 end
 
-function Target(built, plan; cells::NamedTuple, noise_log_scale::Union{Nothing,Symbol} = nothing,
+function Target(built, plan; cells::Union{Nothing,NamedTuple}, noise_log_scale::Union{Nothing,Symbol} = nothing,
                 backend = AutoEnzyme(; mode = Enzyme.Reverse))
+    cells = something(cells, (;))
     R = ReactiveKernelsPPL
     layout = built.layout
     d = layout.total
@@ -524,7 +529,6 @@ function Target(built, plan; cells::NamedTuple, noise_log_scale::Union{Nothing,S
         push!(locations, port(cell.location))
         push!(log_scales, port(cell.log_scale))
     end
-    isempty(effects) && throw(ArgumentError("`cells` names no effects"))
     noise = noise_log_scale === nothing ? nothing : port(noise_log_scale)
     J = length(effects)
     u0 = zeros(d)

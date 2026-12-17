@@ -348,7 +348,7 @@ function online_cpp_check(; seed = 1, J = 5, rows = 40, chains = 6, window = 30)
         since = rand(rng) < 0.3 ? -1.0 : 5.0 * rand(rng, 1:10)
         (; transitions = 100.0, most = k % 4 != 0, taken = k % 3 != 0, loss = k % 7 == 0 ? NaN : rand(rng),
          in_since = rand(rng, (-1.0, 5.0, 40.0)), ring = rand(rng, F), losses, mark = rand(rng), since,
-         flat_segments = Float64(F), flat_tol = settings.flat_tol)
+         last_move = rand(rng, (-1.0, 45.0)), flat_segments = Float64(F), flat_tol = settings.flat_tol)
     end
     pooled_inputs(P, ended, acceptance, step; arrived = ones(length(ended))) =
         (; ended, acceptance, step, P.count, P.metric_since, P.step_count, P.step_weight, P.inverse_step, P.log_step,

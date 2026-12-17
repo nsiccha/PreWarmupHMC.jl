@@ -238,7 +238,8 @@ function run_chart(p, rngs::AbstractVector, t::Target; init = missing, draws = n
     ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
     if carried === nothing
         phase!(p, :first_stage, "Finding starting points")
-        stage = ext.run_prewarmup(first_stage_updates(p.node), t, pool; chains = n, seeds = first_seeds, first_stage...)
+        stage = ext.run_prewarmup(first_stage_updates(p.node), t, pool; chains = n, seeds = first_seeds, first_stage...,
+                                  metric_rank = settings.metric_rank)
         initialization = Int(stage.gradients)
     else
         phase!(p, :preparing_draws, "Preparing saved draws")
@@ -250,7 +251,7 @@ function run_chart(p, rngs::AbstractVector, t::Target; init = missing, draws = n
     E = PreWarmupHMC.online_entries(t; chains = n, settings, family)
     if carried === nothing
         phase!(p, :starting, "Starting chains")
-        s = PreWarmupHMC.online_start(E, stage.x)
+        s = PreWarmupHMC.online_start(E, stage.x; metric = stage.metric)
         source, fitted = :learned, nothing
     else
         phase!(p, :starting, "Fitting the chart and starting chains from saved draws")
@@ -262,7 +263,10 @@ function run_chart(p, rngs::AbstractVector, t::Target; init = missing, draws = n
         fitted = (; n_draws = size(carried.D, 2), used = Int(fit.used), numbers = copy(fit.numbers),
                   control = copy(fit.control), carried.metric, frame_sd = get(fit, :frame_sd, nothing),
                   metric_valid = get(fit, :metric_valid, nothing), metric_usable = get(fit, :metric_usable, 0),
-                  metric_applied = s.metric_applied, inverse_mass = copy(s.inverse_mass))
+                  metric_applied = s.metric_applied,
+                  # the correction from the draws, in the chart's frame: a cold fallback discards it, and the state
+                  # then holds the metric fitted from the starts in the model's coordinates
+                  inverse_mass = source === :draws ? copy(s.inverse_mass) : ones(size(carried.D, 1)))
         source === :cold_fallback && @warn "completion_warmup_mcmc(...; adaptation = :chart, draws): " *
             (iszero(fit.control[1]) ?
              "the $(fitted.n_draws) draws gave no chart ($(fitted.used) had a finite position and gradient)" :
@@ -293,9 +297,8 @@ function run_chart(p, rngs::AbstractVector, t::Target; init = missing, draws = n
     end
     phase!(p, :results, "Preparing results")
     # The online run's gradients in lockstep, as the method counts its cost: `chains` a round of the stream and the
-    # longest step-size search for every chain. The entries compute a chain's whole trajectory when it starts, so a
-    # trajectory in flight at the end or at a learning barrier costs requests the lockstep count does not hold, and a
-    # chain's own search fewer: the route has no count of actual gradient requests.
+    # longest step-size search for every chain. A chain's own search can be shorter, so this count can exceed the
+    # gradients the chains ask for: the route has no count of actual gradient requests.
     online_lockstep = ext.online_finished_gradients(s)
     counted = findall(s.counted)
     left = setdiff(1:n, counted)

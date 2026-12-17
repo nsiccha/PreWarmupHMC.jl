@@ -1,5 +1,97 @@
 # Changelog
 
+## 0.1.41
+
+- **Chains no longer wait for each other while the chart is learned.** Learning used to run
+  segments of exactly `settings.segment` transitions of every chain, so every chain waited at
+  each segment's end for the slowest chain's transitions: on a GPU, where the chains run as one batch,
+  the others sat idle (69% of the chain steps in one 16-chain run). Learning now runs in
+  rounds, as the sampling stream does. Each chain runs its own transitions one after another, and
+  a trajectory still running at the end of a batch (`rounds_per_batch` rounds) goes on in the
+  next. So every chain reaches a segment's end after the same number of rounds, whatever its trajectories'
+  lengths.
+  - **Each round is one leapfrog step of every chain,** in learning and in the stream: a chain's
+    NUTS tree lives in the state between rounds (ReactiveKernelMethods' one-step NUTS,
+    `nuts_advance_kernel`; natively `nuts_advance_method`), and a chain whose transition ends in a
+    round starts its next one in the following round. A batched backend (JAX `vmap`, a GPU) therefore
+    evaluates one gradient per chain per round, instead of every pending chain's whole next
+    trajectory. The draws are those of a whole-transition segment with the same variates.
+  - A segment ends with the first batch in which the chains have together ended `settings.segment`
+    transitions per chain since the last one. A chain stuck in a long trajectory may have ended
+    none.
+  - Each chain's newest `2 settings.segment` transitions in the segment are its rows for the
+    window. Its acceptance over the segment sets its step size; a chain that ended none keeps its
+    step size.
+  - A trajectory still running at a refit finishes in the chart, metric and step size it started
+    with. When it ends, its draw moves into the current chart. If the draw does not sit in that
+    chart, the chain stays at its point, as if the transition had been rejected. The refit takes a
+    chart if the chains' current points sit in it.
+  - The trace has one row per segment; a learning call in which none ended reports a NaN row.
+  - When learning ends, the stream starts every chain afresh. The trajectories still running are
+    dropped, and the leapfrog steps they have taken are counted in the gradients.
+  - **Regenerate emitted entries and start a new state:** the state adds the learning buffer
+    (`LX`, `LGX`, `LLP`, `Lcount`, `Lacc`, `Lsteps`, `Ldiv`), and `start` and `carried` take
+    `learn_slots` (`2 settings.segment`). A group no longer returns `NX`, `NGX`, `NLP`,
+    `acceptance`, `steps_taken` or `seg_div`. The group changes its chains' learning buffer.
+    The state also adds each chain's tree (`Ttree`, one column a chain that packs every slot of
+    `nuts_advance_state`) and what it is pinned to (`Tt`, `Tcontrol`, `Tim`, `TU`, `TS`); `start` and
+    `carried` take `max_depth`. The bindings `advance_model` and `advance_frame` replace
+    `segment_model` and `segment_frame`, and a group also binds `frame_rows` and `sits`.
+    `segment_online_nuts` keeps its `rule`; the entries take only `:dynamichmc`.
+- **The resumable warm-up adapts a metric from the first transition: a diagonal plus up to
+  `metric_rank` directions** (`OnlineSettings(metric_rank = 8)`; 0 keeps a diagonal alone). NUTS
+  and the step-size searches run with the inverse metric `D^½ (I + U (S − I) Uᵀ) D^½` in the
+  coordinates they use: the model's before the first chart, the chart's frame after. `D` is
+  `sqrt(var x / var g)` per coordinate. The directions come from the leading eigenvectors of the
+  scaled positions' and gradients' covariances, from positions and gradients only.
+  - The first estimate comes from the finite starts and their gradients, or from a first stage.
+    `prewarmup` returns `stage.metric`, fitted from one endpoint and its saved gradient for each
+    finite lane that completed the draw stop, never from optimizer iterates or unfinished lanes.
+    `online_start(entries, stage.x; metric = stage.metric)` takes it, and
+    `completion_warmup_mcmc(...; adaptation = :chart)` hands it on. `prewarmup(...; metric_rank)`
+    sets its number of directions; use the same number in both stages.
+  - A candidate is fitted when a refit of the chart is due (0.1.32's `refit_growth`), and at every
+    segment's end until the window holds enough rows for a chart. It is fitted on the window's
+    earlier rows in the bulk, and the newest segment's bulk rows score it against the current
+    metric, the unit metric and the candidate's diagonal alone. A tie keeps the current metric.
+    When a new chart changes the frame, the comparison starts from the unit metric. Every change
+    of frame or metric searches the step sizes again. The sampling stream keeps the metric fixed.
+  - A carried chart (`carried_start`) starts with the diagonal that 0.1.35 fits from the saved
+    draws (`saved_mass` where `saved_valid`, unit elsewhere) and no directions, and samples with it.
+    A cold start fits its first metric as above.
+- Before the first chart NUTS runs with this metric instead of 0.1.31's diagonal, and in a learned chart's frame
+  with the metric fitted there instead of unit mass. 0.1.31's diagonal (`uncharted_centre`, `uncharted_var`) is now
+  only the benchmark that the first chart must match or beat on the newest segment.
+- **A late move of the chains no longer doubles the length of learning.** Learning ends when the chart's loss has not
+  improved for as long as it took to the last improvement. When the chains are found to have moved, the losses watched
+  start again; the time now does too. It used to count from the beginning still, so one false alarm after 2,000
+  transitions kept the chains learning up to the cap of 4,000. The state and `OnlineEnd` add `last_move`.
+- **Learning waits for a chain outside the bulk, as long again as the evidence took.** The stream's chart no longer
+  changes, and a chain left out may never come in: on `pilots`, learning that ended with two chains 70 log-density
+  units below the others left them there through 3.9 million gradients of the stream (R-hat 1.17). The wait is
+  bounded, since a chain that cannot move, or that its own small step size keeps where it is, would hold learning to
+  the cap (`outwaited`). While a chain is outside, `learning`, the report of how close learning is to ending, is at
+  most the larger of the share of chains in the bulk and how long learning has waited for it.
+- The plain `online_warmup` loop learns in segments of whole transitions and adapts no metric in the chart's frame.
+  `initial_diagonal = true` still gives it 0.1.31's diagonal before the first chart, but no longer the entries'
+  learning. `prewarmup_warmup` does not use `stage.metric`.
+- **Regenerate emitted entries and start a new state.** The state adds `metric_directions` and
+  `metric_variances`, and `inverse_mass` now also describes the model's coordinates before the first chart. The
+  native `segment_tapes` function accepts `inverse_mass`, `metric_directions` and `metric_variances`, defaulting to
+  the unit metric.
+- Requires ReactiveKernelMethods 0.1.66 (its low-rank NUTS metric, and NUTS one leapfrog step at a time,
+  natively too), ReactiveKernels 0.1.681 and ReactiveKernelsPPL 0.1.406.
+
+## 0.1.40
+
+- **A model without cells now runs the chart route.** `online_rkppl_model(built, plan; cells = (;))` and
+  `Target(built, plan; cells = (;))` accept a model whose parameters are all shared, such as a pooled regression or
+  a single-zone delay law, instead of refusing it with ``ArgumentError: `cells` names no effects``. `cells = nothing`,
+  which BayesianRegressionModels' `rk_centering_cells` returns for such a model, means the same. Its chart is the
+  Gaussian of the shared parameters alone (`m`, `L`), learned, checked and carried as with effects. The online entries
+  run natively to their end and emit to C++ and wasm, and `online_inputs` gives no effects for such a dataset.
+  A refit's trace reports NaN for the effects' losses and `rho`, as there are none.
+
 ## 0.1.39
 
 - **Coupled cells now learn nonlinear centres from the model by default.**

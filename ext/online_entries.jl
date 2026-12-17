@@ -39,15 +39,15 @@
 
 # The state the entries carry, in the order `start` and `carried` return it and `step` takes it.
 const ONLINE_STATE = (:phase, :R, :F, :G, :X, :LP, :GX, :log_step, :next_t, :control, :next_control, :uncharted_centre,
-    :uncharted_var, :uncharted_rows, :WX, :WGX, :WS,
-    :WLP, :WC, :wnext, :wfilled, :lp_now, :learning_reference, :refit_at, :in_since, :ring, :losses, :mark, :since, :learned, :transitions, :segments,
-    :learned_at, :n_nuts, :n_first_step, :n_model_evaluations, :n_divergent, :n_kept_divergent, :n_kept_nuts, :step, :pool_count,
+    :uncharted_var, :uncharted_rows, :inverse_mass, :metric_directions, :metric_variances, :WX, :WGX, :WS,
+    :WLP, :WC, :wnext, :wfilled, :lp_now, :learning_reference, :refit_at, :in_since, :ring, :losses, :mark, :since, :last_move, :learned, :transitions, :segments,
+    :LX, :LGX, :LLP, :Lcount, :Lacc, :Lsteps, :Ldiv, :learned_at, :n_nuts, :n_first_step, :n_model_evaluations, :n_divergent, :n_kept_divergent, :n_kept_nuts, :step, :pool_count,
     :metric_since, :step_count, :step_weight, :inverse_step, :pool_log_step, :step_lag, :step_since, :own_reports,
     :own_steps, :own_metric_since, :own_step_since, :own_start, :completed, :own_step, :anchor, :pool_settled,
-    :warming, :pool_change, :pool_error, :settled_pooled, :start, :PR, :PF, :PG, :Pacc, :Pn, :Pdiv, :ended_round, :kept,
+    :warming, :pool_change, :pool_error, :settled_pooled, :start, :PR, :PF, :PG, :Pacc, :Pn, :Pdiv, TREE_STATE..., :ended_round, :kept,
     :kept_divergent, :records,
     :first_batch, :rounds, :pool_round, :counted, :cut, :status, :KS, :kstored, :kstride, :look_mark, :ess_bulk, :ess_tail, :rhat, :stopped,
-    :inverse_mass, :metric_applied)
+    :metric_applied)
 
 # The state's end of the stream (online_ess.jl): `KS` holds up to `capacity` kept draws a chain (model coordinates,
 # chain c's in columns `(c - 1) capacity + 1 ..`), `kstored` how many of each chain's it holds, `kstride` which of them
@@ -57,9 +57,10 @@ const ONLINE_STATE = (:phase, :R, :F, :G, :X, :LP, :GX, :log_step, :next_t, :con
 #
 # What a call of `step` reports besides the state. `progress` is the stream's: the smaller of the latest look's bulk
 # and tail ESS over `ess_target`, at most 1 (0 while learning and before the first look; it can fall when a later look
-# estimates less). `learning` is how close learning is to ending if the chart improves no further (`online_learning`):
-# 1 once it has ended, by the evidence or at `cap`. No report divides by `cap`. `look_row` is this call's look as
-# a row: the kept draws a chain it covers, the chains counted, the gradients so far, the
+# estimates less). `learning` is how close learning is to ending if the chart improves no further (`online_learning`;
+# while a chain is outside the bulk, at most the larger of the share in it and how long learning has waited for it): 1
+# once it has ended, by the evidence or at `cap`. No report divides by `cap`. `look_row` is this call's look as a row:
+# the kept draws a chain it covers, the chains counted, the gradients so far, the
 # bulk ESS, tail ESS and R-hat (NaN if the call did not look), then the R-hat over every chain with at least 8 kept
 # draws (NaN unless the counted chains had met the evidence at that look), then rule B's largest z (NaN unless the
 # daily update's carried draws count and the fresh ESS had met the shortfall at that look).
@@ -88,8 +89,8 @@ const ONLINE_REPORTS = (:finished, :progress, :learning, :trace, :kept_count, :k
     chains = size(X0, 2)
 end
 
-@kernel online_start!(s, rows, default_control, effects, shared, form, flat_segments, trace_length, buffer,
-                       capacity, data) = begin
+@eval @kernel online_start!(s, rows, default_control, effects, shared, form, flat_segments, trace_length, buffer,
+                             learn_slots, capacity, metric_rank, fit_initial, max_depth, data) = begin
     starts = s.X0
     C = size(starts, 2)
     dim = size(starts, 1)
@@ -105,11 +106,14 @@ end
         F = online_with_entry(F, c, at[1])
         G = online_with_column(G, c, at[2])
     end
-    # the diagonal metric the chains run with until the first chart: from the starting points and their gradients
-    initial = online_start_metric(starts, F, G)
+    # The starting metric uses the gradients already evaluated above.
+    initial = online_start_metric(starts, F, G, metric_rank, fit_initial)
     uncharted_centre = online_copy(initial[1])
     uncharted_var = online_copy(initial[2])
-    uncharted_rows = initial[3] + 0
+    uncharted_rows = initial[5] + 0
+    inverse_mass = online_copy(initial[2])
+    metric_directions = online_copy(initial[3])
+    metric_variances = online_copy(initial[4])
     phase = 0
     X = online_copy(R)
     LP = online_copy(F)
@@ -131,9 +135,17 @@ end
     losses = 0.0
     mark = 0.0
     since = -1.0
+    last_move = -1.0
     learned = false
     transitions = 0
     segments = 0
+    LX = online_nan_matrix(learn_slots * C, dim)
+    LGX = online_nan_matrix(learn_slots * C, dim)
+    LLP = online_nan_fill(learn_slots * C)
+    Lcount = online_int_zeros(C)
+    Lacc = online_zeros(C)
+    Lsteps = online_int_zeros(C)
+    Ldiv = online_int_zeros(C)
     learned_at = 0
     n_nuts = 0
     n_first_step = 0
@@ -199,17 +211,18 @@ end
     ess_tail = online_nan(0.0)
     rhat = online_nan(0.0)
     stopped = false
-    inverse_mass = online_fill(dim, 1.0)
     metric_applied = 0
     look_row = online_nan_fill(8)
+    $(TREE_INIT.args...)
     return phase, R, F, G, X, LP, GX, log_step, next_t, control, next_control, uncharted_centre, uncharted_var,
-           uncharted_rows, WX, WGX, WS, WLP, WC, wnext, wfilled,
-           lp_now, learning_reference, refit_at, in_since, ring, losses, mark, since, learned, transitions, segments, learned_at, n_nuts, n_first_step,
+           uncharted_rows, inverse_mass, metric_directions, metric_variances, WX, WGX, WS, WLP, WC, wnext, wfilled,
+           lp_now, learning_reference, refit_at, in_since, ring, losses, mark, since, last_move, learned, transitions, segments, LX, LGX, LLP,
+           Lcount, Lacc, Lsteps, Ldiv, learned_at, n_nuts, n_first_step,
            n_model_evaluations, n_divergent, n_kept_divergent, n_kept_nuts, step, pool_count, metric_since, step_count, step_weight,
            inverse_step, pool_log_step, step_lag, step_since, own_reports, own_steps, own_metric_since, own_step_since,
            own_start, completed, own_step, anchor, pool_settled, warming, pool_change, pool_error, settled_pooled, start, PR, PF, PG,
-           Pacc, Pn, Pdiv, ended_round, kept, kept_divergent, records, first_batch, rounds, pool_round, counted, cut, status, KS,
-           kstored, kstride, look_mark, ess_bulk, ess_tail, rhat, stopped, inverse_mass, metric_applied,
+           Pacc, Pn, Pdiv, $(TREE_STATE...), ended_round, kept, kept_divergent, records, first_batch, rounds, pool_round, counted, cut, status, KS,
+           kstored, kstride, look_mark, ess_bulk, ess_tail, rhat, stopped, metric_applied,
            finished, progress, learning, trace,
            kept_count, kept_X, kept_chain, kept_round, kept_acc, kept_steps, kept_div, look_row
 end
@@ -223,8 +236,8 @@ end
     chains = size(X0, 2)
 end
 
-@kernel online_carried_start!(s, rows, default_control, effects, shared, form, flat_segments, trace_length, buffer,
-                               capacity, data) = begin
+@eval @kernel online_carried_start!(s, rows, default_control, effects, shared, form, flat_segments, trace_length,
+                                     buffer, learn_slots, capacity, metric_rank, max_depth, data) = begin
     starts = s.X0
     carried_control = s.control
     carried_log_step = s.log_step
@@ -244,11 +257,6 @@ end
         LP = online_with_entry(LP, c, at[1])
         GX = online_with_column(GX, c, at[2])
     end
-    # the cold start's diagonal metric, for a fall back to it (unread while the carried chart is held)
-    initial = online_start_metric(starts, LP, GX)
-    uncharted_centre = online_copy(initial[1])
-    uncharted_var = online_copy(initial[2])
-    uncharted_rows = initial[3] + 0
     control = online_zeros(length(default_control))
     R = online_copy(X)
     F = online_copy(LP)
@@ -257,7 +265,7 @@ end
     phase = 0
     learned = false
     learning = 0.0
-    inverse_mass = online_fill(dim, 1.0)
+    saved_metric_mass = online_fill(dim, 1.0)
     metric_applied = 0
     # `sits` also says whether the control holds a chart at all (non-zero flag, finite numbers, the family's checks)
     valid = online_frame_finite(X, LP, GX) & (length(carried_control) == length(default_control))
@@ -278,7 +286,7 @@ end
                 G = online_copy(cand_G)
                 log_step = online_copy(carried_log_step)
                 metric = online_carried_metric(saved_mass, saved_valid, dim)
-                inverse_mass = online_copy(metric[1])
+                saved_metric_mass = online_copy(metric[1])
                 metric_applied = metric[2] + 0
                 phase = 2
                 learned = true
@@ -286,6 +294,19 @@ end
             end
         end
     end
+    # The cold metric is the fallback. A carried chart starts in its own frame, with the diagonal fitted there from
+    # the saved draws (`saved_mass` where `saved_valid`, unit elsewhere; `metric_applied` counts them) and no directions.
+    initial = online_start_metric(starts, LP, GX, metric_rank, !learned)
+    uncharted_centre = online_copy(initial[1])
+    uncharted_var = online_copy(initial[2])
+    uncharted_rows = initial[5] + 0
+    if learned
+        inverse_mass = online_copy(saved_metric_mass)
+    else
+        inverse_mass = online_copy(initial[2])
+    end
+    metric_directions = online_copy(initial[3])
+    metric_variances = online_copy(initial[4])
     next_control = online_copy(control)
     next_t = online_int_zeros(C)
     WX = online_zeros_matrix(rows, dim)
@@ -303,8 +324,16 @@ end
     losses = 0.0
     mark = 0.0
     since = -1.0
+    last_move = -1.0
     transitions = 0
     segments = 0
+    LX = online_nan_matrix(learn_slots * C, dim)
+    LGX = online_nan_matrix(learn_slots * C, dim)
+    LLP = online_nan_fill(learn_slots * C)
+    Lcount = online_int_zeros(C)
+    Lacc = online_zeros(C)
+    Lsteps = online_int_zeros(C)
+    Ldiv = online_int_zeros(C)
     learned_at = 0
     n_nuts = 0
     n_first_step = 0
@@ -370,14 +399,16 @@ end
     rhat = online_nan(0.0)
     stopped = false
     look_row = online_nan_fill(8)
+    $(TREE_INIT.args...)
     return phase, R, F, G, X, LP, GX, log_step, next_t, control, next_control, uncharted_centre, uncharted_var,
-           uncharted_rows, WX, WGX, WS, WLP, WC, wnext, wfilled,
-           lp_now, learning_reference, refit_at, in_since, ring, losses, mark, since, learned, transitions, segments, learned_at, n_nuts, n_first_step,
+           uncharted_rows, inverse_mass, metric_directions, metric_variances, WX, WGX, WS, WLP, WC, wnext, wfilled,
+           lp_now, learning_reference, refit_at, in_since, ring, losses, mark, since, last_move, learned, transitions, segments, LX, LGX, LLP,
+           Lcount, Lacc, Lsteps, Ldiv, learned_at, n_nuts, n_first_step,
            n_model_evaluations, n_divergent, n_kept_divergent, n_kept_nuts, step, pool_count, metric_since, step_count, step_weight,
            inverse_step, pool_log_step, step_lag, step_since, own_reports, own_steps, own_metric_since, own_step_since,
            own_start, completed, own_step, anchor, pool_settled, warming, pool_change, pool_error, settled_pooled, start, PR, PF, PG,
-           Pacc, Pn, Pdiv, ended_round, kept, kept_divergent, records, first_batch, rounds, pool_round, counted, cut, status, KS,
-           kstored, kstride, look_mark, ess_bulk, ess_tail, rhat, stopped, inverse_mass, metric_applied,
+           Pacc, Pn, Pdiv, $(TREE_STATE...), ended_round, kept, kept_divergent, records, first_batch, rounds, pool_round, counted, cut, status, KS,
+           kstored, kstride, look_mark, ess_bulk, ess_tail, rhat, stopped, metric_applied,
            finished, progress, learning, trace,
            kept_count, kept_X, kept_chain, kept_round, kept_acc, kept_steps, kept_div, look_row
 end
@@ -504,24 +535,24 @@ const STEP_FIXED = (:seeds, :n_seg, :max_depth, :effects, :shared, :form, :defau
     # the host's request to end the run now (false on every call but the last, if any)
     :stop, :data)
 # The model and its chart (`online_native_bindings` in online_entries_build.jl).
-const STEP_BINDINGS = (:variates, :segment_model, :segment_frame, :search_model, :search_frame, :vg_model, :vg_frame,
+const STEP_BINDINGS = (:variates, :advance_model, :advance_frame, :search_model, :search_frame, :vg_model, :vg_frame,
     :model_rows, :frame_rows, :sits, :model_points, :refit, :book_segment, :book_end, :book_pooled)
 
 # The state of a group's chains that a group changes, in the order `group` returns it.
-const GROUP_CHAINS = (:R, :F, :G, :X, :LP, :GX, :next_t, :step, :start, :PR, :PF, :PG, :Pacc, :Pn, :Pdiv)
-# What a group leaves for the barrier, each in blocks a chain:
-# - after a learning segment of `n` transitions: each chain's rows in model coordinates (`NX`, `NGX`, `NLP`; chain c's
-#   in rows `(c - 1) n + 1 ..`), its mean acceptance, leapfrog steps and divergences;
+const GROUP_CHAINS = (:R, :F, :G, :X, :LP, :GX, :next_t, :step, :start, :PR, :PF, :PG, :Pacc, :Pn, :Pdiv, TREE_STATE...,
+    :LX, :LGX, :LLP, :Lcount, :Lacc, :Lsteps, :Ldiv)
+# What a group leaves for the barrier, each in blocks a chain (in learning its chains' rows go to the learning buffer,
+# part of the state, `LX` .. `Ldiv`):
 # - after a stretch of the stream, in blocks of `rounds_per_batch` entries a chain, in the order of their rounds: each
 #   warming chain's reports (the round, the acceptance, the step size it ran at; `r_n` a chain) and the divergences of
 #   its trajectories (`w_div`), each sampling chain's kept draws (`g_*`, model coordinates; `g_n` a chain);
 # - `ran`: the chains that have run since the last barrier.
-const GROUP_OUT = (:NX, :NGX, :NLP, :acceptance, :steps_taken, :seg_div, :r_round, :r_acc, :r_step, :r_n, :g_X, :g_F,
-    :g_G, :g_round, :g_acc, :g_steps, :g_div, :g_n, :w_div, :ran)
+const GROUP_OUT = (:r_round, :r_acc, :r_step, :r_n, :g_X, :g_F, :g_G, :g_round, :g_acc, :g_steps, :g_div, :g_n, :w_div, :ran)
 # What a group reads besides: the fixed inputs it uses, its chains (`mine`) and the last barrier's values.
 const GROUP_FIXED = (:seeds, :n_seg, :max_depth, :effects, :shared, :form, :target, :growth, :own_gain,
-    :rounds_per_batch, :data, :mine, :phase, :control, :inverse_mass, :uncharted_var, :warming, :own_step, :rounds, :log_step)
-const GROUP_BINDINGS = (:variates, :segment_model, :segment_frame, :model_rows)
+    :rounds_per_batch, :data, :mine, :phase, :control, :inverse_mass, :metric_directions, :metric_variances,
+    :warming, :own_step, :rounds, :log_step)
+const GROUP_BINDINGS = (:variates, :advance_model, :advance_frame, :model_rows, :frame_rows, :sits)
 
 # Each point's parameters, in order.
 const STEP_PARAMS = (STEP_FIXED..., ONLINE_STATE..., ONLINE_REPORTS..., STEP_BINDINGS...)
@@ -533,12 +564,13 @@ const COORD_PARAMS = (STEP_FIXED..., ONLINE_STATE..., GROUP_OUT..., ONLINE_REPOR
 # these a point takes must hold as many. A natively prepared entry refuses any other call already, since its
 # preparation fixes every input's axes; an emitted one sizes its arrays at run time, so without
 # the check a `seeds` one short ran one chain fewer and returned status 0. The blocks of a kind a chain (the store
-# `KS`, a segment's `NX`, a batch's `r_*` and `g_*`) are sized by run-time settings and left to the bounds checks.
+# `KS`, the learning buffer `LX`, a batch's `r_*` and `g_*`) are sized by run-time settings and left to the bounds
+# checks.
 const CHAIN_ENTRIES = (:seeds, :mine, :F, :LP, :log_step, :next_t, :lp_now, :step, :own_reports, :own_steps,
     :own_metric_since, :own_step_since, :own_start, :completed, :own_step, :warming, :settled_pooled, :start, :PF,
-    :Pacc, :Pn, :Pdiv, :ended_round, :kept, :kept_divergent, :counted, :kstored, :acceptance, :steps_taken, :seg_div, :r_n, :g_n, :w_div,
-    :ran)
-const CHAIN_COLUMNS = (:R, :G, :X, :GX, :PR, :PG)
+    :Pacc, :Pn, :Pdiv, :ended_round, :kept, :kept_divergent, :counted, :kstored, :Lcount, :Lacc, :Lsteps, :Ldiv, :r_n, :g_n, :w_div,
+    :ran, TREE_ENTRIES...)
+const CHAIN_COLUMNS = (:R, :G, :X, :GX, :PR, :PG, TREE_COLUMNS...)
 
 # The chain count of a call of the point taking `params`: `size(R, 2)`, through `online_same_chains` once for each of
 # `params` that holds one entry or column a chain, so a call whose inputs disagree is `DimensionMismatch`. A point
@@ -557,18 +589,11 @@ end
 online_statements(blocks...) =
     Any[s for b in blocks for s in (b isa Expr && b.head === :block ? b.args : Any[b])]
 
-# Read the model metric before a chart and the fixed frame metric afterwards. Deriving this value here
-# lets a barrier change the next search and all subsequent trajectories by updating control or uncharted_var.
-const STEP_PRELUDE = quote
-    active_mass = online_active_mass(control, uncharted_var, inverse_mass)
-    adaptation = online_fixed_adaptation(1.0)
-end
-
 # Stan's first-step heuristic (`first_step_size`) for the chains `todo`, from each chain's current step size:
 # ReactiveKernelMethods' step-size search with `rule = :prewarmuphmc` (`search_model`, `search_frame`), one chain a
-# call, on the active metric with acceptance threshold `target` and the rule's own bounds (220 rounds, 1e6, 1e-250,
-# the floor 1e-290). Each searched chain reads the standard normals of its next number. Every chain's log step
-# size goes through `log(max(step, 1e-290))`. The gradients counted: two per chain, then one per
+# call, on the chains' metric with acceptance threshold `target` and the rule's own bounds
+# (220 rounds, 1e6, 1e-250, the floor 1e-290). Each searched chain reads the standard normals of its next number.
+# Every chain's log step size goes through `log(max(step, 1e-290))`. The gradients counted: two per chain, then one per
 # chain in every round while any chain moves.
 const ROUTINE_SEARCH = :(search!(todo) = begin
     dim = size(R, 1)
@@ -594,10 +619,12 @@ const ROUTINE_SEARCH = :(search!(todo) = begin
             p0 = online_column(normals[1], 1)
             r0 = online_column(R, c)
             if charted
-                found = search_frame(p0, r0, active_mass, fc, search_settings, e, target, search_rounds,
+                found = search_frame(p0, r0, inverse_mass, metric_directions, metric_variances, fc,
+                                     search_settings, e, target, search_rounds,
                                      search_max, search_min, search_floor)
             else
-                found = search_model(p0, r0, active_mass, fc, search_settings, e, target, search_rounds,
+                found = search_model(p0, r0, inverse_mass, metric_directions, metric_variances, fc,
+                                     search_settings, e, target, search_rounds,
                                      search_max, search_min, search_floor)
             end
             e = found[1] + 0.0
@@ -610,98 +637,109 @@ const ROUTINE_SEARCH = :(search!(todo) = begin
     n_first_step = n_first_step + 2 * C + C * longest
 end)
 
-# One learning segment of `n_seg` transitions of every chain in `mine` at its own step size (`online_warmup`'s loop
-# body up to the window): each chain's rows in model coordinates, mean acceptance, leapfrog steps and divergences.
+# Learning in rounds, so that chains never wait for each other.
+# Each chain in `mine` runs its own transitions at its own step size, one
+# after another, from the last barrier to the end of the batch (`rounds_per_batch` rounds), as the stream does: a
+# chain whose trajectory ends starts its next one in the next round, and a trajectory still running at the batch end
+# goes on in the next batch. So every chain reaches a barrier after the same number of rounds, whatever its
+# trajectories' lengths, and none waits for another. Each ended transition puts its row (model coordinates) in its
+# chain's block of `learn_slots` rows of the learning buffer (`LX`, `LGX`, `LLP`; chain c's in rows
+# `(c - 1) learn_slots + 1 ..`, the newest overwriting the oldest), and adds to its chain's acceptance, leapfrog steps
+# and divergences since the last barrier (`Lacc`, `Lsteps`, `Ldiv`; `Lcount` transitions).
 const SEGMENT_HEAD = quote
     dim = size(R, 1)
     C = length(seeds)
-    n = n_seg + 0
+    slots = div(size(LX, 1), C)
     charted = control[1] != 0.0
     fc = online_frame_control(control, effects, shared, form, data)
     threshold = 1000.0
 end
-const SEGMENT_INIT = quote
-    acceptance = online_zeros(C)
-    steps_taken = online_int_zeros(C)
-    seg_div = online_int_zeros(C)
-    NX = online_zeros_matrix(n * C, dim)
-    NGX = online_zeros_matrix(n * C, dim)
-    NLP = online_zeros(n * C)
-end
-const SEGMENT_LOOP = quote
-    for c in 1:C
-        if mine[c]
-            seed_c = seeds[c]
-            first_c = next_t[c]
-            tapes = variates(seed_c, first_c, n, dim, max_depth)
-            new_next_t = first_c + n
-            next_t[c] = new_next_t
-            rc = online_column(R, c)
-            f_c = F[c]
-            gc = online_column(G, c)
-            step_c = exp(log_step[c])
-            if charted
-                seg = segment_frame(tapes, rc, f_c, gc, step_c, active_mass, adaptation, fc, n, max_depth, threshold)
-            else
-                seg = segment_model(tapes, rc, f_c, gc, step_c, active_mass, adaptation, fc, n, max_depth, threshold)
+const LEARN_ROUNDS = quote
+    next_batch = rounds + rounds_per_batch - rounds % rounds_per_batch
+    now_round = rounds + 0
+    while now_round < next_batch
+        now_round = now_round + 1
+        next_round = now_round + 1
+        for c in 1:C
+            if mine[c]
+                advance!(c)
             end
-            SP = online_copy(seg[1])
-            SG = online_copy(seg[2])
-            SL = online_copy(seg[3])
-            SA = online_copy(seg[4])
-            SN = online_copy(seg[6])
-            SD = online_copy(seg[7])
-            total = 0.0
-            taken_steps = 0
-            chain_div = 0
-            for k in 1:n
-                a = SA[k]
-                total = total + ifelse(isfinite(a), a, 0.0)
-                taken_steps = taken_steps + SN[k]
-                chain_div = chain_div + ifelse(SD[k], 1, 0)
+        end
+        done = online_tree_done(Ttree, mine)
+        for c in 1:C
+            if done[c]
+                land!(c)
+                new_R = online_column(PR, c)
+                R[:, c] = new_R
+                new_F = PF[c]
+                F[c] = new_F
+                new_G = online_column(PG, c)
+                G[:, c] = new_G
+                one_R = online_column_rows(PR, c)
+                one_G = online_column_rows(PG, c)
+                one_F = online_entry_vector(PF, c)
+                if charted
+                    mapped_one = model_rows(one_R, one_G, one_F, fc)
+                    LRX = online_copy(mapped_one[1])
+                    LRGX = online_copy(mapped_one[2])
+                    LRLP = online_copy(mapped_one[3])
+                else
+                    LRX = online_copy(one_R)
+                    LRGX = online_copy(one_G)
+                    LRLP = online_copy(one_F)
+                end
+                new_X = online_row(LRX, 1)
+                X[:, c] = new_X
+                new_GX = online_row(LRGX, 1)
+                GX[:, c] = new_GX
+                new_LP = online_first(LRLP)
+                LP[c] = new_LP
+                slot = (c - 1) * slots + Lcount[c] % slots + 1
+                LX = online_with_rows(LX, slot, LRX)
+                LGX = online_with_rows(LGX, slot, LRGX)
+                LLP = online_with_entries(LLP, slot, LRLP)
+                new_count = Lcount[c] + 1
+                Lcount[c] = new_count
+                acc_c = Pacc[c]
+                new_acc = Lacc[c] + ifelse(isfinite(acc_c), acc_c, 0.0)
+                Lacc[c] = new_acc
+                new_steps = Lsteps[c] + Pn[c]
+                Lsteps[c] = new_steps
+                new_div = Ldiv[c] + ifelse(Pdiv[c], 1, 0)
+                Ldiv[c] = new_div
+                new_step = exp(log_step[c])
+                step[c] = new_step
+                begin!(c, next_round)
             end
-            acceptance = online_with_entry(acceptance, c, total / n)
-            steps_taken = online_with_entry(steps_taken, c, taken_steps)
-            seg_div = online_with_entry(seg_div, c, chain_div)
-            new_R = online_last_column(SP)
-            R[:, c] = new_R
-            new_F = online_last(SL)
-            F[c] = new_F
-            new_G = online_last_column(SG)
-            G[:, c] = new_G
-            SPT = online_transpose(SP)
-            SGT = online_transpose(SG)
-            if charted
-                mapped = model_rows(SPT, SGT, SL, fc)
-                RX = online_copy(mapped[1])
-                RGX = online_copy(mapped[2])
-                RLP = online_copy(mapped[3])
-            else
-                RX = online_copy(SPT)
-                RGX = online_copy(SGT)
-                RLP = online_copy(SL)
-            end
-            first_row = (c - 1) * n + 1
-            NX = online_with_rows(NX, first_row, RX)
-            NGX = online_with_rows(NGX, first_row, RGX)
-            NLP = online_with_entries(NLP, first_row, RLP)
-            new_X = online_row(RX, n)
-            X[:, c] = new_X
-            new_GX = online_row(RGX, n)
-            GX[:, c] = new_GX
-            new_LP = online_last(RLP)
-            LP[c] = new_LP
         end
     end
 end
 
-# After a segment of every chain: the window, the refit, the step sizes and the evidence that ends learning
-# (`online_warmup`'s loop body from the window on).
+# At a batch end once the chains have ended at least `n_seg` transitions a chain since the last barrier, together (a
+# chain stuck in a long trajectory may have ended none): the window, the refit where one is due, the step sizes and the evidence that
+# ends learning (`online_warmup`'s loop body from the window on), from the learning buffer's rows. A chain's
+# acceptance is its mean since the last barrier, or `target` (which leaves its step size as it is) if it ended no
+# transition. The clock `transitions` moves by the transitions a chain on average. The buffer is emptied for the next.
 const LEARN_BARRIER = quote
+    learn_total = online_int_sum(Lcount)
+    acceptance = online_mean_or(Lacc, Lcount, target)
+    steps_taken = online_copy(Lsteps)
+    seg_div = online_copy(Ldiv)
+    NX = online_copy(LX)
+    NGX = online_copy(LGX)
+    NLP = online_copy(LLP)
+    LX = online_nan_matrix(size(NX, 1), dim)
+    LGX = online_nan_matrix(size(NGX, 1), dim)
+    LLP = online_nan_fill(length(NLP))
+    Lcount = online_int_zeros(C)
+    Lacc = online_zeros(C)
+    Lsteps = online_int_zeros(C)
+    Ldiv = online_int_zeros(C)
+    per_chain = learn_total / C
     divergent = online_int_sum(seg_div)
     n_nuts = n_nuts + online_int_sum(steps_taken)
     n_divergent = n_divergent + divergent
-    transitions = transitions + n
+    transitions = transitions + div(learn_total, C)
     segments = segments + 1
     for c in 1:C
         if online_point_finite(X, LP, c)
@@ -711,7 +749,7 @@ const LEARN_BARRIER = quote
     end
     edge = online_upper_quartile(lp_now) - band
     t_now = 1.0 * transitions
-    row_chains = online_row_chains(n, C)
+    row_chains = online_row_chains(slots, C)
     pushed = online_window_push(WX, WGX, WS, WLP, wnext, wfilled, NX, NGX, NLP, t_now, WC, row_chains)
     WX = online_copy(pushed[1])
     WGX = online_copy(pushed[2])
@@ -731,12 +769,12 @@ const LEARN_BARRIER = quote
     first_in = book[5] + 0.0
     w = online_copy(book[6])
     next_log_step = online_copy(book[7])
-    watched = online_watched(use, inside, n)
-    row = online_trace_segment(trace, transitions, log_step, acceptance, steps_taken, n, divergent, n_nuts,
+    watched = online_watched(use, inside, slots)
+    row = online_trace_segment(trace, transitions, log_step, acceptance, steps_taken, per_chain, divergent, n_nuts,
                                arrived, inside, watched, wfilled, w, lp_now, edge)
     taken = false
     scored = false
-    found_anew = false
+    changed_frame = false
     new_effect = online_nan(0.0)
     new_population = online_nan(0.0)
     train_w = online_training_weights(w, WS, t_now)
@@ -778,7 +816,8 @@ const LEARN_BARRIER = quote
                 new_effect = losses_old[1] + 0.0
                 new_population = losses_old[2] + 0.0
             else
-                # With no chart yet, score the incumbent diagonal on the same held-out rows.
+                # Before the first chart the incumbent is the original diagonal benchmark, kept separate
+                # from the metric NUTS uses: the chart and the metric have different loss functions.
                 losses_diag = online_diagonal_loss(NX, NGX, watched, uncharted_centre, uncharted_var, effects, shared)
                 new_effect = losses_diag[1] + 0.0
                 new_population = losses_diag[2] + 0.0
@@ -791,7 +830,7 @@ const LEARN_BARRIER = quote
         end
         row = online_trace_refit(row, fit[2], taken)
         if taken
-            found_anew = !charted
+            changed_frame = online_frame_changed(control, new_control)
             control = online_copy(new_control)
             next_control = online_copy(control)
             GXT = online_transpose(GX)
@@ -812,8 +851,39 @@ const LEARN_BARRIER = quote
         uncharted_var = online_copy(uncharted[2])
         uncharted_rows = window_rows + 0
     end
+    # Select the sampling metric independently of the chart. The window is in model
+    # coordinates, including rows collected before the most recent chart change. A metric is
+    # fitted only when a refit is due (`online_refit_due`), as the chart is: its fit reads
+    # the window's rows too, so a fit at every barrier would cost learning time quadratic
+    # in its length. Between refits the metric stays.
+    metric_changed = changed_frame & true
+    if refit_now
+        metric_edge = online_upper_quartile(lp_now) - bulk_band
+        metric_rows = online_metric_bulk(train_w, WLP, watched, NLP, metric_edge)
+        if (online_count_positive(metric_rows[1]) >= 2) & (online_count(metric_rows[2]) >= 2)
+            if control[1] != 0.0
+                active_fc = online_frame_control(control, effects, shared, form, data)
+                training_frame = frame_rows(WX, WGX, WLP, active_fc)
+                watched_frame = frame_rows(NX, NGX, NLP, active_fc)
+                updated_metric = online_metric_update(training_frame[1], training_frame[3], training_frame[2],
+                    metric_rows[1], WS, t_now, watched_frame[1], watched_frame[3], watched_frame[2], metric_rows[2],
+                    inverse_mass, metric_directions, metric_variances, changed_frame)
+            else
+                updated_metric = online_metric_update(WX, WGX, WLP, metric_rows[1], WS, t_now, NX, NGX, NLP,
+                    metric_rows[2], inverse_mass, metric_directions, metric_variances, changed_frame)
+            end
+            inverse_mass = online_copy(updated_metric[1])
+            metric_directions = online_copy(updated_metric[2])
+            metric_variances = online_copy(updated_metric[3])
+            metric_changed = updated_metric[4] & true
+        elseif changed_frame
+            inverse_mass = online_fill(dim, 1.0)
+            metric_directions = online_zeros_matrix(dim, length(metric_variances))
+            metric_variances = online_fill(length(metric_variances), 1.0)
+        end
+    end
     again = online_bools(C, true)
-    if !(found_anew | refit_diagonal)
+    if !metric_changed
         for c in 1:C
             again = online_with_entry(again, c, !arrived[c])
         end
@@ -829,70 +899,155 @@ const LEARN_BARRIER = quote
     end
     loss_now = max(new_effect, new_population)
     flat = 1.0 * flat_segments
-    moments = online_learning_moments(NX, NGX, watched, shared, n, C)
+    moments = online_learning_moments(NX, NGX, watched, shared, slots, C)
     stability = online_learning_shift(learning_reference, moments)
     shifted = stability[1] & true
     stable_test = stability[2] & true
     if shifted
         learning_reference = online_copy(moments)
+        last_move = t_now + 0.0
         since = scored ? t_now + 0.0 : -1.0
         losses = 0.0
         mark = scored ? loss_now + 0.0 : 0.0
     end
-    ending = book_end(t_now, most, scored & stable_test, loss_now, in_since, ring, losses, mark, since, flat, flat_tol)
+    ending = book_end(t_now, most, scored & stable_test, loss_now, in_since, ring, losses, mark, since, last_move, flat,
+                      flat_tol)
     in_since = ending[1] + 0.0
     ring = online_copy(ending[2])
     losses = ending[3] + 0.0
     mark = ending[4] + 0.0
     since = ending[5] + 0.0
-    learned = ending[6] & stable_test & !shifted & scored
+    # no chain left outside the bulk, until learning has waited for it as long again as the evidence took: the stream's
+    # chart no longer changes, and such a chain may never reach it
+    n_inside = online_count(inside)
+    learned = ending[6] & stable_test & !shifted & scored &
+              ((n_inside >= C) | online_outwaited(t_now, in_since, last_move, since))
     trace = online_trace_end(row, scored, new_effect, new_population, searched, first_in, in_since, losses, mark,
                              since, learned)
     learning_over = learned | (transitions >= cap)
-    learning = online_learning(t_now, in_since, losses, since, flat, learning_over)
+    learning = online_learning(t_now, in_since, last_move, losses, since, flat, (1.0 * n_inside) / C, learning_over)
     if learning_over
         phase = 2
         learned_at = transitions + 0
+        # the stream starts every chain afresh in its round 1: the running trajectories are dropped, and their leapfrog
+        # steps, already spent, counted
+        n_nuts = n_nuts + online_int_sum(Pn)
+        rounds = 0
     end
 end
 
-# A chain's next trajectory, starting in round `at_round`: one transition at its step size, whose result waits in
-# `PR`, `PF`, `PG`, `Pacc`, `Pn`, `Pdiv` until the round in which it ends.
+# A chain's next trajectory, starting in round `at_round` (online_tree.jl): a fresh tree, pinned to the variates of
+# its next number, the chart's control and the metric as they are now, from the chain's point. Its first leapfrog
+# step is taken in round `at_round` (`advance!`); `PR`, `PF`, `PG` hold the integrator's point until the round in
+# which it ends, and `Pn` the leapfrog steps it has taken so far.
 const ROUTINE_BEGIN = :(begin!(c, at_round) = begin
     dim = size(R, 1)
-    seed_c = seeds[c]
     first_c = next_t[c]
-    single_count = 1
-    single = variates(seed_c, first_c, single_count, dim, max_depth)
+    Tt[c] = first_c
     new_next_t = first_c + 1
     next_t[c] = new_next_t
     start[c] = at_round
-    charted = control[1] != 0.0
-    fc = online_frame_control(control, effects, shared, form, data)
-    rc = online_column(R, c)
-    f_c = F[c]
-    gc = online_column(G, c)
-    step_c = step[c]
-    threshold = 1000.0
-    if charted
-        single_out = segment_frame(single, rc, f_c, gc, step_c, active_mass, adaptation, fc, single_count,
-                                   max_depth, threshold)
-    else
-        single_out = segment_model(single, rc, f_c, gc, step_c, active_mass, adaptation, fc, single_count,
-                                   max_depth, threshold)
-    end
-    new_PR = online_column(single_out[1], 1)
+    Tcontrol[:, c] = control
+    Tim[:, c] = inverse_mass
+    pin_U = online_vec(metric_directions)
+    TU[:, c] = pin_U
+    TS[:, c] = metric_variances
+    new_PR = online_column(R, c)
     PR[:, c] = new_PR
-    new_PF = online_first(single_out[3])
+    new_PF = F[c]
     PF[c] = new_PF
-    new_PG = online_column(single_out[2], 1)
+    new_PG = online_column(G, c)
     PG[:, c] = new_PG
-    new_Pacc = online_first(single_out[4])
-    Pacc[c] = new_Pacc
-    new_Pn = online_first(single_out[6])
+    no_steps = 0
+    Pn[c] = no_steps
+    fresh_tree = online_zeros(size(Ttree, 1))
+    Ttree[:, c] = fresh_tree
+end)
+
+# One leapfrog step of chain c's tree (ReactiveKernelMethods' `nuts_advance_kernel`, `advance_frame` in a chart and
+# `advance_model` without one): in its pinned chart and metric, at its step size, from the integrator's point. On the
+# call that ends the transition the tree's flag `in_transition` falls (`online_tree_done`) and `PR`, `PF`, `PG`, `Pacc`,
+# `Pn`, `Pdiv` hold the transition's draw and record, as the NUTS segment gives them for the same variates.
+const ROUTINE_ADVANCE = :(advance!(c) = begin
+    dim = size(R, 1)
+    seed_c = seeds[c]
+    t_c = Tt[c]
+    leaf_count = 1
+    leaf_variates = variates(seed_c, t_c, leaf_count, dim, max_depth)
+    tree_c = online_tree_take(Ttree, c, dim)
+    q_c = online_column(PR, c)
+    lp_c = PF[c]
+    g_c = online_column(PG, c)
+    step_c = step[c]
+    im_c = online_column(Tim, c)
+    U_flat = online_column(TU, c)
+    S_c = online_column(TS, c)
+    U_c = online_unvec(U_flat, dim, length(S_c))
+    control_c = online_column(Tcontrol, c)
+    fc_c = online_frame_control(control_c, effects, shared, form, data)
+    leaf_column = 1
+    threshold = 1000.0
+    if control_c[1] != 0.0
+        leaf = advance_frame(tree_c, leaf_variates, leaf_column, q_c, lp_c, g_c, step_c, im_c, U_c, S_c, fc_c,
+                             max_depth, threshold)
+    else
+        leaf = advance_model(tree_c, leaf_variates, leaf_column, q_c, lp_c, g_c, step_c, im_c, U_c, S_c, fc_c,
+                             max_depth, threshold)
+    end
+    tree_new = online_tree_pack(leaf[1])
+    Ttree[:, c] = tree_new
+    new_PR = leaf[2]
+    PR[:, c] = new_PR
+    new_PF = leaf[3]
+    PF[c] = new_PF
+    new_PG = leaf[4]
+    PG[:, c] = new_PG
+    new_Pn = leaf[6]
     Pn[c] = new_Pn
-    new_Pdiv = online_first(single_out[7])
+    new_Pdiv = leaf[8]
     Pdiv[c] = new_Pdiv
+    new_Pacc = leaf[9]
+    Pacc[c] = new_Pacc
+end)
+
+# Chain c's ended transition, when a refit changed the chart while it ran (learning; the stream's chart stays as it
+# is): its draw, in the chart it ran in, moves into the current one (`model_rows`, then `frame_rows`). A draw that
+# does not sit in the current chart is not taken: the chain stays at its point, which the refit moved, as if the
+# transition had been rejected. The chart is taken at a refit if the chains' current points sit in it; the running
+# trajectories' draws are not known then.
+const ROUTINE_LAND = :(land!(c) = begin
+    pinned = online_column(Tcontrol, c)
+    if online_frame_changed(pinned, control)
+        one_R = online_column_rows(PR, c)
+        one_G = online_column_rows(PG, c)
+        one_F = online_entry_vector(PF, c)
+        if pinned[1] != 0.0
+            pfc = online_frame_control(pinned, effects, shared, form, data)
+            from_pinned = model_rows(one_R, one_G, one_F, pfc)
+            land_X = online_copy(from_pinned[1])
+            land_GX = online_copy(from_pinned[2])
+            land_LP = online_copy(from_pinned[3])
+        else
+            land_X = online_copy(one_R)
+            land_GX = online_copy(one_G)
+            land_LP = online_copy(one_F)
+        end
+        cfc = online_frame_control(control, effects, shared, form, data)
+        lands = sits(land_X, cfc)
+        if lands
+            into_now = frame_rows(land_X, land_GX, land_LP, cfc)
+            new_PR = online_row(into_now[1], 1)
+            new_PF = online_first(into_now[2])
+            new_PG = online_row(into_now[3], 1)
+        else
+            new_PR = online_column(R, c)
+            new_PF = F[c]
+            new_PG = online_column(G, c)
+        end
+        PR[:, c] = new_PR
+        PF[c] = new_PF
+        PG[:, c] = new_PG
+    end
 end)
 
 # The stream's start (`pooled_stream!` before its loop): search any bad/missing `log_step` entry in the active
@@ -1143,17 +1298,21 @@ end)
 # chain) order (`online_reports_at`), finds every warming chain's own step size as the group did.
 const GROUP_STREAM = quote
     next_batch = rounds + rounds_per_batch - rounds % rounds_per_batch
-    none = next_batch + 1
     r_n = online_int_zeros(C)
     g_n = online_int_zeros(C)
     w_div = online_int_zeros(C)
-    lowest = online_lowest_end_in(start, Pn, mine, none)
-    while lowest <= next_batch
-        now_round = lowest + 0
+    now_round = rounds + 0
+    while now_round < next_batch
+        now_round = now_round + 1
         next_round = now_round + 1
-        done = online_ends_at(start, Pn, now_round)
         for c in 1:C
-            if mine[c] & done[c]
+            if mine[c]
+                advance!(c)
+            end
+        end
+        done = online_tree_done(Ttree, mine)
+        for c in 1:C
+            if done[c]
                 new_R = online_column(PR, c)
                 R[:, c] = new_R
                 new_F = PF[c]
@@ -1197,27 +1356,32 @@ const GROUP_STREAM = quote
                 begin!(c, next_round)
             end
         end
-        lowest = online_lowest_end_in(start, Pn, mine, none)
     end
 end
 
 @eval @kernel online_step_point($(STEP_PARAMS...)) = begin
-    $(online_statements(STEP_PRELUDE)...)
     $ROUTINE_SEARCH
 
-    # One learning segment of every chain, then the window, the refit, the step sizes and the evidence that ends
-    # learning (`online_warmup`'s loop body).
+    # One batch of learning rounds of every chain, then, once they have ended enough transitions, the window, the
+    # refit, the step sizes and the evidence that ends learning (`online_warmup`'s loop body).
     learn!() = begin
-        $(online_statements(SEGMENT_HEAD, :(mine = online_bools(C, true)), SEGMENT_INIT, SEGMENT_LOOP,
-                            LEARN_BARRIER)...)
+        $(online_statements(SEGMENT_HEAD, :(mine = online_bools(C, true)), LEARN_ROUNDS)...)
+        rounds = next_batch + 0
+        trace = online_nan_like(trace)
+        if online_int_sum(Lcount) >= n_seg * C
+            $(online_statements(LEARN_BARRIER)...)
+        end
     end
 
     $ROUTINE_BEGIN
+    $ROUTINE_ADVANCE
+    $ROUTINE_LAND
     $ROUTINE_STREAM_START
     $ROUTINE_BARRIER
 
-    # The stream to its next barrier (`pooled_stream!` with `barrier = true`): the rounds in which a trajectory ends,
-    # replayed in order up to the end of the batch, every `rounds_per_batch` rounds. A warming chain's report goes to
+    # The stream to its next barrier (`pooled_stream!` with `barrier = true`): round by round up to the end of the
+    # batch, every `rounds_per_batch` rounds, each round one leapfrog step of every chain (`advance!`), then the
+    # trajectories that ended in it, in chain order. A warming chain's report goes to
     # the pooled step size and sets its own next step size; a sampling chain's trajectory ends are kept draws. No
     # chain's warm-up ends within a batch: the pool's statistics take every report in round order, the chains pooled
     # in the round the pool settles are kept (`settled_pooled`), and the endings wait for the barrier (`barrier!`). So
@@ -1230,75 +1394,71 @@ end
         kept_F = online_zeros(buf)
         kept_G = online_zeros_matrix(dim, buf)
         nobody_arrived = online_zeros(C)
+        everyone = online_bools(C, true)
         charted = control[1] != 0.0
         fc = online_frame_control(control, effects, shared, form, data)
         yielded = false
         while !yielded
-            lowest = online_lowest_end(start, Pn)
-            next_batch = rounds + rounds_per_batch - rounds % rounds_per_batch
-            if lowest > next_batch
-                rounds = next_batch + 0
-                barrier!(next_batch)
+            rounds = rounds + 1
+            now_round = rounds + 0
+            next_round = now_round + 1
+            for c in 1:C
+                advance!(c)
+            end
+            was_warming = online_copy(warming)
+            done = online_tree_done(Ttree, everyone)
+            ended = online_ended(done, was_warming)
+            if online_any(ended)
+                ended_mask = online_mask_float(ended)
+                ended_acc = online_ended_acceptance(ended, Pacc)
+                was_settled = pool_settled & true
+                pooled = book_pooled(ended_mask, ended_acc, step, pool_count, metric_since, step_count, step_weight,
+                                     inverse_step, pool_log_step, step_lag, step_since, own_reports, own_steps,
+                                     own_metric_since, own_step_since, own_start, completed, own_step, anchor,
+                                     pool_settled, warming, nobody_arrived, own_gain, tolerance, target, growth)
+                $(online_statements(POOL_TAKE)...)
+            end
+            for c in 1:C
+                if done[c]
+                    new_R = online_column(PR, c)
+                    R[:, c] = new_R
+                    new_F = PF[c]
+                    F[c] = new_F
+                    new_G = online_column(PG, c)
+                    G[:, c] = new_G
+                    if was_warming[c] > 0.5
+                        n_divergent = n_divergent + ifelse(Pdiv[c], 1, 0)
+                    else
+                        kept_count = kept_count + 1
+                        $(online_statements(KEPT_DRAW)...)
+                        kept_X[:, kept_count] = new_kept_X
+                        kept_F[kept_count] = new_kept_F
+                        kept_G[:, kept_count] = new_kept_G
+                        kept_chain[kept_count] = c
+                        kept_round[kept_count] = now_round
+                        new_kept_acc = Pacc[c]
+                        kept_acc[kept_count] = new_kept_acc
+                        new_kept_steps = Pn[c]
+                        kept_steps[kept_count] = new_kept_steps
+                        new_kept_div = Pdiv[c]
+                        kept_div[kept_count] = new_kept_div
+                        new_kept = kept[c] + 1
+                        kept[c] = new_kept
+                    end
+                end
+            end
+            for c in 1:C
+                if done[c]
+                    if was_warming[c] > 0.5
+                        new_step = 1.0 / sqrt(own_step[c])
+                        step[c] = new_step
+                    end
+                    begin!(c, next_round)
+                end
+            end
+            if (now_round % rounds_per_batch) == 0
+                barrier!(now_round)
                 yielded = true
-            else
-                rounds = lowest + 0
-                now_round = lowest + 0
-                next_round = now_round + 1
-                was_warming = online_copy(warming)
-                done = online_ends_at(start, Pn, now_round)
-                ended = online_ended(done, was_warming)
-                if online_any(ended)
-                    ended_mask = online_mask_float(ended)
-                    ended_acc = online_ended_acceptance(ended, Pacc)
-                    was_settled = pool_settled & true
-                    pooled = book_pooled(ended_mask, ended_acc, step, pool_count, metric_since, step_count, step_weight,
-                                         inverse_step, pool_log_step, step_lag, step_since, own_reports, own_steps,
-                                         own_metric_since, own_step_since, own_start, completed, own_step, anchor,
-                                         pool_settled, warming, nobody_arrived, own_gain, tolerance, target, growth)
-                    $(online_statements(POOL_TAKE)...)
-                end
-                for c in 1:C
-                    if done[c]
-                        new_R = online_column(PR, c)
-                        R[:, c] = new_R
-                        new_F = PF[c]
-                        F[c] = new_F
-                        new_G = online_column(PG, c)
-                        G[:, c] = new_G
-                        if was_warming[c] > 0.5
-                            n_divergent = n_divergent + ifelse(Pdiv[c], 1, 0)
-                        else
-                            kept_count = kept_count + 1
-                            $(online_statements(KEPT_DRAW)...)
-                            kept_X[:, kept_count] = new_kept_X
-                            kept_F[kept_count] = new_kept_F
-                            kept_G[:, kept_count] = new_kept_G
-                            kept_chain[kept_count] = c
-                            kept_round[kept_count] = now_round
-                            new_kept_acc = Pacc[c]
-                            kept_acc[kept_count] = new_kept_acc
-                            new_kept_steps = Pn[c]
-                            kept_steps[kept_count] = new_kept_steps
-                            new_kept_div = Pdiv[c]
-                            kept_div[kept_count] = new_kept_div
-                            new_kept = kept[c] + 1
-                            kept[c] = new_kept
-                        end
-                    end
-                end
-                for c in 1:C
-                    if done[c]
-                        if was_warming[c] > 0.5
-                            new_step = 1.0 / sqrt(own_step[c])
-                            step[c] = new_step
-                        end
-                        begin!(c, next_round)
-                    end
-                end
-                if (now_round % rounds_per_batch) == 0
-                    barrier!(now_round)
-                    yielded = true
-                end
             end
         end
         $(online_statements(KEPT_POST)...)
@@ -1314,16 +1474,27 @@ end
         # asked to stop before the stream has started: nothing is kept, `X` holds the chains' model positions and
         # `next_control` the chart learned so far
         if (phase < 3) & stop
+            if phase == 1
+                n_nuts = n_nuts + online_int_sum(Lsteps) + online_int_sum(Pn)
+            end
             phase = 4
             stopped = true
             status = 1
             next_control = online_copy(control)
         end
         if phase == 0
-            log_step = online_fill(length(seeds), log_first_step)
-            everyone = online_bools(length(seeds), true)
+            C = length(seeds)
+            log_step = online_fill(C, log_first_step)
+            everyone = online_bools(C, true)
             search!(everyone)
             phase = 1
+            first_round = 1
+            for c in 1:C
+                new_step = exp(log_step[c])
+                step[c] = new_step
+                begin!(c, first_round)
+            end
+            rounds = 0
         end
         if phase == 1
             learn!()
@@ -1354,13 +1525,14 @@ end
 # barrier's values. In learning (phase 1) one segment of each; in the stream (phase 3) the rounds to the end of the
 # batch (`GROUP_STREAM`). In any other phase it runs nothing: the coordinator's call before it moves the run on.
 @eval @kernel online_group_point($(GROUP_PARAMS...)) = begin
-    $(online_statements(STEP_PRELUDE)...)
     $ROUTINE_BEGIN
+    $ROUTINE_ADVANCE
+    $ROUTINE_LAND
     group!() = begin
         chains_checked = $(online_chains_checked(GROUP_PARAMS))
         $(online_statements(SEGMENT_HEAD)...)
         if phase == 1
-            $(online_statements(SEGMENT_INIT, SEGMENT_LOOP)...)
+            $(online_statements(LEARN_ROUNDS)...)
         end
         if phase == 3
             $(online_statements(GROUP_STREAM)...)
@@ -1377,9 +1549,9 @@ const ABSORB_KEPT = (:g_X, :g_G)
 online_absorbed(f::Symbol) = Symbol(:b_, f)
 const ABSORB_PARAMS = (:mine, :n_seg, :rounds_per_batch, ABSORB_FIELDS..., map(online_absorbed, ABSORB_FIELDS)...)
 online_absorb_part(f::Symbol) =
-    f in (:R, :G, :X, :GX, :PR, :PG) ? (:online_take_columns, :one) :
-    f in (:NX, :NGX) ? (:online_take_rows, :n) :
-    f === :NLP ? (:online_take_entries, :n) :
+    f in (:R, :G, :X, :GX, :PR, :PG) || f in TREE_COLUMNS ? (:online_take_columns, :one) :
+    f in (:LX, :LGX) ? (:online_take_rows, :ls) :
+    f === :LLP ? (:online_take_entries, :ls) :
     f in (:r_round, :r_acc, :r_step, :g_F, :g_round, :g_acc, :g_steps, :g_div) ? (:online_take_entries, :W) :
     (:online_take_entries, :one)
 
@@ -1387,7 +1559,7 @@ online_absorb_part(f::Symbol) =
     absorb!() = begin
         chains_checked = $(online_chains_checked(ABSORB_PARAMS))
         one = 1
-        n = n_seg + 0
+        ls = div(size(LX, 1), length(mine))
         W = rounds_per_batch + 0
         C = length(mine)
         for c in 1:C
@@ -1414,11 +1586,16 @@ end
 # look. Then the first searches (phase 0) or the stream's start (phase 2). A host calls `start` or `carried`, then
 # `coordinate`, then each group, `absorb` for each and `coordinate`, until `finished`.
 @eval @kernel online_coord_point($(COORD_PARAMS...)) = begin
-    $(online_statements(STEP_PRELUDE)...)
     $ROUTINE_SEARCH
 
     learn_barrier!() = begin
-        $(online_statements(SEGMENT_HEAD, LEARN_BARRIER)...)
+        $(online_statements(SEGMENT_HEAD)...)
+        next_batch = rounds + rounds_per_batch - rounds % rounds_per_batch
+        rounds = next_batch + 0
+        trace = online_nan_like(trace)
+        if online_int_sum(Lcount) >= n_seg * C
+            $(online_statements(LEARN_BARRIER)...)
+        end
     end
 
     $ROUTINE_BEGIN
@@ -1478,6 +1655,9 @@ end
         all_ran = online_all(ran)
         # asked to stop before the stream has started: as `step`
         if (phase < 3) & stop
+            if phase == 1
+                n_nuts = n_nuts + online_int_sum(Lsteps) + online_int_sum(Pn)
+            end
             phase = 4
             stopped = true
             status = 1
@@ -1510,6 +1690,13 @@ end
             everyone = online_bools(C, true)
             search!(everyone)
             phase = 1
+            first_round = 1
+            for c in 1:C
+                new_step = exp(log_step[c])
+                step[c] = new_step
+                begin!(c, first_round)
+            end
+            rounds = 0
         end
         if phase == 2
             stream_start!()

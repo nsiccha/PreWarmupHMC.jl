@@ -114,8 +114,8 @@ function segment_online_nuts end
 The warm-up that learns its chart (`ending = :evidence`) and its kept draws as resumable ReactiveKernelMethods
 entries over all chains: `start` (cold start from the chains' starting points to the first state), `carried` (carried
 start from warm positions, a previous chart vector `control` and per-chain `log_step`, validating and entering the
-stream directly or falling back to cold learning), and `step` (from a state to the next report point: a learning
-segment, then a batch of the stream). No number of transitions or draws is preset: learning ends on its evidence
+stream directly or falling back to cold learning), and `step` (from a state to the next report point: a batch of
+`settings.rounds_per_batch` rounds, in learning as in the stream). No number of transitions or draws is preset: learning ends on its evidence
 (`settings.cap` ends learning that the evidence has not ended; then `learned` stays false), and the stream ends once
 the smallest bulk ESS and the smallest tail ESS over every coordinate of the chains that count reach `settings.ess`
 and the largest rank-normalized R-hat is below `settings.rhat` both for those chains and for all chains with at
@@ -148,9 +148,9 @@ threads; keep `1` when chains or concurrent fits already use the threads.
 [`draws_chart`](@ref) prepares the refit. The diagonal option and [`frame_draws`](@ref) also prepare the map and its validity check. Both
 skip sampler setup. You can then sample with the same entries. A start needs the model density. The first step,
 first use of `entries.groups` with `groups = true` or explicit read of `entries.bindings` builds the complete set,
-including the NUTS segment (`nuts`, by default `segment_online_nuts(t; max_depth, family)`), step-size search
-and bookkeeping. Their preparation time and any compilation errors occur then. A supplied segment's control
-length is checked at construction.
+including the NUTS (`nuts`, by default `segment_online_nuts(t; max_depth, family)`, which the entries advance one
+leapfrog step a call), step-size search and bookkeeping. Their preparation time and any compilation errors occur
+then. A supplied NUTS's control length is checked at construction, and its stopping rule must be `:dynamichmc`.
 
 Supplied bindings are used as given. Pass [`online_closed_bindings`](@ref) for the same `family` or a closed
 `model` record from [`online_rkppl_model`](@ref) to bind kernels throughout. These entries emit to C++
@@ -181,8 +181,8 @@ With `groups = true` the result also holds, in `groups`, three entries that run 
 [`online_group`](@ref) steps any subset of the chains from one barrier to the next, [`online_absorb`](@ref) copies a
 group's chains into the coordinator's record, and [`online_coordinate`](@ref) does the work at a barrier. Every grouping
 gives the draws `step` gives, bit for bit. The entries are `groups.group`, `groups.absorb` and `groups.coordinate`,
-emitted as `step` is (`cpp_source(entries.groups.group; bindings = (; bindings.variates, bindings.segment_model,
-bindings.segment_frame, bindings.model_rows))`, `cpp_source(entries.groups.absorb)`,
+emitted as `step` is (`cpp_source(entries.groups.group; bindings = (; bindings.variates, bindings.advance_model,
+bindings.advance_frame, bindings.model_rows, bindings.frame_rows, bindings.sits))`, `cpp_source(entries.groups.absorb)`,
 `cpp_source(entries.groups.coordinate; bindings)`). A group's entry holds only its chains' state, the barrier's few
 values and its buffers for the barrier; the window and the store stay with the coordinator.
 
@@ -211,10 +211,12 @@ The chain count of a call is the columns of `X0` for `start` and `carried`, of t
 function online_entries end
 
 """
-    online_start(entries, X0; data = entries.start_inputs.data) -> state
+    online_start(entries, X0; metric = nothing, data = entries.start_inputs.data) -> state
 
 The cold start entry of [`online_entries`](@ref): from the chains' starting points (columns of `X0`) under runtime
 `data` to the first state (`phase = 0`), with the reports empty: the whole record the step entry takes.
+Pass `metric = stage.metric` after [`prewarmup`](@ref). Use the same `metric_rank` in both stages.
+Without a supplied estimate, the initial metric uses the finite starts and their model gradients.
 """
 function online_start end
 
@@ -233,7 +235,7 @@ Pass the whole [`draws_chart`](@ref) fit to keep its fixed diagonal. The fitting
 Use the same model layout, family, runtime data and chain count. In an emitted host pass the fit's `inverse_mass`
 and `metric_valid` as `saved_mass` and `saved_valid`. With a bare control or chart the inverse mass is all ones.
 The state reports the chart frame's `inverse_mass` and how many valid coordinates it accepted (`metric_applied`).
-A cold fallback discards the correction and uses `uncharted_var` in model coordinates.
+A cold fallback discards the correction and fits its metric from the starts, as [`online_start`](@ref) does.
 
 Validates finite model states at `X0`, the family's `sits` on `X0` (`control[1] != 0`, finite entries, the family's
 own conditions such as a positive diagonal of `L`, and the round trip), and finite mapped frame states `(R, F, G)` via
@@ -421,28 +423,49 @@ function daily_result end
     online_step(entries, seeds, state; stop = false, data = entries.inputs.data, carried = nothing) -> (state, reports)
 
 The step entry of [`online_entries`](@ref): from `state` to the next report point, with one seed per chain and runtime
-`data`. `reports` holds `finished`, `progress`, `learning`, the learning segment's `trace` row, the kept draws
+`data`. `reports` holds `finished`, `progress`, `learning`, the `trace` row of the learning segment that ended in the
+call (NaN when none did), the kept draws
 completed in the call and the call's look (`look_row`). `state` may carry reports (from [`online_start`](@ref),
 [`carried_start`](@ref), or a call's merged in); without them the step takes empty ones.
 
-During learning, a candidate chart is fit without the newest segment and compared with the current chart on that
-segment. Changes in shared positions or gradients reset the plateau clock, with uncertainty estimated across
+Learning runs in rounds, as the stream does, so no chain waits for another. A round is one leapfrog step of every
+chain; each chain runs its transitions one after another, and a trajectory still running at the end of a batch goes
+on in the next. A learning segment ends with the first batch in which the chains have together ended
+`settings.segment` transitions a chain since the last one; each chain's newest `2 settings.segment` of those are
+its rows, and its acceptance over the segment sets its step size (a chain that ended none keeps its own). The chart
+and the metric are refitted at the end of a segment once the transitions have grown by the share
+`settings.refit_growth` since the last refit; a segment without a refit scores the current chart on its rows. The
+refit takes a chart if the chains' current points sit in it. A trajectory still running then finishes in the chart,
+metric and step size it started with; its draw then moves into the current chart, and if it does not sit there the
+chain stays at its point, as if the transition had been rejected. When learning ends, the stream starts every chain
+afresh.
+
+During learning, a candidate chart is fit without the newest segment's transitions and compared with the current
+chart on them. Changes in shared positions or gradients reset the plateau clock, with uncertainty estimated across
 independently seeded chains and spread changes compared as log ratios. At least two contributing chains are
 needed for this check when there are shared coordinates. This learning diagnostic does not replace the retained
 stream's convergence checks. Once that stream starts, its chart stays fixed.
 
-Until the first chart, the chains run NUTS in the model's own coordinates with a diagonal metric
-(`state.uncharted_var`, centred at `state.uncharted_centre`): per coordinate Batch-and-Match's variance
-`sqrt(var(x) / var(g))` of the positions and model gradients, fitted at the start from the chains' starting points
-with finite log density, position and gradient. Until the full chart has enough training rows, each learning
-barrier with at least two usable rows refits the metric from the weighted window and searches each chain's
-step size again. `state.uncharted_rows` records how many rows the last diagonal fit used.
+NUTS and the step-size search use the same metric. Its inverse is
+`sqrt(D) * (I + U * (S - I) * U') * sqrt(D)`, where `D` and `S` are diagonal matrices with entries
+`state.inverse_mass` and `state.metric_variances`. The columns of `state.metric_directions` form `U`.
+Inactive columns are zero with variance one. The default `settings.metric_rank = 8` allows up to eight
+directions. Use zero for diagonal adaptation.
+
+At each refit, and at every segment's end until the window holds enough rows for a chart, the sampler fits a
+diagonal and directions to earlier bulk rows.
+The diagonal estimates `sd(x) / sd(g)` from positions and gradients in the active frame. The sampler
+compares the current metric, identity, the new diagonal and the new diagonal with directions on the
+newest bulk rows. Ties keep the current metric. A change of chart resets the comparison to identity
+in the new coordinates. Every change of frame or metric triggers a new step-size search. The metric
+stays fixed throughout the sampling stream.
+
+The first chart still competes with the separate diagonal benchmark `state.uncharted_var`, centred
+at `state.uncharted_centre`. The field `state.uncharted_rows` counts the rows used to fit this benchmark.
 The full chart needs 32 training rows for [`EffectChartFamily`](@ref) or `2 (1 + F + K)` for
 [`FewChartFamily`](@ref), with K directions per level and F the most feature slots any cell can read.
 On small samples a ridge shrinks the slopes on shared values, and the shared Gaussian fit shrinks its input covariances toward their diagonals. The chart
-replaces the metric only if its loss on the newest segment is no larger. The winner's loss informs learning.
-Search and NUTS both use `state.uncharted_var` while `state.control[1] == 0`. In a chart they use
-`state.inverse_mass`, all ones for a learned chart or the fixed diagonal for a scaled saved chart.
+is accepted only if its loss on the newest segment is no larger than the benchmark's. The winner's loss informs learning.
 
 The stream ends on its evidence: the chains that count (at least half the median number of kept draws, and 8) reach
 `settings.ess` in bulk and tail ESS with R-hat below `settings.rhat`, and every chain with at least 8 kept draws, counted
@@ -495,8 +518,8 @@ function online_step end
     online_group(E, seeds, record, mine; data = E.inputs.data) -> part
 
 One group's step, for entries built with `online_entries(...; groups = true)`: the chains `mine` (a `Bool` mask over
-the chains) from the last barrier to the next, from their state in `record` and the last barrier's values there. In
-learning it runs one segment of each chain; in the stream, the rounds to the end of the batch. It returns the group's
+the chains) from the last barrier to the next, from their state in `record` and the last barrier's values there: the
+rounds to the end of the batch, in learning as in the stream. It returns the group's
 chains' state and what the barrier needs; pass it to [`online_absorb`](@ref) with the same `mine`. Groups read nothing
 of each other, so they can run at once (threads, workers, devices), each from the same `record`.
 """
@@ -537,11 +560,10 @@ draws [`online_step`](@ref) gives, bit for bit.
 `stop`, `data` and `carried` are as for `online_step`. A `stop` after the groups have run keeps their stretch. The
 `reports` are `online_step`'s; `reports.kept_*` holds the draws kept since the last barrier.
 
-Two kinds of single-chain work run in the coordinator, one chain after another:
-
-- the step-size searches, which cover every chain at the start and, after each learning segment, the chains not yet
-  in the bulk. A search costs a few gradients, against a segment's hundreds.
-- the first trajectory of each chain's stream and the one after its warm-up ends: two trajectories a chain per run.
+The coordinator evaluates gradients only in the step-size searches, one chain after another. They cover every chain
+at the start and, after each learning segment, the chains not yet in the bulk (every chain where the chart or the
+metric changed). A search costs a few gradients, against the hundreds of the segment's transitions. Every leapfrog
+step of a trajectory runs in the groups: the coordinator only starts it.
 """
 function online_coordinate end
 
@@ -574,7 +596,7 @@ function online_entry_inputs end
 Build a closed runtime-data model record directly from a `ReactiveKernelsPPL` `(built, plan)` pair
 and cell specification `cells` (as [`Target`](@ref)'s, including `coupled`, `centre_features` and `centre_candidates`), suitable for
 [`online_closed_bindings`](@ref) and [`online_entries`](@ref). `coupled` says, per effect, whether its cell is coupled;
-it picks the entries' default chart family ([`default_family`](@ref)).
+it picks the entries' default chart family ([`default_family`](@ref)). A model without effects takes `cells = (;)` (or `nothing`).
 
 The record holds `density`, `prior`, `pullback`, their row bindings `prior_rows` and `pullback_rows`, and the
 nonlinear-centre bindings `features`, `feature_pullback`, `feature_rows`, `feature_pullback_rows`, with
@@ -701,7 +723,7 @@ function online_dual end
 
 """
     prewarmup(t::Target, pool; chains = 16, seeds = 1:chains, seconds = 600, max_steps = 1000, states = 4096,
-              rounds = 64, data = NamedTuple(), entries = nothing) -> NamedTuple
+              rounds = 64, data = NamedTuple(), entries = nothing, metric_rank = 8) -> NamedTuple
 
 The first stage (ext/first_stage.jl, ext/first_stage_entries.jl; needs
 ReactiveKernelMethods) from the points `pool` (coordinates × points, e.g. draws from the model's prior). `chains`
@@ -720,7 +742,13 @@ the model evaluations, each with its gradient) and `gradients_by_lane`, `new_sta
 below the level), `below` (every lane handed on below the level: the stage ended it there, its log density is not finite, or it is
 still running and has not reached the level since it (re)started; a host may replace such starts), `level` and
 `optimizer_level`, `timed`, `status` (0, or 1 if a buffer outgrew its capacity), `calls`,
-`seconds`, the entries' last `state` and the `entries`.
+`seconds`, the entries' last `state`, the `entries` and a first estimate of the `metric`.
+
+The metric uses one endpoint and its saved gradient from each finite lane that completed the two-sided
+draw stop. A lane can finish on either side of the level. The estimate excludes optimizer iterates and
+unfinished lanes. It contains the fitted `centre`, diagonal `inverse_mass`, up to `metric_rank` scaled
+`directions` with their `variances`, and the number of contributing `rows`. Set `metric_rank = 0` for a
+diagonal alone. Fewer than two rows give the unit metric. No additional target evaluation is needed.
 """
 function prewarmup end
 
@@ -731,7 +759,7 @@ function prewarmup end
 
 [`prewarmup`](@ref) with `settings.chains` chains, then [`online_warmup`](@ref) (with `nuts`, `rng` and `settings`) from
 its end points. `stage` is the first stage's result, `warmup` the warm-up's. `kwargs` go to `prewarmup` (`data`
-among them).
+among them). `online_warmup` runs with the unit metric, so `stage.metric` is returned but not used.
 """
 function prewarmup_warmup end
 
