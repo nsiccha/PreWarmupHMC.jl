@@ -270,8 +270,8 @@ or when the run stops.
 
 The route counts the warm-up in lockstep (`lockstep_gradient_calls`, with `chains` gradients a round).
 WarmupHMC's `gradient_calls`, which counts actual gradient requests, is `nothing`. `min_completed` sets how many
-chains must count. The route takes `settings`, `family` and `first_stage`. WarmupHMC's own keywords that the
-route cannot honour, such as `n_draws` or `checkpoint_dir`, are refused by name.
+chains must count. The route takes `settings`, `family` and `first_stage`, and WarmupHMC's checkpoint keywords
+(below). WarmupHMC's own keywords that the route cannot honour, such as `n_draws` or `callback`, are refused by name.
 
 ### What kept the chains running?
 
@@ -290,6 +290,37 @@ This accepts weaker agreement than the default 1.01. Keep the inference criteria
 time, pass a `stop_requested` predicate. The sampler polls it before each online step after setup. If stopped
 before meeting the evidence, it throws `WarmupHMC.CompletionQuorumError`. Inspect `err.outcome.completion.checks`
 for diagnostics. Before the first check all counts are zero. Any partial draws belong to an incomplete run.
+
+### Resuming a stopped run (0.1.47)
+
+Pass `checkpoint_dir` to keep a stopped or killed run, and `resume = true` to continue it:
+
+```julia
+deadline = time() + 5400
+try
+    WarmupHMC.completion_warmup_mcmc(rngs, target; adaptation = :chart, init = x0, checkpoint_dir = dir,
+                                     checkpoint_interval = 600, stop_requested = () -> time() >= deadline)
+catch err
+    err isa WarmupHMC.CompletionQuorumError && err.outcome.completion.stop_reason === :stopped || rethrow()
+end
+# later, in a new process: the same target, and the same `settings` and `family` if any were passed
+(; results, completion) = WarmupHMC.completion_warmup_mcmc(rngs, target; adaptation = :chart,
+                                                            checkpoint_dir = dir, resume = true)
+```
+
+The sampler saves `dir/cp_latest.jls` after the chains start, when learning ends, before the call that honours
+`stop_requested`, every `checkpoint_interval` seconds if given, and when the run ends. Each save replaces the file
+in one rename. A resume reads no RNG and runs no first stage. Its draws, checks and gradient counts are those of
+one call that was never stopped, because every chain's variates are counted from its seed. After a kill, the work
+since the last save is done again, with the same result. The resume refuses a different number of chains, a target
+with other coordinates or cells or another log density at a saved point, and other `settings` or `family`. The
+resume applies its own `min_completed`, `warn_divergent_fraction`, `stop_requested` and `checkpoint_interval`. A
+finished run's save returns its outcome again.
+
+As with WarmupHMC, a directory that holds checkpoints needs `resume = true` or `overwrite = true` (the latter
+deletes them once the fresh run has started). `completion.checkpoint` reports the directory, whether the call
+resumed, its number of saves and the seconds the run took before it resumed. A save holds every kept draw, so it
+grows with the run. Choose the interval with that write in mind.
 
 ### Starting from saved draws
 

@@ -42,7 +42,7 @@
 # The state the entries carry, in the order `start` and `carried` return it and `step` takes it.
 const ONLINE_STATE = (:phase, :R, :F, :G, :X, :LP, :GX, :log_step, :next_t, :control, :next_control, :uncharted_centre,
     :uncharted_var, :uncharted_rows, :inverse_mass, :metric_directions, :metric_variances, :WX, :WGX, :WS,
-    :WLP, :WC, :wnext, :wfilled, :lp_now, :learning_reference, :refit_at, :in_since, :ring, :losses, :mark, :since, :last_move, :learned, :transitions, :segments,
+    :WLP, :WC, :wnext, :wfilled, :lp_now, :learning_reference, :refit_at, :in_since, :ring, :losses, :mark, :since, :last_move, :held, :held_since, :learned, :transitions, :segments,
     :LX, :LGX, :LLP, :Lcount, :Lacc, :Lsteps, :Ldiv, :learned_at, :n_nuts, :n_first_step, :n_model_evaluations, :n_divergent, :n_kept_divergent, :n_kept_nuts, :step, :pool_count,
     :metric_since, :step_count, :step_weight, :inverse_step, :pool_log_step, :step_lag, :step_since, :own_reports,
     :own_steps, :own_metric_since, :own_step_since, :own_start, :completed, :own_step, :anchor, :pool_settled,
@@ -138,6 +138,8 @@ end
     mark = 0.0
     since = -1.0
     last_move = -1.0
+    held = 0.0
+    held_since = 0.0
     learned = false
     transitions = 0
     segments = 0
@@ -218,7 +220,7 @@ end
     $(TREE_INIT.args...)
     return phase, R, F, G, X, LP, GX, log_step, next_t, control, next_control, uncharted_centre, uncharted_var,
            uncharted_rows, inverse_mass, metric_directions, metric_variances, WX, WGX, WS, WLP, WC, wnext, wfilled,
-           lp_now, learning_reference, refit_at, in_since, ring, losses, mark, since, last_move, learned, transitions, segments, LX, LGX, LLP,
+           lp_now, learning_reference, refit_at, in_since, ring, losses, mark, since, last_move, held, held_since, learned, transitions, segments, LX, LGX, LLP,
            Lcount, Lacc, Lsteps, Ldiv, learned_at, n_nuts, n_first_step,
            n_model_evaluations, n_divergent, n_kept_divergent, n_kept_nuts, step, pool_count, metric_since, step_count, step_weight,
            inverse_step, pool_log_step, step_lag, step_since, own_reports, own_steps, own_metric_since, own_step_since,
@@ -327,6 +329,8 @@ end
     mark = 0.0
     since = -1.0
     last_move = -1.0
+    held = 0.0
+    held_since = 0.0
     transitions = 0
     segments = 0
     LX = online_nan_matrix(dim, learn_slots * C)
@@ -404,7 +408,7 @@ end
     $(TREE_INIT.args...)
     return phase, R, F, G, X, LP, GX, log_step, next_t, control, next_control, uncharted_centre, uncharted_var,
            uncharted_rows, inverse_mass, metric_directions, metric_variances, WX, WGX, WS, WLP, WC, wnext, wfilled,
-           lp_now, learning_reference, refit_at, in_since, ring, losses, mark, since, last_move, learned, transitions, segments, LX, LGX, LLP,
+           lp_now, learning_reference, refit_at, in_since, ring, losses, mark, since, last_move, held, held_since, learned, transitions, segments, LX, LGX, LLP,
            Lcount, Lacc, Lsteps, Ldiv, learned_at, n_nuts, n_first_step,
            n_model_evaluations, n_divergent, n_kept_divergent, n_kept_nuts, step, pool_count, metric_since, step_count, step_weight,
            inverse_step, pool_log_step, step_lag, step_since, own_reports, own_steps, own_metric_since, own_step_since,
@@ -767,7 +771,10 @@ const LEARN_BARRIER = quote
     learn_edge = online_learn_edge(lp_now, band, bulk_band, learn_bulk)
     use = online_use(pushed[7], NLP, learn_edge)
     evidence = true
-    book = book_segment(lp_now, acceptance, log_step, WS, WLP, t_now, in_since, evidence, keep, forget, band,
+    # rows from before a majority was in the bulk are dropped, so the segment reads `in_since` only as a majority's
+    was_most = 2.0 * held > 1.0 * C
+    most_since = ifelse(was_most, in_since, -1.0)
+    book = book_segment(lp_now, acceptance, log_step, WS, WLP, t_now, most_since, evidence, keep, forget, band,
                         bulk_band, target, gain, floor_log_step, learn_bulk)
     arrived = online_copy(book[2])
     inside = online_copy(book[3])
@@ -916,16 +923,19 @@ const LEARN_BARRIER = quote
         losses = 0.0
         mark = scored ? loss_now + 0.0 : 0.0
     end
-    ending = book_end(t_now, most, scored & stable_test, loss_now, in_since, ring, losses, mark, since, last_move, flat,
-                      flat_tol)
+    n_inside = online_count(inside)
+    n_in = 1.0 * n_inside
+    ending = book_end(t_now, most, was_most, n_in, scored & stable_test, loss_now, in_since, ring, losses, mark, since,
+                      last_move, held, held_since, flat, flat_tol)
     in_since = ending[1] + 0.0
     ring = online_copy(ending[2])
     losses = ending[3] + 0.0
     mark = ending[4] + 0.0
     since = ending[5] + 0.0
+    held_since = ending[7] + 0.0
+    held = n_in + 0.0
     # no chain left outside the bulk, until learning has waited for it as long again as the evidence took: the stream's
     # chart no longer changes, and such a chain may never reach it
-    n_inside = online_count(inside)
     learned = ending[6] & stable_test & !shifted & scored &
               ((n_inside >= C) | online_outwaited(t_now, in_since, last_move, since))
     trace = online_trace_end(row, scored, new_effect, new_population, searched, first_in, in_since, losses, mark,

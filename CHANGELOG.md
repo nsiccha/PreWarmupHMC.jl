@@ -1,5 +1,58 @@
 # Changelog
 
+## 0.1.47
+
+- **A chart-route run can be resumed.** `WarmupHMC.completion_warmup_mcmc(rngs, target; adaptation = :chart, ...)`
+  now takes `checkpoint_dir`, `resume`, `overwrite` and `checkpoint_interval`, as WarmupHMC's own samplers do. It
+  used to refuse them, so a run that `stop_requested` ended, or a process that was killed, lost all its work and the
+  next call started again from the first stage.
+  - With `checkpoint_dir` the route saves `checkpoint_dir/cp_latest.jls`, replaced whole in one rename: after the
+    chains start, when learning ends, before the call that honours `stop_requested`, every `checkpoint_interval`
+    seconds if given, and when the run ends. A save holds the entries' state, every chain's kept draws, the checks,
+    the seeds, the first stage's numbers or the fit from `draws`, and the run's target, `settings` and `family`.
+  - `resume = true` continues from the save and reads no RNG. The variates are counter-based, so the resumed run
+    returns exactly what one call that was never stopped returns: the same draws, checks, cut and gradient counts.
+    `init`, `draws` and `first_stage` are not used on resume. `settings` and `family` are the run's own: leave them out,
+    or pass the same ones. A different number of chains, different coordinates or cells, or a target with a different
+    log density at a saved probe point is refused. A finished run's save returns its outcome again without a step.
+  - The directory rules are WarmupHMC's. A directory that holds checkpoints needs `resume = true` or `overwrite = true`.
+    `resume = true` needs a save. The two flags cannot be combined. `overwrite = true` deletes the directory's
+    `cp_*.jls` files once the fresh run has started.
+  - `completion.checkpoint` gives the directory, whether the call resumed, how many saves it wrote, and the seconds
+    the run took before the save it resumed from. Without `checkpoint_dir` it is `nothing`. A resumed run's
+    `elapsed_seconds` includes those seconds. Without `checkpoint_dir` nothing is saved and every run is unchanged.
+  - A save holds every kept draw, so its size grows with the run. Choose `checkpoint_interval` with its write time in
+    mind.
+- PreWarmupHMC now depends on the `Serialization` standard library. Run `Pkg.resolve()` in an environment that
+  develops this package by path.
+
+## 0.1.46
+
+- **ReactiveKernelsPPL 0.2 is supported** beside the 0.1 line, whose floor stays 0.1.406. The package can now be
+  installed together with BayesianRegressionModels 0.3.46 and later, which need ReactiveKernelsPPL 0.2. No code changed.
+- **Before you move a model to ReactiveKernelsPPL 0.2, check that it observes its responses.** Since 0.2.20 a parameter
+  that no observation reads is not a coordinate of the model. `model(; x, y)` gives `y` a value but does not observe it;
+  `model(; x) | (; y)` observes it. If a cell's effects are no longer coordinates, `Target` and `online_rkppl_model`
+  refuse the cell with `unknown density site`. ReactiveKernelsPPL's changelog lists its other breaking changes.
+
+## 0.1.45
+
+- **Learning no longer runs to the cap when half or more of the chains never reach the bulk.** The evidence that ends
+  learning only counted once more than half of the chains were in the bulk. With two of four chains stuck far below, it
+  never started: one fit learned for all 4,000 transitions. Fewer chains, but at least two, now start it too, once their
+  number has not changed for as long again as it took to form. The bounded wait for the others (`outwaited`) follows as
+  before. A chain still outside is left to the stream, which counts it only once it has arrived.
+  - A majority that forms later forgets what fewer chains had gathered, so a warm-up that reaches one before a minority
+    has ended learning runs exactly as before.
+  - One chain alone never ends learning: the test for moves compares chains in pairs.
+  - The end still waits for the chains outside 4 times as long as the last mark took (`outwaited`), and a loss
+    watched on fewer chains is noisier. So learning can still reach the cap: on a toy with two of four chains stuck,
+    the resumable entries count the evidence from transition 104 but had not ended at a cap of 8,000. In
+    OutbreakNow's EpiNow2 fit (national seed 3) it now ends at transition 1,398 instead of 4,000.
+- **Regenerate emitted entries and start a new state:** the state adds `held` and `held_since` (how many chains were in
+  the bulk after the last segment, and since which transition). `online_end` and `online_ending` take the number of
+  chains in the bulk (`n_in`) after `most`.
+
 ## 0.1.44
 
 - **A coupled cell's automatic centre candidates leave out model values that are neither a number nor a

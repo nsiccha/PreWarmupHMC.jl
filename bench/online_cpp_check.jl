@@ -346,7 +346,8 @@ function online_cpp_check(; seed = 1, J = 5, rows = 40, chains = 6, window = 30)
     ending_cases = map(1:16) do k
         losses = Float64(rand(rng, (0, 3, 8, 12, 20)))
         since = rand(rng) < 0.3 ? -1.0 : 5.0 * rand(rng, 1:10)
-        (; transitions = 100.0, most = k % 4 != 0, taken = k % 3 != 0, loss = k % 7 == 0 ? NaN : rand(rng),
+        (; transitions = 100.0, most = k % 4 != 0, was_most = k % 5 != 0, n_in = Float64(rand(rng, 0:4)),
+         held = Float64(rand(rng, 0:4)), held_since = rand(rng, (10.0, 50.0, 95.0)), taken = k % 3 != 0, loss = k % 7 == 0 ? NaN : rand(rng),
          in_since = rand(rng, (-1.0, 5.0, 40.0)), ring = rand(rng, F), losses, mark = rand(rng), since,
          last_move = rand(rng, (-1.0, 45.0)), flat_segments = Float64(F), flat_tol = settings.flat_tol)
     end
@@ -402,6 +403,7 @@ function online_cpp_check(; seed = 1, J = 5, rows = 40, chains = 6, window = 30)
         edge = PreWarmupHMC.arrival_edge(c.lp_now, d)
         E = PreWarmupHMC.OnlineEnd()
         E.in_since = c.in_since >= 0 ? Int(c.in_since) : nothing
+        E.most = E.in_since !== nothing
         inside, most = PreWarmupHMC.in_bulk(c.lp_now, d, settings.bulk)
         learn_from = c.evidence ? PreWarmupHMC.learn_from(E, Int(c.now), most) : 0
         (; edge, arrived = c.lp_now .>= edge, inside, most, learn_from,

@@ -513,7 +513,8 @@ Neither fraction is a share of a preset warm-up length; there is none, and no re
   (NaN unless the counted chains had met the evidence at that look), then rule B's largest z (NaN unless carried
   draws count and the fresh ESS had met their shortfall at that look).
 - `learning`: how close learning is to ending if the chart improves no further ([`online_end`](@ref)'s rule as a
-  fraction), in [0, 1]. It is 0 until more than half of the chains are in the bulk, then the smaller of the losses
+  fraction), in [0, 1]. It is 0 until more than half of the chains are in the bulk, or fewer, but at least two, have
+  been there for as long again as it took their number to form; then the smaller of the losses
   watched over the `2 flat_segments` the rule needs and the transitions since then over twice those to the last mark.
   It falls back to 1/2 when the mark moves (the chart improved) and to 0 when the chains leave the bulk. It is 1 once
   learning has ended; `state.learned` says whether by the evidence (true) or at `settings.cap` (false).
@@ -705,15 +706,16 @@ with transition numbers `S` and log densities `LP` after `now` transitions ([`on
 chain's log step size for a fresh search ([`gain_step`](@ref)). The caller applies the chart update to chains
 between searches after a charted segment. With `evidence` (learning ends on its evidence), once more than half
 of the chains are in the bulk the rows from before that get no weight ([`learn_from`](@ref); `in_since` as
-[`OnlineEnd`](@ref) holds it before the segment).
+[`OnlineEnd`](@ref) holds it before the segment if more than half were in the bulk then, else `nothing`).
 """
 function online_segment end
 
 """
-    online_ending(methods, E, transitions, most, loss) -> (; in_since, ring, losses, mark, since, learned)
+    online_ending(methods, E, transitions, most, n_in, loss)
+        -> (; in_since, ring, losses, mark, since, learned, held_since)
 
 [`online_end`](@ref) as a method: the evidence `E` after a segment, without changing `E`. `ring` holds the last
-`flat_segments` losses watched, `losses` how many were watched since more than half of the chains were in the bulk.
+`flat_segments` losses watched, `losses` how many were watched since the evidence started to count (`in_since`).
 """
 function online_ending end
 

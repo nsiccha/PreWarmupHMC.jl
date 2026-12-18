@@ -3,8 +3,9 @@
 # per chain; then dual averaging of the step size with the chart frozen, then the kept draws.
 #
 # Learning has no fixed length: the chart is learned until it has stopped improving ([`online_end`](@ref)). Its clock
-# starts once more than half of the chains are in the posterior's bulk, and the loss it watches is on the new draws of
-# those chains ([`in_bulk`](@ref)); earlier versions waited for every chain to arrive. Then one stream of batched-nuts'
+# starts once more than half of the chains are in the posterior's bulk, or a smaller number of at least two has held for
+# as long again as it took to form, and the loss it watches is on the new draws of those chains ([`in_bulk`](@ref));
+# earlier versions waited for every chain to arrive. Then one stream of batched-nuts'
 # warm-up without a budget ends warm-up chain by chain and yields the kept draws ([`pooled_stream!`](@ref)).
 # `ending = :count` keeps the earlier rule, to reproduce stored runs.
 #
@@ -25,7 +26,7 @@ The settings of the warm-up, with their defaults. The chart is learned in segmen
   shared positions and gradients are stable across chains, and every chain is in the bulk: within `bulk * sqrt(d / 2)`
   of the upper quartile of the chains' log densities ([`in_bulk`](@ref)), or learning has waited for the others as
   long again as the evidence took ([`outwaited`](@ref)). The clock starts once more than half of the chains are in
-  the bulk;
+  the bulk, or once fewer, but at least two, have been there for as long again as it took their number to form;
 - then one stream of batched-nuts' warm-up without a budget, which settles one step size within a factor `tolerance`,
   ends warm-up chain by chain and yields the kept draws until the median chain has `draws` of them; the chains that
   count have at least half the median number, cut to the shortest of them ([`pooled_stream!`](@ref),
@@ -111,11 +112,12 @@ window_size(s::OnlineSettings) =
 """
     OnlineEnd(; flat_segments = 8, flat_tol = 0.1)
 
-The evidence that ends learning, updated once per segment by [`online_end`](@ref): the transition from which more than
-half of the chains have been in the bulk (`in_since`, `nothing` while no more than half are), the watched losses since
-(`recent`), the last mark (`mark`, `since`), and the transition at which the chains were last found to have moved
-(`last_move`, `nothing` while they have not: [`online_learning_shift`](@ref), whose caller then empties `recent` and sets
-the mark to the segment's loss).
+The evidence that ends learning, updated once per segment by [`online_end`](@ref): the transition from which it counts
+(`in_since`, `nothing` while too few chains are in the bulk), the watched losses since (`recent`), the last mark (`mark`,
+`since`), and the transition at which the chains were last found to have moved (`last_move`, `nothing` while they have
+not: [`online_learning_shift`](@ref), whose caller then empties `recent` and sets the mark to the segment's loss). `most`
+says whether more than half of the chains were in the bulk after the last segment, `held` how many were, and `held_since`
+from which transition that number has not changed.
 """
 mutable struct OnlineEnd
     flat_segments::Int
@@ -126,19 +128,25 @@ mutable struct OnlineEnd
     since::Union{Nothing,Int}
     learned::Bool
     last_move::Union{Nothing,Int}
+    most::Bool
+    held::Int
+    held_since::Int
 end
 OnlineEnd(; flat_segments = 8, flat_tol = 0.1) =
-    OnlineEnd(flat_segments, flat_tol, nothing, Float64[], nothing, nothing, false, nothing)
+    OnlineEnd(flat_segments, flat_tol, nothing, Float64[], nothing, nothing, false, nothing, false, 0, 0)
 
 """
-    online_end(E, transitions, most, loss) -> E
+    online_end(E, transitions, most, n_in, loss) -> E
 
-One segment's update of the evidence `E` ([`OnlineEnd`](@ref)): `most` whether more than half of the chains are in
-the bulk after the segment ([`in_bulk`](@ref)), `loss` the chart's worst loss over the coordinates on the new draws
-of the segment's chains in the bulk when a chart was taken in it (else `nothing`). The rule:
+One segment's update of the evidence `E` ([`OnlineEnd`](@ref)): `n_in` how many chains are in the bulk after the segment
+and `most` whether they are more than half ([`in_bulk`](@ref)), `loss` the chart's worst loss over the coordinates on
+the new draws of the segment's chains in the bulk when a chart was taken in it (else `nothing`). The rule:
 
-1. From the segment in which more than half of the chains are in the bulk (`in_since`), the loss is watched; if no
-   more than half are again, everything is forgotten.
+1. From the segment in which more than half of the chains are in the bulk (`in_since`), the loss is watched. Fewer, but
+   at least two (a move is judged by paired chains, [`online_learning_shift`](@ref)), start it too once their number has
+   not changed for as long again as it took to form: by then the others may never come. If neither holds any more,
+   everything is forgotten, and a majority that forms forgets what fewer chains had gathered and starts afresh. So a run
+   in which fewer never end learning runs as if they were not watched.
 2. The loss watched is the median of the last `flat_segments` losses. Whenever it falls more than `flat_tol` below its
    value at the last mark, the mark moves to now.
 3. Learning ends when at least `2 flat_segments` losses were seen and the time since the start has doubled since the
@@ -151,8 +159,20 @@ it has waited for it as long again as the evidence took ([`outwaited`](@ref)): t
 and a chain that has not reached the bulk by then may never reach it (on `pilots`, two chains left 70 log-density
 units below the others stayed there through 3.9 million gradients of the stream).
 """
-function online_end(E::OnlineEnd, transitions::Integer, most::Bool, loss)
-    E.in_since = most ? something(E.in_since, Int(transitions)) : nothing
+function online_end(E::OnlineEnd, transitions::Integer, most::Bool, n_in::Integer, loss)
+    if n_in != E.held
+        E.held, E.held_since = Int(n_in), Int(transitions)
+    end
+    watching = most || (n_in >= 2 && transitions >= 2 * E.held_since)
+    if most && !E.most                                                      # a majority has formed: it starts afresh
+        E.in_since = nothing
+        if E.last_move != transitions                                       # (after a move the caller already has)
+            empty!(E.recent)
+            E.mark = E.since = nothing
+        end
+    end
+    E.most = most
+    E.in_since = watching ? something(E.in_since, Int(transitions)) : nothing
     clean = loss !== nothing && E.in_since !== nothing && isfinite(loss)
     if E.in_since === nothing
         empty!(E.recent)
@@ -191,10 +211,11 @@ outwaited(E::OnlineEnd, transitions::Integer) =
 
 The first transition whose draws may still be learned from after this segment: once more than half of the chains are
 in the bulk, nothing from before that (the segment from which they have been, `E.in_since` before this segment's
-update, or this one); 0 while no more than half are.
+update, or this one); 0 while no more than half are. Evidence that fewer chains gather needs no such bound: it starts
+after twice the transitions at which their number formed, and `keep = 0.5` already leaves out what came before that.
 """
 learn_from(E::OnlineEnd, transitions::Integer, most::Bool) =
-    most ? something(E.in_since, Int(transitions)) : 0
+    most ? (E.most ? something(E.in_since, Int(transitions)) : Int(transitions)) : 0
 
 """
     in_bulk(lp, d, bulk = 10.0) -> (bulk mask, most)
@@ -727,7 +748,7 @@ function online_warmup(t::Target, x0::AbstractMatrix, nuts::OnlineTransition, rn
                 E.mark = loss
                 E.since = scored ? transitions : nothing
             end
-            online_end(E, transitions, most, tested ? loss : nothing)
+            online_end(E, transitions, most, count(inside), tested ? loss : nothing)
             # no chain left outside the bulk, until learning has waited for it as long again as the evidence took
             E.learned &= tested && !shifted && scored && (all(inside) || outwaited(E, transitions))
             capped = transitions >= s.cap

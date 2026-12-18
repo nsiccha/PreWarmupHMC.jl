@@ -1018,7 +1018,7 @@ version = "0.2.4"
 deps = ["ADTypes", "DifferentiationInterface", "Enzyme", "LineSearches", "LinearAlgebra", "PrecompileTools", "Preferences", "ReactiveKernels", "ReactiveKernelsPPL", "Statistics"]
 path = "../.."
 uuid = "43c545f7-d0b4-41fe-bd80-6887ff200c43"
-version = "0.1.40"
+version = "0.1.41"
 weakdeps = ["ReactiveKernelMethods", "Treebars", "WarmupHMC"]
 
     [deps.PreWarmupHMC.extensions]
@@ -1120,11 +1120,11 @@ version = "1.6.0"
 
 [[deps.ReactiveKernelMethods]]
 deps = ["LinearAlgebra", "LogDensityProblems", "LogExpFunctions", "MutatingFunctions", "PrecompileTools", "Random", "ReactiveKernels", "RuntimeGeneratedFunctions", "SpecialFunctions", "Treebars"]
-git-tree-sha1 = "fe279fca8e434703f2764d209f7227773adc1a9d"
-repo-rev = "a522ad4c06f34c2bde11250b12a6a4767e3ef445"
+git-tree-sha1 = "01ca1d0bc858168a4c6363ce122d6f17a44995f8"
+repo-rev = "407f78809eaf7585d2d93bbbfdd3b5f9042cc5d4"
 repo-url = "https://github.com/nsiccha/ReactiveKernelMethods.jl.git"
 uuid = "5337a054-8c84-4baa-b1c0-323172177eff"
-version = "0.1.71"
+version = "0.1.74"
 
     [deps.ReactiveKernelMethods.extensions]
     ReactiveKernelMethodsBRMExt = "BayesianRegressionModels"
@@ -1138,17 +1138,18 @@ version = "0.1.71"
 
 [[deps.ReactiveKernels]]
 deps = ["DiffRules", "DifferentiationInterface", "EnzymeCore", "InteractiveUtils", "InverseFunctions", "LinearAlgebra", "LogExpFunctions", "OutputSignatures", "PrecompileTools", "Preferences", "Profile", "Random", "Random123", "RuntimeGeneratedFunctions", "SHA", "SLEEFPirates", "Treebars"]
-git-tree-sha1 = "0a9d0f1e19d2e825e35cc3d1ebc43a37d1733da7"
-repo-rev = "2cf6302bb4800c982d55b77cbda565ad94fdaede"
+git-tree-sha1 = "f0bfdf6dc1c5fe94922c0b60fc293b09fb48a824"
+repo-rev = "74b6763eebd5591013512fffee7ff9f25d918789"
 repo-url = "https://github.com/nsiccha/ReactiveKernels.jl.git"
 uuid = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
-version = "0.1.681"
+version = "0.2.71"
 
     [deps.ReactiveKernels.extensions]
     ReactiveKernelsAbstractFFTsExt = "AbstractFFTs"
     ReactiveKernelsBDFExt = ["OrdinaryDiffEqBDF", "SciMLBase", "SciMLSensitivity"]
     ReactiveKernelsChainRulesCoreExt = "ChainRulesCore"
     ReactiveKernelsEnzymeExt = "Enzyme"
+    ReactiveKernelsFourierToolsExt = ["FourierTools", "AbstractFFTs"]
     ReactiveKernelsLowOrderRKExt = ["OrdinaryDiffEqLowOrderRK", "SciMLBase", "SciMLSensitivity"]
     ReactiveKernelsMutatingFunctionsExt = "MutatingFunctions"
     ReactiveKernelsSciMLODEExt = ["SciMLBase", "SciMLSensitivity"]
@@ -1161,6 +1162,7 @@ version = "0.1.681"
     ChainRulesCore = "d360d2e6-b24c-11e9-a2a3-2a2ae2dbcce4"
     Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
     Enzyme_jll = "7cc45869-7501-5eee-bdea-0790c847d4ef"
+    FourierTools = "b18b359b-aebc-45ac-a139-9c0ccbb2871e"
     MutatingFunctions = "8a4c2d94-4b3b-4f9e-be63-a3c0cd816e3a"
     OrdinaryDiffEqBDF = "6ad6398a-0878-4a85-9266-38940aa047c8"
     OrdinaryDiffEqLowOrderRK = "1344f307-1e59-4825-a18e-ace9aa3fa4c6"
@@ -1172,20 +1174,20 @@ version = "0.1.681"
 
 [[deps.ReactiveKernelsDistributionKernels]]
 deps = ["LinearAlgebra", "LogExpFunctions", "ReactiveKernels", "SpecialFunctions"]
-git-tree-sha1 = "679678e3c45ce5fc4962e88ecf5c8ce1d9335fa1"
-repo-rev = "2cf6302bb4800c982d55b77cbda565ad94fdaede"
+git-tree-sha1 = "1653e5a850ed7bb8b79def5813451b49922bb511"
+repo-rev = "74b6763eebd5591013512fffee7ff9f25d918789"
 repo-subdir = "packages/ReactiveKernelsDistributionKernels"
 repo-url = "https://github.com/nsiccha/ReactiveKernels.jl.git"
 uuid = "4b169cd9-fc12-43fd-ba39-43e54ed8db7a"
-version = "0.1.31"
+version = "0.1.38"
 
 [[deps.ReactiveKernelsPPL]]
-deps = ["Compat", "DataAPI", "LinearAlgebra", "LogExpFunctions", "MutatingFunctions", "PrecompileTools", "ReactiveKernels", "ReactiveKernelsDistributionKernels", "Serialization", "SparseArrays", "SpecialFunctions", "Statistics"]
-git-tree-sha1 = "fca1738971533253f95dcb6a60d348f3791a3487"
-repo-rev = "931f8a1b663ef8177a629f22a557dc673406c8a4"
+deps = ["Compat", "DataAPI", "LinearAlgebra", "LogExpFunctions", "MutatingFunctions", "PrecompileTools", "ReactiveKernels", "ReactiveKernelsDistributionKernels", "Serialization", "SparseArrays", "SpecialFunctions", "Statistics", "Treebars"]
+git-tree-sha1 = "3b75bba0a95f63b0ecb6db2968d7a5ca13dbd5fa"
+repo-rev = "5ea2d50016db1f11ed76e192f83426d3422bcb6c"
 repo-url = "https://github.com/nsiccha/ReactiveKernelsPPL.jl.git"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
-version = "0.1.406"
+version = "0.2.67"
 
     [deps.ReactiveKernelsPPL.extensions]
     ReactiveKernelsPPLCategoricalArraysExt = "CategoricalArrays"
@@ -1195,9 +1197,10 @@ version = "0.1.406"
     ReactiveKernelsPPLFilterExt = ["Distributions", "Random", "SequentialMonteCarlo"]
     ReactiveKernelsPPLGibbsExt = ["WarmupHMC", "LogDensityProblems", "Random"]
     ReactiveKernelsPPLLogDensityProblemsExt = "LogDensityProblems"
-    ReactiveKernelsPPLSMCExt = ["LogDensityProblems", "Random", "SequentialMonteCarlo", "WarmupHMC", "Treebars"]
+    ReactiveKernelsPPLOptimExt = "Optim"
+    ReactiveKernelsPPLSMCExt = ["LogDensityProblems", "Random", "SequentialMonteCarlo", "WarmupHMC"]
     ReactiveKernelsPPLSamplerConstructionExt = ["WarmupHMC", "Enzyme"]
-    ReactiveKernelsPPLWarmupHMCExt = ["WarmupHMC", "LogDensityProblems"]
+    ReactiveKernelsPPLWarmupHMCExt = ["WarmupHMC", "LogDensityProblems", "Random"]
     ReactiveKernelsPPLWrenExt = ["WrenCore", "WrenDists"]
 
     [deps.ReactiveKernelsPPL.weakdeps]
@@ -1207,9 +1210,9 @@ version = "0.1.406"
     Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
     EnzymeCore = "f151be2c-9106-41f4-ab19-57ee4f262869"
     LogDensityProblems = "6fdf6af0-433a-55f7-b3ed-c6c6e0b8df7c"
+    Optim = "429524aa-4258-5aef-a3af-852621145aeb"
     Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
     SequentialMonteCarlo = "8c675823-c5d5-50f8-acb2-29aff48dfc1d"
-    Treebars = "e1e568c4-3a56-40a4-95fa-9b9c6c16fccb"
     WarmupHMC = "60658175-6863-4866-a322-ab51a11c0cfe"
     WrenCore = "008b59e7-bbda-4991-901b-b08f5cfc584d"
     WrenDists = "2ad4af40-d7c9-42b2-92b0-e09d37d1e75a"
@@ -1726,11 +1729,11 @@ version = "0.1.17"
 
 [[deps.Treebars]]
 deps = ["Dates", "JSON", "OrderedCollections", "PrecompileTools"]
-git-tree-sha1 = "dc8fcb3ec130b6d90c196e4ec12bc6150f30af07"
-repo-rev = "36a242687ea8c7634c3d89431e7c5b2aba017191"
+git-tree-sha1 = "e59e54fc4ff6f8547b0c066e0f3a34e8ba026356"
+repo-rev = "120058163d25121aceab322424f2981ea3842ea9"
 repo-url = "https://github.com/nsiccha/Treebars.jl.git"
 uuid = "e1e568c4-3a56-40a4-95fa-9b9c6c16fccb"
-version = "0.1.14"
+version = "0.1.16"
 
     [deps.Treebars.extensions]
     HTMXObjectsExt = ["HTMXObjects", "HTTP"]
@@ -1762,11 +1765,11 @@ version = "0.21.74"
 
 [[deps.WarmupHMC]]
 deps = ["CRC32c", "Dates", "DifferentiationInterface", "Distributions", "DocStringExtensions", "DynamicHMC", "ElasticArrays", "FillArrays", "InverseFunctions", "JSON", "LinearAlgebra", "LogDensityProblems", "LogExpFunctions", "MCMCDiagnosticTools", "Mmap", "NearestNeighbors", "OnlineStatsBase", "OptimizationBase", "OptimizationOptimJL", "Pathfinder", "PrecompileTools", "Random", "RecipesBase", "ReparametrizableDistributions", "SciMLBase", "SciMLOperators", "Serialization", "SparseConnectivityTracer", "Statistics", "StatsBase", "TSVD", "Treebars"]
-git-tree-sha1 = "6a9f02e95ab550d3ad9aa6f3ecaa9e02ef4263fb"
-repo-rev = "a16925073b16d122ea6a26198b9f2dc0f92a6cb2"
+git-tree-sha1 = "c6a98373cccdadcd1da271cc127742849ea3a25c"
+repo-rev = "4688ada805d3d282df80e023e83fa60daf2cb568"
 repo-url = "https://github.com/nsiccha/WarmupHMC.jl.git"
 uuid = "60658175-6863-4866-a322-ab51a11c0cfe"
-version = "0.3.45"
+version = "0.3.47"
 weakdeps = ["Enzyme"]
 
     [deps.WarmupHMC.extensions]

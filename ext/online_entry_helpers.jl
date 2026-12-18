@@ -865,8 +865,8 @@ end
     out
 end
 
-# How close learning is to ending if the chart improves no further: `online_end`'s rule read as a fraction. 0 while no
-# more than half of the chains are in the bulk (`in_since` -1). Then the smaller of the losses watched over the
+# How close learning is to ending if the chart improves no further: `online_end`'s rule read as a fraction. 0 while too
+# few chains are in the bulk for the evidence to count (`in_since` -1). Then the smaller of the losses watched over the
 # `2 flat_segments` the rule needs and, once there is a mark (`since` >= 0), the transitions since the start
 # (`in_since`, or the chains' last move if that came later) over twice those from the start to the mark; before the mark
 # the first ratio is below 1/2 and at it both are 1/2. While a chain is outside the bulk, never more than the larger

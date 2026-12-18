@@ -2,13 +2,15 @@
 # adaptation = :chart, ...)` runs PreWarmupHMC's own route (the first stage, then the warm-up that learns its chart and
 # the pooled stream, through the entries) and returns the `(; results, completion)` WarmupHMC's completion returns.
 # With `draws` it starts instead from carried draws: the chart fitted from them (`draws_chart`), the chains started at
-# them (`carried_start`), and only the step sizes adapted in the stream. Without `adaptation = :chart` a call goes to
-# WarmupHMC's own method, as before this extension.
+# them (`carried_start`), and only the step sizes adapted in the stream. With `checkpoint_dir` the route saves its run
+# (the entries' state, the kept draws, the checks and the seeds) so that `resume = true` continues it where it stopped.
+# Without `adaptation = :chart` a call goes to WarmupHMC's own method, as before this extension.
 module PreWarmupHMCWarmupHMCExt
 
 using PreWarmupHMC: PreWarmupHMC, Target, default_family, default_settings, window_size
 using WarmupHMC: WarmupHMC
 using Treebars: ProgressNode, with_progress, update_progress!
+using Serialization: serialize, deserialize
 
 function WarmupHMC.completion_warmup_mcmc(rngs::AbstractVector, t::Target; adaptation = nothing, kwargs...)
     adaptation === :chart ||
@@ -21,10 +23,6 @@ const REFUSED = Dict{Symbol,String}(
     :n_draws => "the chart route ends its kept draws on evidence, not on a count: every counted chain's bulk and " *
                 "tail ESS reach `settings.ess` and R-hat is below `settings.rhat` " *
                 "(`settings = PreWarmupHMC.default_settings(t; chains, ess = ...)`)",
-    :checkpoint_dir => "the chart route writes no checkpoints; resume a run through PreWarmupHMC's entries " *
-                       "(`online_step` takes and returns the whole state)",
-    :resume => "the chart route writes no checkpoints to resume from",
-    :overwrite => "the chart route writes no checkpoints",
     :scale_centering => "the chart route learns its own frame (the chart); scale centering belongs to the windowed " *
                         "adaptation",
     :callback => "the chart route has no warm-up windows; use `on_progress` to observe it or `stop_requested` to end it",
@@ -145,6 +143,121 @@ function slot_costs(steps, counted, cut)
     (; all, retained)
 end
 
+# Checkpoints, as WarmupHMC's samplers keep them: `checkpoint_dir/cp_latest.jls`, replaced whole at each save. It holds
+# the run (the target's coordinates and cells, `settings`, `family`, the seeds, the first stage's numbers or the fit
+# from `draws`, and a probe of the target's log density) and where it stands: the entries' state, every chain's kept
+# draws, divergences and steps, the checks so far, whether the run has finished and the seconds it took up to the save.
+# The variates are counter-based, so a run resumed from a save draws what one unstopped run draws.
+const CHECKPOINT = "cp_latest.jls"
+const CHECKPOINT_SCHEMA = 1
+
+checkpoint_files(dir) =
+    isdir(dir) ? sort!(filter(f -> startswith(f, "cp_") && endswith(f, ".jls"), readdir(dir))) : String[]
+
+# A file published by one rename in its directory, so that a reader or a crash never sees part of it, and a failed
+# rename leaves the previous file in place. Base's `mv(...; force = true)` removes the destination first on Julia
+# 1.10 and 1.11; this is libuv's rename, as WarmupHMC's `_atomic_write` (src/run_files.jl) uses.
+function atomic_serialize(path, payload)
+    tmp, io = mktemp(dirname(path); cleanup = false)
+    try
+        serialize(io, payload)
+        close(io)
+        err = ccall(:jl_fs_rename, Int32, (Cstring, Cstring), tmp, path)
+        Base.uv_error("rename($(repr(tmp)), $(repr(path)))", err)
+    finally
+        close(io)
+        ispath(tmp) && rm(tmp; force = true)
+    end
+    nothing
+end
+
+# What `checkpoint_dir`, `resume`, `overwrite` and `checkpoint_interval` ask, checked before any RNG is read, with
+# WarmupHMC's rules: a directory that holds checkpoints needs `resume = true` (continue that run) or `overwrite = true`
+# (delete them and start afresh), and `resume = true` needs one. `nothing` without a directory; otherwise the
+# directory, the saved run to resume (`nothing` for a fresh one), the seconds between periodic saves and the files
+# `overwrite` discards: deleted only once the fresh run has started and saves its own, so that a call refused while it
+# starts keeps them.
+function checkpoint_plan(dir, resume::Bool, overwrite::Bool, interval)
+    if dir === nothing
+        (resume || overwrite) && throw(ArgumentError("`resume` and `overwrite` need `checkpoint_dir`"))
+        interval === nothing || throw(ArgumentError("`checkpoint_interval` needs `checkpoint_dir`"))
+        return nothing
+    end
+    dir isa AbstractString || throw(ArgumentError("`checkpoint_dir` must be a directory's path"))
+    resume && overwrite && throw(ArgumentError("`resume = true` and `overwrite = true` exclude each other"))
+    interval === nothing || interval isa Real && isfinite(interval) && interval > 0 || throw(ArgumentError(
+        "`checkpoint_interval` must be a positive finite number of seconds"))
+    existing, saved, discard = checkpoint_files(dir), nothing, String[]
+    if isempty(existing)
+        resume && throw(ArgumentError("`resume = true`, but $(repr(dir)) holds no checkpoint"))
+    elseif overwrite
+        discard = existing
+    elseif resume
+        latest = joinpath(dir, CHECKPOINT)
+        isfile(latest) || throw(ArgumentError(
+            "`resume = true`, but $(repr(latest)) is missing (found $(join(existing, ", ")))"))
+        saved = deserialize(latest)
+        saved isa NamedTuple && get(saved, :sampler, nothing) === :chart_route || throw(ArgumentError(
+            "$(repr(latest)) was not written by the chart route; resume it with the sampler that wrote it"))
+        saved.schema == CHECKPOINT_SCHEMA || throw(ArgumentError(
+            "$(repr(latest)) has checkpoint schema $(saved.schema); this PreWarmupHMC reads $CHECKPOINT_SCHEMA"))
+    else
+        throw(ArgumentError("$(repr(dir)) already holds checkpoints ($(join(existing, ", "))). Pass `resume = true` " *
+                            "to continue that run, or `overwrite = true` to delete them and start afresh"))
+    end
+    mkpath(dir)
+    (; dir = String(dir), saved, interval = interval === nothing ? nothing : Float64(interval), discard)
+end
+
+# A point and the target's log density there, kept with the run so that a resume with another model or other data is
+# refused: the first of `points`' columns with a finite log density (or the first column when none has one).
+function density_probe(t::Target, points::AbstractMatrix)
+    g = zeros(size(points, 1))
+    for j in axes(points, 2)
+        lp = Float64(t.density(g, points[:, j]))
+        isfinite(lp) && return (; x = points[:, j], lp)
+    end
+    (; x = points[:, 1], lp = Float64(t.density(g, points[:, 1])))
+end
+
+# The saved run against the resuming call: the same number of chains, the same target and, where the call names them,
+# the same `settings` and `family` (left out, the run's own are used).
+function resume_checked(saved, t::Target, n, settings, family)
+    m = length(saved.seeds.warmup)
+    m == n || throw(ArgumentError("the checkpointed run has $m chains; there are $n RNGs"))
+    saved.names == t.names && saved.effects == t.effects && saved.form == t.form && saved.coupled == t.coupled ||
+        throw(ArgumentError("the checkpointed run's target has other coordinates or cells than this one"))
+    settings === nothing || settings == saved.settings || throw(ArgumentError(
+        "`settings` differ from the checkpointed run's; leave them out to resume with the run's own"))
+    family === nothing || family == saved.family || throw(ArgumentError(
+        "`family` differs from the checkpointed run's; leave it out to resume with the run's own"))
+    lp = Float64(t.density(zeros(length(saved.probe.x)), saved.probe.x))
+    isequal(lp, saved.probe.lp) || isapprox(lp, saved.probe.lp; rtol = 1e-8) || throw(ArgumentError(
+        "the target's log density at the checkpoint's probe point is $lp, the checkpointed run's " *
+        "$(saved.probe.lp): this is another model or other data"))
+    nothing
+end
+
+# The saves of one call: where they go, how many there were and when the last one was, and the seconds the run took
+# in earlier calls (up to the save this call resumed from).
+mutable struct Saves
+    const plan::NamedTuple
+    const before::Float64
+    count::Int
+    last::UInt64
+end
+
+function save!(v::Saves, run, began, s, X, div, steps, checks; finished::Bool = false)
+    elapsed = v.before + (time_ns() - began) / 1e9
+    atomic_serialize(joinpath(v.plan.dir, CHECKPOINT),
+                     merge(run, (; state = s, X, div, steps, checks, finished, elapsed)))
+    v.count += 1
+    v.last = time_ns()
+    nothing
+end
+
+interval_due(v::Saves) = v.plan.interval !== nothing && (time_ns() - v.last) / 1e9 >= v.plan.interval
+
 # One node per run. Keep the observer out of the specialization of the sampling loop. Only the immutable
 # snapshots cross this boundary, and the observer's return value has no bearing on the stopping rule.
 struct ChartProgress{N}
@@ -210,7 +323,8 @@ end
 
 function run_chart(p, rngs::AbstractVector, t::Target; init = missing, draws = nothing, min_completed = nothing,
                    settings = nothing, family = nothing, first_stage::NamedTuple = (;),
-                   stop_requested = nothing, warn_divergent_fraction::Real = 0.01, kwargs...)
+                   stop_requested = nothing, warn_divergent_fraction::Real = 0.01, checkpoint_dir = nothing,
+                   resume::Bool = false, overwrite::Bool = false, checkpoint_interval = nothing, kwargs...)
     refuse(kwargs)
     n, d = length(rngs), length(t.names)
     Base.require_one_based_indexing(rngs)
@@ -224,6 +338,80 @@ function run_chart(p, rngs::AbstractVector, t::Target; init = missing, draws = n
     for k in keys(first_stage)
         k in FIRST_STAGE_KEYS || throw(ArgumentError("`first_stage` takes $(join(FIRST_STAGE_KEYS, ", ")); not `$k`"))
     end
+    plan = checkpoint_plan(checkpoint_dir, resume, overwrite, checkpoint_interval)
+    saved = plan === nothing ? nothing : plan.saved
+    saved === nothing || resume_checked(saved, t, n, settings, family)
+    began = time_ns()
+    ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
+    if saved === nothing
+        run, E, s = chart_start(p, ext, rngs, t, n, d; init, draws, settings, family, first_stage,
+                                probe = plan !== nothing)
+        checks, finished = NO_CHECKS, false
+        X = [Vector{Float64}[] for _ in 1:n]
+        div = [Bool[] for _ in 1:n]
+        steps = [Int[] for _ in 1:n]
+    else
+        # A resume reads no RNG: the seeds, the first stage and the start are the saved run's.
+        run = NamedTuple{RUN_KEYS}(map(k -> saved[k], RUN_KEYS))
+        (; checks, X, div, steps, finished) = saved
+        s, E = saved.state, nothing
+        if !finished
+            phase!(p, :building_entries, "Building sampling entries")
+            E = PreWarmupHMC.online_entries(t; chains = n, run.settings, run.family)
+        end
+        phase!(p, :starting, finished ? "Reopening the finished run from its checkpoint" :
+                             "Resuming the chains from their checkpoint")
+    end
+    saves = plan === nothing ? nothing : Saves(plan, saved === nothing ? 0.0 : saved.elapsed, 0, time_ns())
+    if saves !== nothing && saved === nothing
+        foreach(f -> f == CHECKPOINT || rm(joinpath(plan.dir, f)), plan.discard)
+        save!(saves, run, began, s, X, div, steps, checks)
+    end
+    if !finished
+        s.phase < 2 ? phase!(p, :learning, "Learning the chart") : phase!(p, :stream, "Sampling")
+        unsaved = false
+        while true
+            stop = stop_requested !== nothing && stop_requested() === true
+            # The state this call ends is the one a resume continues, so it is saved before the call.
+            stop && unsaved && save!(saves, run, began, s, X, div, steps, checks)
+            learning = s.phase < 2
+            s, r = PreWarmupHMC.online_step(E, run.seeds.warmup, s; stop)
+            if p.node !== nothing || p.observer !== nothing
+                report_step!(p, learning, s, r)
+            end
+            for k in 1:r.kept_count
+                c = r.kept_chain[k]
+                push!(X[c], r.kept_X[:, k])
+                push!(div[c], r.kept_div[k] != 0)
+                push!(steps[c], Int(r.kept_steps[k]))
+            end
+            checks = record_check(checks, s, r, run.settings)
+            r.finished && break
+            if saves !== nothing
+                unsaved = true
+                # at the end of learning, and every `checkpoint_interval` seconds
+                if learning && s.phase >= 2 || interval_due(saves)
+                    save!(saves, run, began, s, X, div, steps, checks)
+                    unsaved = false
+                end
+            end
+        end
+        # A run that ended on its evidence (or failed) is saved finished, so that a resume returns its outcome; one
+        # the host stopped keeps the save before its last call, from which a resume goes on.
+        saves === nothing || s.stopped || save!(saves, run, began, s, X, div, steps, checks; finished = true)
+    end
+    chart_outcome(p, ext, t, run, s, X, div, steps, checks; min_completed, warn_divergent_fraction, began, saves,
+                  resumed = saved !== nothing)
+end
+
+# What a checkpoint keeps of the run, besides where it stands.
+const RUN_KEYS = (:sampler, :schema, :names, :effects, :form, :coupled, :settings, :family, :seeds, :stage, :source,
+                  :fitted, :initialization, :probe)
+
+# A fresh run's start, before which its inputs are checked and after which the entries take over: the first stage, or
+# the chart fitted from `draws`, then the entries and their first state. Returns the run (`RUN_KEYS`), the entries and
+# that state.
+function chart_start(p, ext, rngs, t::Target, n, d; init, draws, settings, family, first_stage, probe::Bool)
     pool = draws === nothing ? pool_matrix(init, d, n) : nothing
     settings = something(settings, default_settings(t; chains = n))
     settings.chains == n || throw(ArgumentError("`settings.chains` is $(settings.chains); there are $n RNGs"))
@@ -234,8 +422,6 @@ function run_chart(p, rngs::AbstractVector, t::Target; init = missing, draws = n
     # chain's warm-up seed is the one a cold call with the same RNGs gives it.
     first_seeds = [Int64(rand(rng, UInt32)) for rng in rngs]
     warmup_seeds = [Int64(rand(rng, UInt32)) for rng in rngs]
-    began = time_ns()
-    ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
     if carried === nothing
         phase!(p, :first_stage, "Finding starting points")
         stage = ext.run_prewarmup(first_stage_updates(p.node), t, pool; chains = n, seeds = first_seeds, first_stage...,
@@ -274,28 +460,25 @@ function run_chart(p, rngs::AbstractVector, t::Target; init = missing, draws = n
             "; the chains start cold from the draws and learn a chart in warm-up (completion.chart.source = " *
             ":cold_fallback)"
     end
-    checks = NO_CHECKS
-    X = [Vector{Float64}[] for _ in 1:n]
-    div = [Bool[] for _ in 1:n]
-    steps = [Int[] for _ in 1:n]
-    s.phase < 2 ? phase!(p, :learning, "Learning the chart") : phase!(p, :stream, "Sampling")
-    while true
-        stop = stop_requested !== nothing && stop_requested() === true
-        learning = s.phase < 2
-        s, r = PreWarmupHMC.online_step(E, warmup_seeds, s; stop)
-        if p.node !== nothing || p.observer !== nothing
-            report_step!(p, learning, s, r)
-        end
-        for k in 1:r.kept_count
-            c = r.kept_chain[k]
-            push!(X[c], r.kept_X[:, k])
-            push!(div[c], r.kept_div[k] != 0)
-            push!(steps[c], Int(r.kept_steps[k]))
-        end
-        checks = record_check(checks, s, r, settings)
-        r.finished && break
-    end
+    # the first stage's numbers the result reports, and the gradients of each of its lanes
+    numbers = stage === nothing ? nothing :
+              (; gradients = Int(stage.gradients), gradients_by_lane = collect(Int, stage.gradients_by_lane),
+               below = stage.below, level = stage.level, timed = stage.timed, status = stage.status)
+    run = (; sampler = :chart_route, schema = CHECKPOINT_SCHEMA, names = copy(t.names), effects = copy(t.effects),
+           form = copy(t.form), coupled = copy(t.coupled), settings, family,
+           seeds = (; first_stage = first_seeds, warmup = warmup_seeds), stage = numbers, source, fitted,
+           initialization, probe = probe ? density_probe(t, carried === nothing ? stage.x : carried.D) : nothing)
+    run, E, s
+end
+
+# The result of a run that has finished (on its evidence, stopped, or failed): each counted chain's draws, with their
+# log densities, gradients and ESS evaluated here, and the completion WarmupHMC's quorum sampler reports. Throws
+# `WarmupHMC.CompletionQuorumError` with that outcome when the quorum is not met.
+function chart_outcome(p, ext, t::Target, run, s, X, div, steps, checks; min_completed, warn_divergent_fraction, began,
+                       saves, resumed)
     phase!(p, :results, "Preparing results")
+    n, d = length(X), length(t.names)
+    stage = run.stage
     # The online run's gradients in lockstep, as the method counts its cost: `chains` a round of the stream and the
     # longest step-size search for every chain. A chain's own search can be shorter, so this count can exceed the
     # gradients the chains ask for: the route has no count of actual gradient requests.
@@ -322,8 +505,10 @@ function run_chart(p, rngs::AbstractVector, t::Target; init = missing, draws = n
          total_evaluation_counter = nothing, sampling_evaluation_counter = sampling, chain_index = i, n_samples = cut)
     end
     result_gradients = cut * length(counted)
-    # The ESS and the gradients at the results' draws are part of the call's cost, and so of its time.
-    elapsed = (time_ns() - began) / 1e9
+    # The ESS and the gradients at the results' draws are part of the call's cost, and so of its time; a resumed run's
+    # time adds the seconds it took up to the save it resumed from.
+    before = saves === nothing ? 0.0 : saves.before
+    elapsed = before + (time_ns() - began) / 1e9
     chains = map(1:n) do i
         used = s.counted[i] ? cut : 0
         sampling = costs.all[i]   # every kept draw of the chain, those beyond `cut` and an omitted chain's included
@@ -345,7 +530,7 @@ function run_chart(p, rngs::AbstractVector, t::Target; init = missing, draws = n
                   quorum_met ? (isempty(left) ? :all_completed : :evidence) : :quorum_unmet
     sampling_gradients = sum(costs.all; init = 0)
     retained_gradients = sum(costs.retained; init = 0)
-    lockstep = initialization + online_lockstep + result_gradients
+    lockstep = run.initialization + online_lockstep + result_gradients
     n_samples_total = cut * length(counted)
     n_divergent_total = sum(r -> r.n_divergent_samples, results; init = 0)
     divergent_fraction = n_samples_total > 0 ? n_divergent_total / n_samples_total : nothing
@@ -365,7 +550,7 @@ function run_chart(p, rngs::AbstractVector, t::Target; init = missing, draws = n
         # WarmupHMC's `gradient_calls` and `attempt_gradient_calls` count actual gradient requests, which the route
         # does not count (above): `nothing`. The route's total is `lockstep_gradient_calls`.
         gradient_calls = nothing, attempt_gradient_calls = nothing, lockstep_gradient_calls = lockstep,
-        initialization_gradient_calls = initialization, online_lockstep_gradient_calls = online_lockstep,
+        initialization_gradient_calls = run.initialization, online_lockstep_gradient_calls = online_lockstep,
         result_gradient_calls = result_gradients, sampling_gradient_calls = sampling_gradients,
         retained_sampling_gradient_calls = retained_gradients,
         total_evaluation_counter = nothing, sampling_evaluation_counter = sampling_gradients,
@@ -374,13 +559,16 @@ function run_chart(p, rngs::AbstractVector, t::Target; init = missing, draws = n
         # where the chart came from: learned in warm-up after the first stage (`:learned`), fitted from `draws` and
         # held by the starts (`:draws`, only the step sizes adapted), or fitted from `draws` and not holding them, so
         # learned in warm-up from the draws' starts (`:cold_fallback`); `draws` holds that fit, `nothing` without it
-        chart = (; family, control = copy(s.control), next_control = copy(s.next_control), learned = Bool(s.learned),
-                 source, draws = fitted),
+        chart = (; run.family, control = copy(s.control), next_control = copy(s.next_control), learned = Bool(s.learned),
+                 run.source, draws = run.fitted),
         first_stage = stage === nothing ? nothing :
-                      (; gradients = Int(stage.gradients), below = stage.below, level = stage.level,
-                       timed = stage.timed, status = stage.status),
-        seeds = (; first_stage = stage === nothing ? nothing : first_seeds, warmup = warmup_seeds), settings,
-        selection_warning, checks)
+                      (; stage.gradients, stage.below, stage.level, stage.timed, stage.status),
+        seeds = (; first_stage = stage === nothing ? nothing : run.seeds.first_stage, run.seeds.warmup), run.settings,
+        selection_warning, checks,
+        # the run's saves with `checkpoint_dir` (`nothing` without): where, how many this call wrote, whether it
+        # resumed a saved run, and the seconds that run had taken up to the save it resumed from
+        checkpoint = saves === nothing ? nothing :
+                     (; saves.plan.dir, resumed, saves = saves.count, elapsed_before = saves.before))
     outcome = (; results, completion)
     update_progress!(p.node, string(stop_reason); result_gradients, online_lockstep_gradients = online_lockstep)
     quorum_met || throw(WarmupHMC.CompletionQuorumError(outcome))

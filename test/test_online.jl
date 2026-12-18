@@ -620,7 +620,7 @@ end
                 got = Base.invokelatest(P_ONLINE.online_segment, steps, lp_try, acceptance, log_step, W.S, W.LP, 40;
                                         in_since = since, evidence = true)
                 E = P_ONLINE.OnlineEnd()
-                E.in_since = since
+                E.in_since, E.most = since, since !== nothing
                 edge = P_ONLINE.arrival_edge(lp_try, d)
                 inside, most = P_ONLINE.in_bulk(lp_try, d, settings.bulk)
                 from = P_ONLINE.learn_from(E, 40, most)
@@ -630,29 +630,64 @@ end
                 @test got.inside == inside && got.most == most && got.learn_from == from && got.w == w
             end
             # the evidence that ends learning, on random segments in which chains fall back and charts go untaken
+            few = 0                                                        # segments a minority's evidence counted
             for trial in 1:20
                 E = P_ONLINE.OnlineEnd()
+                majority = P_ONLINE.OnlineEnd()                            # the same without evidence from a minority
                 for k in 1:60
-                    most = k > 3 && rand(rng) > 0.05
+                    n_in = k <= 3 ? 1 : trial > 10 && k < 30 ? rand(rng, (2, 2, 2, 2, 2, 2, 2, 3)) : rand(rng) > 0.05 ? rand(rng, 4:6) : 3
+                    most = 2n_in > C
                     loss = rand(rng) < 0.2 ? nothing : rand(rng) < 0.02 ? NaN : exp(-k / 10) + 0.1 * rand(rng)
                     if rand(rng) < 0.05                                    # the chains moved: as `online_warmup` does
                         scored = loss !== nothing && isfinite(loss)
-                        empty!(E.recent)
-                        E.last_move, E.mark, E.since = 5k, scored ? loss : nothing, scored ? 5k : nothing
+                        for e in (E, majority)
+                            empty!(e.recent)
+                            e.last_move, e.mark, e.since = 5k, scored ? loss : nothing, scored ? 5k : nothing
+                        end
                     end
-                    out = Base.invokelatest(P_ONLINE.online_ending, steps, E, 5k, most, loss)
-                    P_ONLINE.online_end(E, 5k, most, loss)
+                    from, from_majority = P_ONLINE.learn_from(E, 5k, most), P_ONLINE.learn_from(majority, 5k, most)
+                    out = Base.invokelatest(P_ONLINE.online_ending, steps, E, 5k, most, n_in, loss)
+                    P_ONLINE.online_end(E, 5k, most, n_in, loss)
+                    P_ONLINE.online_end(majority, 5k, most, most ? n_in : 0, loss)
+                    # with a majority in the bulk, what a minority gathered before leaves no trace
+                    @test from == from_majority
+                    if most
+                        @test (E.in_since, E.recent, E.mark, E.since, E.learned) ==
+                              (majority.in_since, majority.recent, majority.mark, majority.since, majority.learned)
+                    end
+                    few += !most && E.in_since !== nothing
+                    @test majority.in_since === nothing || most
+                    @test out.held_since == E.held_since
                     @test out.in_since == E.in_since && out.losses == length(E.recent) && out.since == E.since
                     @test out.learned == E.learned && isequal(out.mark, E.mark)
                     length(E.recent) >= 8 && @test isequal(out.ring, E.recent[end-7:end])
                 end
             end
+            @test few > 0
+            # two of four chains in the bulk from transition 100 on, the others never: after as long again the evidence
+            # counts, a flat loss ends it 16 losses later, and the wait for the other two 4 times the time to its mark. One
+            # chain alone never starts it, and a third chain's arrival starts it afresh.
+            let E = P_ONLINE.OnlineEnd(), one = P_ONLINE.OnlineEnd(), ended = Int[], waited = Int[]
+                for k in 1:100
+                    n_in = k < 20 ? 1 : 2
+                    out = Base.invokelatest(P_ONLINE.online_ending, steps, E, 5k, false, n_in, 1.0)
+                    P_ONLINE.online_end(E, 5k, false, n_in, 1.0)
+                    P_ONLINE.online_end(one, 5k, false, 1, 1.0)
+                    @test out.learned == E.learned && out.in_since == E.in_since && out.held_since == E.held_since
+                    @test E.in_since == (k < 40 ? nothing : 200) && one.in_since === nothing && !one.learned
+                    E.learned && push!(ended, k)
+                    E.learned && P_ONLINE.outwaited(E, 5k) && push!(waited, k)
+                end
+                @test first(ended) == 55 && first(waited) == 68
+                P_ONLINE.online_end(E, 505, true, 3, 1.0)
+                @test E.in_since == 505 && E.recent == [1.0] && E.since === nothing && !E.learned
+            end
             # a late move of the chains: learning ends 16 losses later, not only once the whole run's length has doubled
             let E = P_ONLINE.OnlineEnd(), ended = Int[]
                 for k in 1:140
                     k == 100 && (empty!(E.recent); E.last_move = E.since = 500; E.mark = 1.0)
-                    out = Base.invokelatest(P_ONLINE.online_ending, steps, E, 5k, true, k < 100 ? 0.8^k : 1.0)
-                    P_ONLINE.online_end(E, 5k, true, k < 100 ? 0.8^k : 1.0)
+                    out = Base.invokelatest(P_ONLINE.online_ending, steps, E, 5k, true, C, k < 100 ? 0.8^k : 1.0)
+                    P_ONLINE.online_end(E, 5k, true, C, k < 100 ? 0.8^k : 1.0)
                     @test out.learned == E.learned
                     E.learned && push!(ended, k)
                 end
@@ -1122,6 +1157,28 @@ end
             cold_at_sX = Base.invokelatest(P_ONLINE.online_start, E, s.X)
             @test isequal(Base.invokelatest(P_ONLINE.carried_start, E, s.X, nothing), cold_at_sX)
             @test isequal(Base.invokelatest(P_ONLINE.carried_start, E, s.X, bad_chart, log.(s.step)), cold_at_sX)
+            # Two of the four chains start where the model cannot be evaluated (`x0_stuck` above), so more than half
+            # are never in the bulk. The two that sample start the evidence once their number has held for as long again
+            # as it took to form (before, `in_since` stayed -1 and learning could only reach the cap), and they end
+            # the run. In the plain loop, which watches a loss every segment, learning ends on its evidence. The entries
+            # watch one loss a call, from two chains' draws: here the watched loss keeps setting lows more than
+            # `flat_tol` below the last, and with chains outside the bulk the end waits 4 times as long as the mark took
+            # (`outwaited`), so learning still reaches the cap (measured: it had not ended at a cap of 8000 either).
+            x0_two = copy(x0_stuck)
+            x0_two[1, 4] = 40.0
+            v = Base.invokelatest(P_ONLINE.online_start, E_stuck, x0_two)
+            calls = 0
+            while v.phase != 4 && calls < 2000
+                v, _ = Base.invokelatest(P_ONLINE.online_step, E_stuck, seeds, v)
+                calls += 1
+            end
+            @test v.phase == 4 && !v.stopped && v.status == 0 && v.rhat < 1.01 && v.ess_bulk >= 100
+            @test v.held == 2 && v.in_since >= 2 * v.held_since > 0 && v.losses >= 2 * settings.flat_segments
+            @test v.learned || v.learned_at >= settings.cap
+            @test v.counted == Bool[1, 0, 1, 0] && v.kept[2] == v.kept[4] == 0
+            two_run = Base.invokelatest(P_ONLINE.online_warmup, t_stuck, x0_two, stuck_nuts, Xoshiro(2); settings,
+                                        max_rounds = 200_000)
+            @test two_run.counted == [1, 3] && last(two_run.trace)["ended"] == "evidence"
             # the chart family's `sits` says whether a control holds a chart that sits, and fails on none
             ext = Base.get_extension(P_ONLINE, :PreWarmupHMCReactiveKernelMethodsExt)
             record(control) = Base.invokelatest(ext.online_frame_control, control, E.inputs.effects, E.inputs.shared,
@@ -1857,8 +1914,17 @@ end
                 cells_r = (theta = (location = :mu, log_scale = :log_tau, target = 1.0),)
                 mr5 = P_ONLINE.online_rkppl_model(b5, p5; cells = cells_r)
                 mr7 = P_ONLINE.online_rkppl_model(b7, p7; cells = cells_r)
-                # it also binds a BoundModel itself (keyword data alone: no observations)
-                bmk = toy_rkppl(; n = 5, y = [1, 2, 3, 4, 5])
+                # It also binds a BoundModel itself: keyword data alone, so no observations. Its likelihood is a law on a
+                # computed value, without which ReactiveKernelsPPL 0.2.20 and later give the model no coordinates.
+                toy_factor = @rkppl begin
+                    mu ~ Normal(0.0, 5.0)
+                    log_tau ~ Normal(0.0, 1.0)
+                    theta[1:n] .~ Normal(mu, exp(log_tau))
+                    r = theta .- y
+                    r .~ Normal(0.0, 1.0)
+                end
+                bmk = toy_factor(; n = 5, y = [1.0, 2.0, 3.0, 4.0, 5.0])
+                @test !(bmk isa ReactiveKernelsPPL.StructuralPlan)
                 @test P_ONLINE.online_rkppl_model(build_kernel(bind_data(bmk)), bmk; cells = cells_r).data_names == (:n, :y)
                 @test P_ONLINE.online_rkppl_data(mr5, p7) == mr7.data
                 @test P_ONLINE.online_rkppl_data(p5) == mr5.data
@@ -2031,8 +2097,8 @@ end
                     theta[1:n] .~ Normal(mu, exp(log_tau))
                     y .~ Poisson.(exp.(theta .+ sum(alpha)))
                 end
-                pmA = bind_data(moving_r(; m = 2, n = 4, y = [1, 2, 3, 4]))
-                pmB = bind_data(moving_r(; m = 0, n = 6, y = [3, 0, 7, 1, 2, 5]))
+                pmA = moving_r(; m = 2, n = 4) | (; y = [1, 2, 3, 4])
+                pmB = moving_r(; m = 0, n = 6) | (; y = [3, 0, 7, 1, 2, 5])
                 mmA = P_ONLINE.online_rkppl_model(build_kernel(pmA), pmA; cells = cells_r)
                 mmB = P_ONLINE.online_rkppl_model(build_kernel(pmB), pmB; cells = cells_r)
                 @test mmA.effects == 5:8 && mmB.effects == 3:8
@@ -2100,7 +2166,7 @@ end
                     theta[1:n] .~ Normal(0.0, 1.0)
                     y .~ Poisson.(exp.(theta))
                 end
-                pc = bind_data(const_r(; n = 4, y = [1, 2, 3, 4])); bc = build_kernel(pc)
+                pc = const_r(; n = 4) | (; y = [1, 2, 3, 4]); bc = build_kernel(pc)
                 mc = P_ONLINE.online_rkppl_model(bc, pc; cells = (theta = (location = 0.0, log_scale = 0.0, target = 0.0),))
                 epbc = ReactiveKernels.cpp_entry(mc.pullback.spec;
                     types = (; q = Vector{Float64}, cmu = Vector{Float64}, cls = Vector{Float64}, clambda = Float64, data = typeof(mc.data)),
@@ -2110,6 +2176,8 @@ end
                 df_r = @rkppl begin
                     mu ~ Normal(0.0, 2.0)
                     theta[1:3] .~ Normal(mu, 1.0)
+                    s = sum(theta)
+                    s ~ Normal(0.0, 1.0)      # a likelihood without data
                 end
                 pdf = bind_data(df_r()); bdf = build_kernel(pdf)
                 mdf = P_ONLINE.online_rkppl_model(bdf, pdf; cells = (theta = (location = :mu, log_scale = 0.0, target = 1.0),))
@@ -2122,8 +2190,9 @@ end
                     theta[1:n] .~ Normal(mu, 1.0)
                     data .~ Normal.(theta, 1.0)
                 end
-                pcol = bind_data(col_r(; n = 3, data = [1.0, 2.0, 3.0])); bcol = build_kernel(pcol)
+                pcol = col_r(; n = 3) | (; data = [1.0, 2.0, 3.0]); bcol = build_kernel(pcol)
                 mcol = P_ONLINE.online_rkppl_model(bcol, pcol; cells = (theta = (location = :mu, log_scale = 0.0, target = 1.0),))
+                @test haskey(mcol.data, :data)
                 @test !isempty(ReactiveKernels.cpp_entry(mcol.density.spec; types = (; x = Vector{Float64}, data = typeof(mcol.data)), name = :col_dens).source)
                 @test_throws ArgumentError P_ONLINE.online_rkppl_data(mr5, pcol)
                 @test P_ONLINE.online_entry_inputs(mcol, settings).step.shared == mcol.shared

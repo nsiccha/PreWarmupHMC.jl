@@ -2214,22 +2214,32 @@ end
     next_log_step = max.(log_step .+ gain .* (acceptance .- target), floor_log_step)
 end
 
-# The evidence that ends learning, after a segment (`online_end`). `most`: whether more than half of the chains are in
-# the bulk; `in_since`: the transition from which they have been, or -1. `ring`: the last `flat_segments` losses watched, `losses` how many were watched since.
+# The evidence that ends learning, after a segment (`online_end`). `n_in`: how many chains are in the bulk, `most`: whether
+# they are more than half, `was_most`: whether they were after the last segment; `held`: how many were then, `held_since`:
+# the transition from which that number had not changed. `in_since`: the transition from which the evidence counts, or -1:
+# from a majority, or from fewer (at least two) whose number has held for as long again as it took to form. A majority
+# that forms starts afresh. `ring`: the last `flat_segments` losses watched, `losses` how many were watched since.
 # `mark` and `since`: the last mark and its transition (-1 for none). `last_move`: the transition at which the chains were
 # last found to have moved, or -1; the time without an improvement counts from it or `in_since`, the later. `taken` says whether a chart was taken in the
 # segment, with `loss` its worst loss on the segment's new draws.
-@kernel online_end_point(transitions, most, taken, loss, in_since, ring, losses, mark, since, last_move, flat_segments,
-                         flat_tol) = begin
-    next_in_since = ifelse(most, ifelse(in_since >= 0.0, in_since, transitions), -1.0)
-    watching = next_in_since >= 0.0
+@kernel online_end_point(transitions, most, was_most, n_in, taken, loss, in_since, ring, losses, mark, since, last_move,
+                         held, held_since, flat_segments, flat_tol) = begin
+    next_held_since = ifelse(n_in == held, held_since, transitions)
+    watching = most | ((n_in >= 2.0) & (transitions >= 2.0 * next_held_since))
+    formed = ifelse(was_most, false, most)
+    # what fewer chains gathered is forgotten; after a move in this segment nothing of it is left
+    afresh = formed & (last_move != transitions)
+    old_losses = ifelse(afresh, 0.0, losses)
+    old_mark = ifelse(afresh, 0.0, mark)
+    old_since = ifelse(afresh, -1.0, since)
+    next_in_since = ifelse(watching, ifelse((in_since < 0.0) | formed, transitions, in_since), -1.0)
     clean = taken & watching & isfinite(loss)
     next_ring = online_ring_push(ring, loss, clean)
-    next_losses = ifelse(watching, losses + ifelse(clean, 1.0, 0.0), 0.0)
+    next_losses = ifelse(watching, old_losses + ifelse(clean, 1.0, 0.0), 0.0)
     smooth = online_median(next_ring)
-    moves = clean & (next_losses >= flat_segments) & ((since < 0.0) | (smooth < (1.0 - flat_tol) * mark))
-    next_mark = ifelse(moves, smooth, ifelse(watching, mark, 0.0))
-    next_since = ifelse(moves, transitions, ifelse(watching, since, -1.0))
+    moves = clean & (next_losses >= flat_segments) & ((old_since < 0.0) | (smooth < (1.0 - flat_tol) * old_mark))
+    next_mark = ifelse(moves, smooth, ifelse(watching, old_mark, 0.0))
+    next_since = ifelse(moves, transitions, ifelse(watching, old_since, -1.0))
     from = max(next_in_since, last_move)
     learned = (next_since >= 0.0) & (next_losses >= 2.0 * flat_segments) &
               (transitions - from >= 2.0 * (next_since - from))
@@ -2335,7 +2345,7 @@ end
 
 const SEGMENT_OUTPUTS = (:edge, :arrived, :inside, :most, :learn_from, :w, :next_log_step)
 const DUAL_OUTPUTS = (:t, :next_error_sum, :next_log_average, :step)
-const END_OUTPUTS = (:next_in_since, :next_ring, :next_losses, :next_mark, :next_since, :learned)
+const END_OUTPUTS = (:next_in_since, :next_ring, :next_losses, :next_mark, :next_since, :learned, :next_held_since)
 const POOLED_OUTPUTS = (:next_count, :next_metric_since, :next_step_count, :next_step_weight, :next_inverse_step,
                         :next_log_step, :next_step_lag, :next_step_since, :next_own_reports, :next_own_steps,
                         :next_own_metric_since, :next_own_step_since, :next_own_start, :next_completed, :next_own_step, :next_anchor, :next_pool_settled, :next_warming,
@@ -2381,8 +2391,8 @@ function PreWarmupHMC.online_step_methods(d::Integer, chains::Integer, rows::Int
            gain = PreWarmupHMC.ONLINE_GAIN, floor_log_step = log(1e-290), learn_bulk = settings.learn === :bulk);
         hints = (; quartile = 0.0, learn_edge = 0.0, n_in = 0.0, n_out = 0.0, most = true), outputs = SEGMENT_OUTPUTS)
     ending = compile_state_transition(online_end_point, online_evaluate!,
-        (; transitions = 0.0, most = true, taken = true, loss = 0.0, in_since = -1.0, ring = zeros(F),
-           losses = 0.0, mark = 0.0, since = -1.0, last_move = -1.0, flat_segments = Float64(F), flat_tol = Float64(settings.flat_tol));
+        (; transitions = 0.0, most = true, was_most = false, n_in = 0.0, taken = true, loss = 0.0, in_since = -1.0,
+           ring = zeros(F), losses = 0.0, mark = 0.0, since = -1.0, last_move = -1.0, held = 0.0, held_since = 0.0, flat_segments = Float64(F), flat_tol = Float64(settings.flat_tol));
         hints = (; next_ring = zeros(F), smooth = 0.0, from = 0.0), outputs = END_OUTPUTS)
     pooled = compile_state_transition(online_pooled_point, online_evaluate!,
         (; ended = v, acceptance = v, step = v, count = 0.0, metric_since = 0.0, step_count = 0.0, step_weight = 0.0,
@@ -2413,7 +2423,7 @@ function PreWarmupHMC.online_segment(m::OnlineStepMethods, lp_now, acceptance, l
      learn_from = Float64(out.learn_from), w = copy(out.w), log_step = copy(out.next_log_step))
 end
 
-function PreWarmupHMC.online_ending(m::OnlineStepMethods, E::PreWarmupHMC.OnlineEnd, transitions, most, loss)
+function PreWarmupHMC.online_ending(m::OnlineStepMethods, E::PreWarmupHMC.OnlineEnd, transitions, most, n_in, loss)
     F = m.flat_segments
     E.flat_segments == F || throw(ArgumentError("the methods watch $F losses; E watches $(E.flat_segments)"))
     ring = zeros(F)
@@ -2422,15 +2432,17 @@ function PreWarmupHMC.online_ending(m::OnlineStepMethods, E::PreWarmupHMC.Online
         ring[F-k+i] = E.recent[end-k+i]
     end
     out = transition!(m.ending_prepared; transitions = Float64(transitions), most = Bool(most),
-                      taken = loss !== nothing, loss = Float64(something(loss, 0.0)),
+                      was_most = E.most, n_in = Float64(n_in), taken = loss !== nothing, loss = Float64(something(loss, 0.0)),
                       in_since = Float64(something(E.in_since, -1.0)), ring, losses = Float64(length(E.recent)),
                       mark = Float64(something(E.mark, 0.0)), since = Float64(something(E.since, -1.0)),
-                      last_move = Float64(something(E.last_move, -1.0)))
+                      last_move = Float64(something(E.last_move, -1.0)), held = Float64(E.held),
+                      held_since = Float64(E.held_since))
     watching = out.next_in_since >= 0
     marked = out.next_since >= 0
     (; in_since = watching ? Int(out.next_in_since) : nothing, ring = copy(out.next_ring),
      losses = Int(out.next_losses), mark = marked ? Float64(out.next_mark) : nothing,
-     since = marked ? Int(out.next_since) : nothing, learned = Bool(out.learned))
+     since = marked ? Int(out.next_since) : nothing, learned = Bool(out.learned),
+     held_since = Int(out.next_held_since))
 end
 
 function PreWarmupHMC.online_pooled(m::OnlineStepMethods, P::PreWarmupHMC.PooledStep, ended, acceptance, step;

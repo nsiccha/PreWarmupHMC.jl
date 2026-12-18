@@ -149,14 +149,14 @@ function (b::NativeBookSegment)(lp_now, acceptance, log_step, S, LP, now, in_sin
                          keep, forget, band, bulk_band, target, gain, floor_log_step, learn_bulk), SEGMENT_OUTPUTS)
 end
 
-const BookEndTuple = Tuple{Float64,Vector{Float64},Float64,Float64,Float64,Bool}
+const BookEndTuple = Tuple{Float64,Vector{Float64},Float64,Float64,Float64,Bool,Float64}
 struct NativeBookEnd <: Function
     prepared::Any
 end
-function (b::NativeBookEnd)(transitions, most, taken, loss, in_since, ring, losses, mark, since, last_move,
-                            flat_segments, flat_tol)::BookEndTuple
-    tuple_of(transition!(b.prepared; transitions, most, taken, loss, in_since, ring, losses, mark,
-                         since, last_move, flat_segments, flat_tol), END_OUTPUTS)
+function (b::NativeBookEnd)(transitions, most, was_most, n_in, taken, loss, in_since, ring, losses, mark, since,
+                            last_move, held, held_since, flat_segments, flat_tol)::BookEndTuple
+    tuple_of(transition!(b.prepared; transitions, most, was_most, n_in, taken, loss, in_since, ring, losses, mark,
+                         since, last_move, held, held_since, flat_segments, flat_tol), END_OUTPUTS)
 end
 
 const BookPooledTuple = Tuple{Float64,Float64,Float64,Float64,Float64,Float64,Float64,Float64,
@@ -298,7 +298,7 @@ function online_state_exemplar(d, C, J, p, N, F, L, K, rank = 8; learn_slots::In
        inverse_mass = ones(d), metric_directions = zeros(d, k), metric_variances = ones(k),
        WX = zeros(N, d), WGX = zeros(N, d), WS = zeros(N), WLP = zeros(N), WC = zeros(N), wnext = 0,
        wfilled = 0, lp_now = fill(-Inf, C), learning_reference = zeros(C, 4 * p + 1), refit_at = 0.0, in_since = -1.0, ring = zeros(F), losses = 0.0, mark = 0.0, since = -1.0,
-       last_move = -1.0, learned = false, transitions = 0, segments = 0, LX = fill(NaN, d, learn_slots * C),
+       last_move = -1.0, held = 0.0, held_since = 0.0, learned = false, transitions = 0, segments = 0, LX = fill(NaN, d, learn_slots * C),
        LGX = fill(NaN, d, learn_slots * C), LLP = fill(NaN, learn_slots * C), Lcount = i, Lacc = z, Lsteps = i,
        Ldiv = i, learned_at = 0, n_nuts = 0, n_first_step = 0,
        n_model_evaluations = 0, n_divergent = 0, n_kept_divergent = 0, n_kept_nuts = 0, step = z, pool_count = 0.0, metric_since = 0.0,
@@ -407,7 +407,7 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol, rank, nu
         step_c = 0.0, new_R = v, new_F = 0.0, new_G = v, new_X = v, new_GX = v, new_LP = 0.0,
         new_lp_now = 0.0, edge = 0.0, t_now = 0.0,
         pushed = (zeros(N, d), zeros(N, d), zeros(N), zeros(N), 0, 0, bs, zeros(N)), row_chains = zeros(sC), use = bs, evidence = true,
-        book = (0.0, bC, bC, false, 0.0, zeros(N), zeros(C)), arrived = bC, inside = bC, most = false, first_in = 0.0,
+        book = (0.0, bC, bC, false, 0.0, zeros(N), zeros(C)), arrived = bC, inside = bC, most = false, was_most = false, most_since = 0.0, first_in = 0.0,
         w = zeros(N), next_log_step = zeros(C), watched = bs, learn_edge = 0.0,
         row = zeros(online_trace_length(numbers)), taken = false, scored = false, train_w = zeros(N), refit_now = false,
         metric_edge = 0.0, metric_rows = (zeros(N), bs),
@@ -419,7 +419,7 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol, rank, nu
         fresh_old = frame(sC), losses_old = (0.0, 0.0), selected = (false, false, 0.0, 0.0),
         losses_diag = (0.0, 0.0), can_fit = false, window_rows = 0, refit_diagonal = false, uncharted = (v, v),
         moments = zeros(C, 4*p+1), stability = (false, false), shifted = false, stable_test = false,
-        loss_now = 0.0, flat = 0.0, ending = (0.0, zeros(F), 0.0, 0.0, 0.0, false), n_inside = 0, learning_over = false,
+        loss_now = 0.0, flat = 0.0, ending = (0.0, zeros(F), 0.0, 0.0, 0.0, false, 0.0), n_inside = 0, n_in = 0.0, learning_over = false,
         # learning in rounds: one ended transition's row, the buffer's counts
         slots = 0, one_R = zeros(1, d), one_G = zeros(1, d), one_F = zeros(1),
         mapped_one = (zeros(1, d), zeros(1, d), zeros(1)), LRX = zeros(1, d), LRGX = zeros(1, d), LRLP = zeros(1),
@@ -1292,8 +1292,9 @@ function PreWarmupHMC.online_closed_bindings(@nospecialize(t::Target), model; ch
        book_segment = closed(steps.segment, NamedTuple(), (:lp_now, :acceptance, :log_step, :S, :LP, :now, :in_since,
                              :evidence, :keep, :forget, :band, :bulk_band, :target, :gain, :floor_log_step,
                              :learn_bulk), SEGMENT_OUTPUTS),
-       book_end = closed(steps.ending, NamedTuple(), (:transitions, :most, :taken, :loss, :in_since, :ring, :losses,
-                         :mark, :since, :last_move, :flat_segments, :flat_tol), END_OUTPUTS),
+       book_end = closed(steps.ending, NamedTuple(), (:transitions, :most, :was_most, :n_in, :taken, :loss, :in_since,
+                         :ring, :losses, :mark, :since, :last_move, :held, :held_since, :flat_segments, :flat_tol),
+                         END_OUTPUTS),
        book_pooled = closed(steps.pooled, NamedTuple(), (:ended, :acceptance, :step, :count, :metric_since,
                             :step_count, :step_weight, :inverse_step, :log_step, :step_lag, :step_since, :own_reports,
                             :own_steps, :own_metric_since, :own_step_since, :own_start, :completed, :own_step, :anchor,

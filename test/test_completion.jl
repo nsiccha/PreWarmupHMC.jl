@@ -295,17 +295,180 @@ end
             @test c.first_stage === nothing && c.initialization_gradient_calls == 0
         end
 
+        # Two outcomes of one run: the same draws, checks, counts and chart, whatever calls the run was cut into. Only the
+        # time and the checkpoint's own numbers may differ.
+        function same_run(a, b)
+            ca, cb = a.completion, b.completion
+            @test map(r -> r.chain_index, a.results) == map(r -> r.chain_index, b.results)
+            for (ra, rb) in zip(a.results, b.results)
+                @test ra.posterior_position == rb.posterior_position && ra.posterior_gradient == rb.posterior_gradient
+                @test ra.posterior_log_density == rb.posterior_log_density && ra.ess == rb.ess
+                @test ra.stepsize == rb.stepsize && ra.n_divergent_samples == rb.n_divergent_samples
+                @test ra.sampling_evaluation_counter == rb.sampling_evaluation_counter
+            end
+            for k in (:stop_reason, :cut, :checks, :ess_bulk, :ess_tail, :rhat, :n_samples, :n_divergent_samples,
+                      :lockstep_gradient_calls, :initialization_gradient_calls, :online_lockstep_gradient_calls,
+                      :result_gradient_calls, :sampling_gradient_calls, :retained_sampling_gradient_calls,
+                      :completed_chain_indices, :chains, :seeds, :first_stage, :settings)
+                @test isequal(ca[k], cb[k])
+            end
+            @test ca.chart.control == cb.chart.control && ca.chart.next_control == cb.chart.next_control
+            @test ca.chart.source === cb.chart.source && isequal(ca.chart.draws, cb.chart.draws)
+        end
+        # An observer and a stop request that stop a run at the call after its `k`-th fresh check.
+        function stopping_after_checks(k)
+            looks = Ref(0)
+            (; on_progress = event -> (event.look === nothing || (looks[] += 1); nothing),
+             stop_requested = () -> looks[] >= k)
+        end
+        lists_checkpoint(dir) = readdir(dir) == ["cp_latest.jls"]
+
+        @testset "checkpoint_dir: a stopped run resumed from its save draws what one unstopped run draws" begin
+            ref = cold8[]
+            fresh(i0 = 100) = [Xoshiro(i0 + i) for i in 1:n8]
+            # Stopped while it learns, at its first call: only the start was saved. The resume reads no RNG.
+            dir = mktempdir()
+            e = refusal(() -> complete(fresh(), t8; adaptation = :chart, init = pool8, checkpoint_dir = dir,
+                                       stop_requested = () -> true))
+            @test e isa WarmupHMC.CompletionQuorumError && e.outcome.completion.stop_reason === :stopped
+            cp = e.outcome.completion.checkpoint
+            @test cp.dir == dir && !cp.resumed && cp.saves == 1 && cp.elapsed_before == 0 && lists_checkpoint(dir)
+            phases, other = Symbol[], fresh(900)
+            out = complete(other, t8; adaptation = :chart, checkpoint_dir = dir, resume = true,
+                           on_progress = event -> event.look === nothing && push!(phases, event.phase))
+            @test other == fresh(900)
+            @test phases == [:building_entries, :starting, :learning, :stream, :results]
+            same_run(out, ref)
+            # saved at the end of learning and at the end
+            @test out.completion.checkpoint.resumed && out.completion.checkpoint.saves == 2
+            @test out.completion.elapsed_seconds > out.completion.checkpoint.elapsed_before > 0
+
+            # A save after every call leaves the run as it is: the start, one after each call but the last, and the
+            # end. The run's calls: `L` up to the one in which learning ends, `N` in all.
+            polls, stream_at = Ref(0), Ref(0)
+            outp = complete(fresh(), t8; adaptation = :chart, init = pool8, checkpoint_dir = mktempdir(),
+                            checkpoint_interval = 1e-9, stop_requested = () -> (polls[] += 1; false),
+                            on_progress = event -> (event.phase === :stream && stream_at[] == 0 &&
+                                                    (stream_at[] = polls[]); nothing))
+            same_run(outp, ref)
+            N, L = polls[], stream_at[]
+            @test 0 < L && N - L >= 3 && outp.completion.checkpoint.saves == N + 1
+
+            # Stopped a third of the way into the stream, resumed and stopped after another third, then resumed to
+            # the end. The first call's saves are the start, the end of learning and the state its stopping call
+            # ended; the second's only the last of these.
+            a = (N - L) ÷ 3
+            stop_at(k) = (c = Ref(0); () -> (c[] += 1) > k)
+            dir2 = mktempdir()
+            e1 = refusal(() -> complete(fresh(), t8; adaptation = :chart, init = pool8, checkpoint_dir = dir2,
+                                        stop_requested = stop_at(L + a)))
+            @test e1 isa WarmupHMC.CompletionQuorumError && e1.outcome.completion.stop_reason === :stopped
+            @test e1.outcome.completion.checkpoint.saves == 3
+            phases = Symbol[]
+            e2 = refusal(() -> complete(fresh(900), t8; adaptation = :chart, checkpoint_dir = dir2, resume = true,
+                                        stop_requested = stop_at(a),
+                                        on_progress = event -> event.look === nothing && push!(phases, event.phase)))
+            @test e2 isa WarmupHMC.CompletionQuorumError && e2.outcome.completion.stop_reason === :stopped
+            @test e2.outcome.completion.checkpoint.resumed && e2.outcome.completion.checkpoint.saves == 1
+            @test phases == [:building_entries, :starting, :stream, :results]
+            out2 = complete(fresh(900), t8; adaptation = :chart, checkpoint_dir = dir2, resume = true)
+            same_run(out2, ref)
+            @test out2.completion.checkpoint.saves == 1               # only the end
+
+            # A host that dies (here its observer throws at the second check) leaves the save before that call,
+            # and the resume replays it.
+            dir3, looks, crash = mktempdir(), Ref(0), ErrorException("host died")
+            e3 = refusal(() -> complete(fresh(), t8; adaptation = :chart, init = pool8, checkpoint_dir = dir3,
+                                        checkpoint_interval = 1e-9,
+                                        on_progress = event -> event.look === nothing || (looks[] += 1) < 2 ||
+                                                               throw(crash)))
+            @test e3 === crash && lists_checkpoint(dir3)          # no partial file is left beside the save
+            out3 = complete(fresh(900), t8; adaptation = :chart, checkpoint_dir = dir3, resume = true)
+            same_run(out3, ref)
+
+            # A finished run's save returns its outcome without a step; the call's own keywords still apply.
+            phases = Symbol[]
+            again = complete(fresh(900), t8; adaptation = :chart, checkpoint_dir = dir3, resume = true,
+                             on_progress = event -> event.look === nothing && push!(phases, event.phase))
+            @test phases == [:starting, :results] && again.completion.checkpoint.saves == 0
+            same_run(again, ref)
+            k = length(ref.results)
+            @test refusal(() -> complete(fresh(900), t8; adaptation = :chart, checkpoint_dir = dir3, resume = true,
+                                         min_completed = k)) === nothing
+            if k < n8
+                e4 = refusal(() -> complete(fresh(900), t8; adaptation = :chart, checkpoint_dir = dir3,
+                                            resume = true, min_completed = k + 1))
+                @test e4 isa WarmupHMC.CompletionQuorumError && e4.outcome.completion.stop_reason === :quorum_unmet
+            end
+
+            # A start from draws, stopped after a check and resumed.
+            D, GD = fit_draws(cold8[])
+            refd = complete(fresh(), t8; adaptation = :chart, draws = (; D, GD))
+            dir4 = mktempdir()
+            e5 = refusal(() -> complete(fresh(), t8; adaptation = :chart, draws = (; D, GD), checkpoint_dir = dir4,
+                                        stopping_after_checks(1)...))
+            @test e5 isa WarmupHMC.CompletionQuorumError && e5.outcome.completion.checkpoint.saves == 2
+            outd = complete(fresh(900), t8; adaptation = :chart, checkpoint_dir = dir4, resume = true)
+            same_run(outd, refd)
+            @test outd.completion.chart.source === :draws && outd.completion.first_stage === nothing
+
+            # `overwrite` deletes the directory's checkpoints once the fresh run has started, not when its start is
+            # refused; the fresh run reads its RNGs.
+            touch(joinpath(dir3, "cp_window_1.jls"))
+            @test refusal(() -> complete(fresh(), t8; adaptation = :chart, checkpoint_dir = dir3,
+                                         overwrite = true)) isa ArgumentError     # no `init`
+            @test readdir(dir3) == ["cp_latest.jls", "cp_window_1.jls"]
+            rngs = fresh()
+            outo = complete(rngs, t8; adaptation = :chart, init = pool8, checkpoint_dir = dir3, overwrite = true)
+            same_run(outo, ref)
+            @test !outo.completion.checkpoint.resumed && rngs != fresh() && lists_checkpoint(dir3)
+        end
+
+        @testset "checkpoint_dir: WarmupHMC's directory rules, and a resume of another run is refused" begin
+            fresh() = [Xoshiro(100 + i) for i in 1:n8]
+            dir = mktempdir()
+            done = complete(fresh(), t8; adaptation = :chart, init = pool8, checkpoint_dir = dir,
+                            settings = PreWarmupHMC.default_settings(t8; chains = n8, ess = 40.0, rhat = 1.05))
+            @test done.completion.checkpoint.saves >= 2 && lists_checkpoint(dir)
+            shifted = Target(t8.names, t8.effects, t8.form, (g, x) -> t8.density(g, x) + 1.0, t8.prior, t8.pullback;
+                             coupled = t8.coupled)
+            foreign = mktempdir()     # a save of another sampler, as WarmupHMC's adaptive payload starts
+            ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCWarmupHMCExt)
+            Base.invokelatest(ext.atomic_serialize, joinpath(foreign, "cp_latest.jls"), (; schema_version = 6))
+            rngs = fresh()
+            for (target, kw, needle) in (
+                    (t8, (; checkpoint_dir = dir), "`resume = true`"),               # a run is there: say what to do
+                    (t8, (; checkpoint_dir = mktempdir(), resume = true), "holds no checkpoint"),
+                    (t8, (; checkpoint_dir = dir, resume = true, overwrite = true), "exclude each other"),
+                    (t8, (; resume = true), "need `checkpoint_dir`"),
+                    (t8, (; overwrite = true), "need `checkpoint_dir`"),
+                    (t8, (; checkpoint_interval = 60), "needs `checkpoint_dir`"),
+                    (t8, (; checkpoint_dir = mktempdir(), checkpoint_interval = 0), "positive finite"),
+                    (t8, (; checkpoint_dir = dir, resume = true, settings = PreWarmupHMC.default_settings(t8; chains = n8)),
+                     "`settings` differ"),
+                    (t8, (; checkpoint_dir = dir, resume = true, family = PreWarmupHMC.FewChartFamily(2)), "`family` differs"),
+                    (shifted, (; checkpoint_dir = dir, resume = true), "another model or other data"),
+                    (t8, (; checkpoint_dir = foreign, resume = true), "not written by the chart route"))
+                e = refusal(() -> complete(rngs, target; adaptation = :chart, init = pool8, kw...))
+                @test e isa ArgumentError && occursin(needle, e.msg)
+            end
+            e = refusal(() -> complete(rngs[1:4], t8; adaptation = :chart, checkpoint_dir = dir, resume = true))
+            @test e isa ArgumentError && occursin("has $n8 chains; there are 4 RNGs", e.msg)
+            @test rngs == fresh() && lists_checkpoint(dir)                    # refused before an RNG was read
+        end
+
         @testset "keywords the route cannot honour are refused by name, before any chain starts" begin
             rngs = [Xoshiro(i) for i in 1:4]
             # refused: callback controls a windowed run. Chart observation is read-only.
-            e = refusal(() -> complete(rngs, t8; adaptation = :chart, init = pool8, n_draws = 100, checkpoint_dir = "x",
-                                       scale_centering = true, callback = nothing, max_admitted_log_mass_gap = 10,
-                                       nonlinear_adapt = true))
+            scratch = mktempdir()
+            e = refusal(() -> complete(rngs, t8; adaptation = :chart, init = pool8, n_draws = 100,
+                                       checkpoint_dir = joinpath(scratch, "x"), scale_centering = true,
+                                       callback = nothing, max_admitted_log_mass_gap = 10, nonlinear_adapt = true))
             @test e isa ArgumentError
-            for k in ("n_draws", "checkpoint_dir", "scale_centering", "callback", "max_admitted_log_mass_gap",
-                      "nonlinear_adapt")
+            for k in ("n_draws", "scale_centering", "callback", "max_admitted_log_mass_gap", "nonlinear_adapt")
                 @test occursin("`$k`", e.msg)
             end
+            @test !occursin("`checkpoint_dir`", e.msg) && !ispath(joinpath(scratch, "x"))  # taken, but never reached
             # refused: a one-event observer, Treebars parent and string title are required when set.
             for kw in ((; on_progress = () -> true), (; progress = 42), (; description = 42))
                 @test refusal(() -> complete(rngs, t8; adaptation = :chart, init = pool8, kw...)) isa ArgumentError
