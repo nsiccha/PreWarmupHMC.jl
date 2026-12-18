@@ -38,3 +38,15 @@ const CANDIDATE_MODEL = @rkppl begin
     y .~ Normal.(prediction, noise)
     forbidden = sum(z .* z)
 end
+
+# A data-only value that is a tuple of arrays, as an HSGP term's settings are. A coupled cell's automatic pool
+# leaves it out: it is no number and no vector with an entry per effect.
+centre_pair(x) = (x, 2 .* x)
+const PAIR_CENTRE_MODEL = @rkppl begin
+    alpha ~ Normal(0, 1)
+    z[axes(y, 1)] .~ Normal.(0, 1)
+    pair = centre_pair(x)
+    shift = pair[1]
+    bend = exp(alpha)
+    y .~ Normal.(z .+ bend .+ shift, noise)
+end

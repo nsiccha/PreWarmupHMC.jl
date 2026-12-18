@@ -57,7 +57,8 @@ using Random
             @test all(v -> isfinite(v) && v > 0, s.metric_variances)
             @test all(isfinite, s.metric_directions)
         end
-        @test s.phase == 2
+        # the call in which learning ends also starts the stream, as the coordinator's does
+        @test s.phase == 3
         frozen = deepcopy(metric(s))
         s, _ = P.online_step(E, seeds, s)
         @test s.phase == 3 && metric(s) == frozen

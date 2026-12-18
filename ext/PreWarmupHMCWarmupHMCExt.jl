@@ -173,7 +173,7 @@ function report_step!(p, learning, s, r)
     row = r.look_row
     if learning
         p.node === nothing || update_progress!(p.node, nothing; learning = "$(Int(s.transitions)) transitions")
-        s.phase == 2 && phase!(p, :stream, "Sampling")
+        s.phase == 3 && phase!(p, :stream, "Sampling")
         return
     end
     p.node === nothing && isnan(row[1]) && return

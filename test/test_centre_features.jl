@@ -832,6 +832,28 @@ end
     @test PreWarmupHMC.centre_width(Target(built, plan; cells = (; z = merge(cell, (; coupled = false))))) == 0
 end
 
+@testset "the automatic pool leaves out values that fit no centre column" begin
+    noise = 0.4
+    y = [0.2, -0.5, 0.3]
+    x = [0.1, 0.2, 0.3]
+    binding = PAIR_CENTRE_MODEL(; noise, x) | (; y)
+    plan = binding isa ReactiveKernelsPPL.StructuralPlan ? binding : bind_data(binding)
+    built = build_kernel(plan)
+    # `authored_values` lists the tuple with a number's shape.
+    @test any(v -> v.name === :pair, ReactiveKernelsPPL.authored_values(built, plan))
+    cell = (; location = 0.0, log_scale = 0.0, target = 0.0, coupled = true)
+    t = Target(built, plan; cells = (; z = cell))
+    names = PreWarmupHMC.centre_candidate_names(t)
+    @test :pair ∉ names
+    @test all(in(names), (:alpha, :bend, Symbol("log(bend)")))
+    model = PreWarmupHMC.online_rkppl_model(built, plan; cells = (; z = cell))
+    @test PreWarmupHMC.centre_candidate_names(model) == names
+    # A named feature or candidate that fits no column is still refused.
+    for named in ((; centre_candidates = (:pair,)), (; centre_features = (:pair,), centre_candidates = :none))
+        @test_throws ArgumentError Target(built, plan; cells = (; z = merge(cell, named)))
+    end
+end
+
 @testset "a later cell picks an earlier cell's nonlinear value" begin
     ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
     data = (; u = [0.3, -0.2], v = [0.1, 0.5, -0.4], y = [0.2, -0.1, 0.4, 0.0])

@@ -10,10 +10,12 @@
 #   `ndraws` of the window's `rows` columns), their gradients and log weights with the learning's refit, and the draws
 #   the chains start from, for `carried` to start from;
 # - `step(inputs, state) -> (state, finished, reports)`: from a state to the next report point. Phase 0 searches every
-#   chain's step size and runs the first learning segment; phase 1 runs one learning segment (`learn!`); phase 2 starts
-#   the stream (searching any non-finite `log_step` entries in the carried frame) and runs it to its first batch;
-#   phase 3 runs it to its next batch; phase 4 is done, with `X` updated to the chains' final model positions and
-#   `next_control` refitted once from the stream's kept draws while `control` stays equal to the frozen sampling chart.
+#   chain's step size and runs the first learning segment; phase 1 runs one learning segment (`learn!`), and the call
+#   in which learning ends also starts the stream (`stream_start!`, phase 3), as the coordinator's does; phase 2, which
+#   only `carried` returns, starts the stream (searching any non-finite `log_step` entries in the carried frame) and
+#   runs it to its first batch; phase 3 runs it to its next batch; phase 4 is done, with `X` updated to the chains'
+#   final model positions and `next_control` refitted once from the stream's kept draws while `control` stays equal to
+#   the frozen sampling chart.
 #   The host only calls `step` until `finished`: when learning ends, when a chain's warm-up ends and when to stop are
 #   decided inside. The stream ends on evidence, not on a number of draws (online_ess.jl): once the smallest bulk and
 #   tail ESS over all coordinates of the chains that count reach `ess_target`, the largest rank-normalized R-hat
@@ -1499,6 +1501,11 @@ end
         end
         if phase == 1
             learn!()
+            # the call in which learning ends starts the stream, as the coordinator's does, so that both return the same
+            # state after every call
+            if phase == 2
+                stream_start!()
+            end
         else
             learning = 1.0
             trace = online_nan_like(trace)

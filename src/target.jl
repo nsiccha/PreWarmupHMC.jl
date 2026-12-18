@@ -355,13 +355,31 @@ function cell_centre_candidates(site, cell)
     candidates
 end
 
+# A centre column is a number or a real vector with one entry per effect of the cell.
+centre_value_fits(v, n) = v isa Real || (v isa AbstractVector{<:Real} && length(v) == n)
+
 # A single layout for the native target and the closed model. Query an
 # authored value once, even if several cells or its logarithm also use it.
+# The automatic pool keeps only values that evaluate to a number or to a real
+# vector of the cell's length. `authored_values` gives a value that is not an
+# array, such as a tuple of arrays, the shape `()` of a number, so the pool
+# checks what each value evaluates to. A value that fits no centre column is
+# left out, and the layout is built again without it. Named features and
+# candidates that do not fit are refused.
 function centre_layout(built, plan, cells, blocks, effects)
+    requested = [cell_centre_candidates(site, cell) for (site, cell) in pairs(cells)]
+    available = :model in requested ? ReactiveKernelsPPL.authored_values(built, plan) : ()
+    while true
+        result, unfit = centre_layout(built, plan, cells, blocks, effects, requested, available)
+        isempty(unfit) && return result
+        available = filter(v -> !(v.name in unfit), available)
+    end
+end
+
+function centre_layout(built, plan, cells, blocks, effects, requested, available)
     lengths = length.(blocks)
     R = ReactiveKernelsPPL
     features = [cell_centre_features(site, cell) for (site, cell) in pairs(cells)]
-    requested = [cell_centre_candidates(site, cell) for (site, cell) in pairs(cells)]
     owners = Dict(effects[j] => c for (c, block) in enumerate(blocks) for j in block)
     explicit = [req === :model ? fs : (fs..., req...) for (fs, req) in zip(features, requested)]
     reads = [centre_feature_reads(built, plan, fs, owners) for fs in explicit]
@@ -369,7 +387,6 @@ function centre_layout(built, plan, cells, blocks, effects)
     # A value reading just these effects may establish an earlier level without
     # breaking an explicit order or choosing an arbitrary order among peers.
     coupled = [cell_coupled(site, cell) for (site, cell) in pairs(cells)]
-    available = :model in requested ? R.authored_values(built, plan) : ()
     roots = Dict{Tuple,BitSet}()
     for v in available
         v.reads === :whole && continue
@@ -430,17 +447,20 @@ function centre_layout(built, plan, cells, blocks, effects)
     layout = (; width, declared, maximum = maximum(length, slots; init = 0), candidates = Tuple(pool),
               cells = cell_of, sites = Tuple(keys(cells)), counts, levels)
     u0 = zeros(built.layout.total)
+    unfit = Set{Symbol}()
     if width == 0
-        return (; layout, slots, wanted, u0, query = nothing, exemplar = ())
+        return (; layout, slots, wanted, u0, query = nothing, exemplar = ()), unfit
     end
     q = R.prepare_query(built, plan, Tuple(wanted))
     exemplar = _query_values(q, length(wanted) == 1, u0)
-    for (n, sl) in zip(lengths, slots), (_, at, _) in sl
-        v = exemplar[at]
-        v isa Real || (v isa AbstractVector && length(v) == n) || throw(ArgumentError(
+    for (fs, req, n, sl) in zip(features, requested, lengths, slots), (k, at, _) in sl
+        centre_value_fits(exemplar[at], n) && continue
+        # Slots after a cell's declared features hold the values its pool chose.
+        req === :model && k > length(fs) || throw(ArgumentError(
             "centre feature or candidate `$(wanted[at])` must be scalar or a vector with $n entries"))
+        push!(unfit, wanted[at])
     end
-    (; layout, slots, wanted, u0, query = q, exemplar)
+    (; layout, slots, wanted, u0, query = q, exemplar), unfit
 end
 
 struct PreparedCentreValues <: Function

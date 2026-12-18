@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.1.44
+
+- **A coupled cell's automatic centre candidates leave out model values that are neither a number nor a
+  vector.** With `centre_candidates = :model` (the default), `Target` and `online_rkppl_model` stopped
+  with "centre feature or candidate `…` must be scalar or a vector with … entries" when the model
+  defined a value that is a tuple, such as the settings of a BayesianRegressionModels HSGP term
+  (`<term>_basis`). ReactiveKernelsPPL's `authored_values` gives such a value the shape of a number, so
+  the pool took it. The pool now checks what each value evaluates to and leaves out one that is not a
+  number or a real vector with one entry per effect of the cell. A feature or candidate named in
+  `centre_features` or `centre_candidates` that does not fit is still refused.
+
+## 0.1.43
+
+- **`online_step` starts the stream in the call in which learning ends, as `online_coordinate` does.** That call
+  returned `phase = 2` from `online_step` and `phase = 3` from the coordinator, which had already prepared the stream
+  (step sizes pooled, the window emptied, every chain's first trajectory begun); the next call of `online_step` did that
+  before its first batch. Now both return the same state after every call, so a host can compare a grouped run with
+  `online_step` field by field. The draws are the same as before. `phase = 2` is now only the state `carried_start`
+  returns. A `stop` in the call after learning ends now takes the stream's last look (no draws kept, `status = 1`), as
+  the coordinator's does. Regenerate emitted entries to get this.
+
 ## 0.1.42
 
 - **Chains stepped in groups move data that grows with the number of chains, not with its square.**

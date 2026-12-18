@@ -910,6 +910,9 @@ end
             record, rep = Base.invokelatest(P_ONLINE.online_coordinate, E, seeds, Base.invokelatest(P_ONLINE.online_start, E, x0))
             gdraws, glooks, barriers = [Vector{Float64}[] for _ in 1:4], Vector{Float64}[], 0
             chart_updates = unrefitted = 0
+            # `online_step` run beside it from the same start, one call a barrier
+            lockstep = Base.invokelatest(P_ONLINE.online_start, E, x0)
+            differing_calls, learning_ends = Any[], 0
             while !rep.finished && barriers < 5000
                 barriers += 1
                 groups = groupings[mod1(barriers, length(groupings))]
@@ -940,6 +943,25 @@ end
                 record = Base.invokelatest(P_ONLINE.online_join, E, record, parts, groups)
                 before = record
                 record, rep = Base.invokelatest(P_ONLINE.online_coordinate, E, seeds, record)
+                # After every call the coordinator's state is the step's, the call in which learning ends included: both
+                # start the stream there (phase 3). So are the reports that are not draw buffers.
+                lockstep, lrep = Base.invokelatest(P_ONLINE.online_step, E, seeds, lockstep)
+                differ = [k for k in EXT_ONLINE.ONLINE_STATE if !isequal(record[k], lockstep[k])]
+                differ_r = [k for k in (:finished, :progress, :learning, :trace, :kept_count, :look_row)
+                            if !isequal(rep[k], lrep[k])]
+                isempty(differ) && isempty(differ_r) ||
+                    push!(differing_calls, (; barrier = barriers, phase = (record.phase, lockstep.phase), differ, differ_r))
+                # A host's stop in the call after learning ends, before any group has run, ends both alike: no kept draws
+                if before.phase == 1 && record.phase != 1
+                    learning_ends += 1
+                    @test record.phase == 3 && lockstep.phase == 3 && rep.kept_count == 0
+                    stopped_g, srep_g = Base.invokelatest(P_ONLINE.online_coordinate, E, seeds, record; stop = true)
+                    stopped_s, srep_s = Base.invokelatest(P_ONLINE.online_step, E, seeds, lockstep; stop = true)
+                    @test stopped_g.phase == 4 && stopped_g.stopped && stopped_g.status == 1 && srep_g.finished &&
+                          srep_g.kept_count == 0 && sum(stopped_g.kept) == 0
+                    @test all(k -> isequal(stopped_g[k], stopped_s[k]), EXT_ONLINE.ONLINE_STATE)
+                    @test all(k -> isequal(srep_g[k], srep_s[k]), (:finished, :progress, :learning, :kept_count, :look_row))
+                end
                 # learning in rounds: a batch that ended too few transitions ends no segment and has a NaN trace row
                 if before.phase == 1 && !isnan(rep.trace[1])
                     trace = NamedTuple{Tuple(Symbol.(EXT_ONLINE.ONLINE_TRACE_FIELDS))}(Tuple(rep.trace))
@@ -978,6 +1000,8 @@ end
             end
             @test rep.finished && barriers > length(groupings) && gdraws == draws && isequal(glooks, looks)
             @test chart_updates > 0 && unrefitted > 0
+            isempty(differing_calls) || @info "online_step and online_coordinate differ" first(differing_calls, 5)
+            @test isempty(differing_calls) && learning_ends == 1 && lockstep.phase == 4
             @test all(k -> isequal(record[k], s[k]), EXT_ONLINE.ONLINE_STATE)
             # An ended transition is mapped alone, in learning and in the stream, never with the rest of the batch's
             # buffer: the entries have used the map on single rows only, whatever `rounds_per_batch` is

@@ -444,7 +444,7 @@ and the metric are refitted at the end of a segment once the transitions have gr
 refit takes a chart if the chains' current points sit in it. A trajectory still running then finishes in the chart,
 metric and step size it started with; its draw then moves into the current chart, and if it does not sit there the
 chain stays at its point, as if the transition had been rejected. When learning ends, the stream starts every chain
-afresh.
+afresh, in the same call: that call keeps no draws and returns `phase = 3`, and the next one runs the stream.
 
 During learning, a candidate chart is fit without the newest segment's transitions and compared with the current
 chart on them. Changes in shared positions or gradients reset the plateau clock, with uncertainty estimated across
@@ -564,7 +564,9 @@ Then it prepares what the next stretch needs before any group runs: the first st
     end
 
 `groups` is any partition of the chains, such as `[1:4, 5:8]`, and it may change from one barrier to the next. Every grouping gives the
-draws [`online_step`](@ref) gives, bit for bit.
+draws [`online_step`](@ref) gives, bit for bit, and its state: after the groups' `k`-th stretch the coordinator returns
+the state `online_step`'s `k`-th call returns from the same start (the first call above only prepares, which
+`online_step` does inside its first call), the call in which learning ends included: both start the stream there.
 
 `stop`, `data` and `carried` are as for `online_step`. A `stop` after the groups have run keeps their stretch. The
 `reports` are `online_step`'s; `reports.kept_*` holds the draws kept since the last barrier.
