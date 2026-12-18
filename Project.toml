@@ -1,6 +1,6 @@
 name = "PreWarmupHMC"
 uuid = "43c545f7-d0b4-41fe-bd80-6887ff200c43"
-version = "0.1.47"
+version = "0.1.51"
 
 [deps]
 ADTypes = "47edcb42-4c32-4615-8424-f2b9edc5f35b"
@@ -33,7 +33,7 @@ PrecompileTools = "1.2"
 Preferences = "1"
 ReactiveKernelMethods = "0.1.66"
 ReactiveKernels = "0.1.681, 0.2"
-ReactiveKernelsPPL = "0.1.406, 0.2"
+ReactiveKernelsPPL = "0.1.422, 0.2"
 Treebars = "0.1"
 WarmupHMC = "0.3.45"
 julia = "1.10"

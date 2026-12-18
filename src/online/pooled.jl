@@ -99,14 +99,17 @@ mutable struct PooledStep
     warming::Vector{Bool}           # chains not yet using the frozen shared step
 end
 
-function PooledStep(log_steps::AbstractVector{<:Real}; tolerance::Real = 1.1, target::Real = ONLINE_TARGET)
+function PooledStep(log_steps::AbstractVector{<:Real}; tolerance::Real = 1.1, target::Real = ONLINE_TARGET,
+                    member::AbstractVector{Bool} = trues(length(log_steps)))
     C = length(log_steps)
     C >= 2 || throw(ArgumentError("the pooled step size needs at least two chains for its standard error; got $C"))
     isfinite(tolerance) && tolerance > 1 || throw(ArgumentError("tolerance must be finite and greater than one"))
     target = online_target(target)
-    start = sum(log_steps) / C
+    start = sum(log_steps[member]) / max(count(member), 1)
+    own_logs = log.(exp.(-2 .* log_steps))
+    own_logs[.!member] .= -2 * start                        # a chain outside the chart says nothing about the median
     PooledStep(tolerance, target, 0.0, 0.0, 0.0, 0.0, 0.0, start, start, 0.0, zeros(C), zeros(C), zeros(Int, C),
-               zeros(Int, C), zeros(Int, C), zeros(Int, C), NaN, NaN, exp.(-2 .* log_steps), median(log.(exp.(-2 .* log_steps))), false, fill(true, C))
+               zeros(Int, C), zeros(Int, C), zeros(Int, C), NaN, NaN, exp.(-2 .* log_steps), median(own_logs), false, fill(true, C))
 end
 
 # The source uses 32 bisections over lanes, returning the lower middle when even.
@@ -172,12 +175,14 @@ while the evidence doubled, including each participating chain's transitions on 
 estimate's own clock ([`own_clocks!`](@ref)).
 It then stays fixed. Participating chains, and chains whose own step is at least a
 quarter of the shared step, finish in that round if they are in the bulk (`arrived`, every chain by default, as in
-batched-nuts). Others warm on at their own steps.
+batched-nuts). Others warm on at their own steps. A chain that is no `member` (one outside the chart the others sample
+in) adapts its own step size, gives the pool nothing and does not finish.
 `P.warming` records which remain; the return value is true when none remain.
 """
 function pooled_round!(P::PooledStep, ended::AbstractVector{Bool}, acceptance::AbstractVector{<:Real},
                        step::AbstractVector{<:Real}; arrived::AbstractVector{Bool} = trues(length(ended)),
-                       ending::Bool = true, settled_pooled::Union{Nothing,AbstractVector{Bool}} = nothing)
+                       ending::Bool = true, settled_pooled::Union{Nothing,AbstractVector{Bool}} = nothing,
+                       member::AbstractVector{Bool} = trues(length(ended)))
     C = length(P.completed)
     length(ended) == length(acceptance) == length(step) == length(arrived) == C ||
         throw(DimensionMismatch("one entry per chain"))
@@ -190,7 +195,7 @@ function pooled_round!(P::PooledStep, ended::AbstractVector{Bool}, acceptance::A
         P.completed[c] += reports[c]
     end
     log_own = log.(P.own_step)
-    pooling = P.warming .& !P.pool_settled
+    pooling = P.warming .& member .& !P.pool_settled
     middle = pooled_lane_median(log_own, pooling)
     agree = abs.(log_own .- middle) .<= reach
     pooled = pooling .& agree
@@ -238,7 +243,7 @@ function pooled_round!(P::PooledStep, ended::AbstractVector{Bool}, acceptance::A
     if stable
         if ending
             for c in 1:C
-                if arrived[c] && (pooled[c] || log_own[c] + 2 * log(exp(P.log_step)) <= reach)
+                if arrived[c] && member[c] && (pooled[c] || log_own[c] + 2 * log(exp(P.log_step)) <= reach)
                     P.warming[c] = false
                 end
             end
@@ -247,6 +252,18 @@ function pooled_round!(P::PooledStep, ended::AbstractVector{Bool}, acceptance::A
         P.pool_settled = true
     end
     !any(P.warming)
+end
+
+"""
+    member_arrivals(lp, member, bulk_band) -> mask
+
+The members within `bulk_band` of the upper quartile of the log densities `lp`, with every other chain counted at the
+lowest member's: only the members say where the bulk is, and only they arrive.
+"""
+function member_arrivals(lp::AbstractVector, member::AbstractVector{Bool}, bulk_band::Real)
+    lp = copy(lp)
+    all(member) || (lp[.!member] .= minimum(lp[member]; init = Inf))
+    (lp .>= numpy_quantile(lp, 0.75) - bulk_band) .& member
 end
 
 """
@@ -424,8 +441,9 @@ function pooled_stream!(chains, step::AbstractVector{<:Real}, control, nuts, rng
                         stop_rule = nothing, tolerance::Real = 1.1, target::Real = ONLINE_TARGET,
                         rounds_per_batch::Integer = 64, buffer::Integer = 4 * length(chains),
                         max_rounds::Union{Nothing,Integer} = nothing, bulk_band::Real = Inf, on_round = nothing,
-                        on_batch = nothing, barrier::Bool = false)
+                        on_batch = nothing, barrier::Bool = false, outside = nothing)
     C = length(chains)
+    member = outside === nothing ? trues(C) : outside.in_chart
     draws === nothing || stop_rule === nothing ||
         throw(ArgumentError("the stream ends either on `draws` or on `stop_rule`, not on both"))
     stream = draws !== nothing || stop_rule !== nothing
@@ -433,13 +451,14 @@ function pooled_stream!(chains, step::AbstractVector{<:Real}, control, nuts, rng
     ended_by = stop_rule === nothing ? :draws : :rule
     settled_pooled = falses(C)       # with barriers: the chains pooled in the round the pool settled
     step = collect(Float64, step)
-    P = PooledStep(log.(step); tolerance, target)
+    P = PooledStep(log.(step); tolerance, target, member)
     start = zeros(Int, C)                          # the round of the current trajectory's first leapfrog step
     pending = Vector{Any}(undef, C)
     function begin!(c, round)
         ch = chains[c]
         start[c] = round
-        pending[c] = nuts(ch.r, ch.f, ch.g, step[c], control(), draw_key!(rng, c))
+        pending[c] = outside === nothing ? nuts(ch.r, ch.f, ch.g, step[c], control(), draw_key!(rng, c)) :
+                     outside.move(c, step[c])
     end
     last_round(c) = start[c] + pending[c][5] - 1
     foreach(c -> begin!(c, 1), 1:C)
@@ -450,15 +469,30 @@ function pooled_stream!(chains, step::AbstractVector{<:Real}, control, nuts, rng
     # the stream's state at a batch, for `on_batch`: what the resumable entries carry from one batch to the next
     state() = (; step = copy(step), P = deepcopy(P), start = copy(start), pending = deepcopy(pending),
                ended_round = copy(ended_round), records = B.records, first = B.first, rounds, chains = deepcopy(chains),
-               counts = copy(counts), settled_pooled = copy(settled_pooled))
+               counts = copy(counts), settled_pooled = copy(settled_pooled), in_chart = copy(member))
+    # A yielded batch: the chains outside the chart whose point sits in it now join, each with a step size searched from
+    # the shared one, and start afresh there; then the look.
+    function at_batch!(b)
+        if outside !== nothing && !all(member)
+            joined = outside.join!()
+            if any(joined)
+                found = outside.search!(fill(P.log_step, C), joined)
+                for c in findall(joined)
+                    P.own_step[c] = exp(-2 * found[c])
+                    step[c] = exp(found[c])
+                    begin!(c, b + 1)
+                end
+            end
+        end
+        batch_stop(kept, draws, stop_rule, b, on_batch, state)
+    end
     # With barriers, warm-up ends only at the end of a batch, every `rounds_per_batch` rounds, for the
     # chains then in the bulk; the pool's statistics take every report in round order as without, and a chain's own
     # step size only its own reports, so between barriers a chain reads nothing of the others. The stream yields at
     # every barrier and only there.
     function at_barrier!(b)
         if any(P.warming) && P.pool_settled
-            lp_now = [Float64(chains[c].f) for c in 1:C]
-            arrived = lp_now .>= numpy_quantile(lp_now, 0.75) - bulk_band
+            arrived = member_arrivals([Float64(chains[c].f) for c in 1:C], member, bulk_band)
             was = copy(P.warming)
             pooled_barrier!(P, settled_pooled, arrived)
             for c in 1:C
@@ -471,7 +505,7 @@ function pooled_stream!(chains, step::AbstractVector{<:Real}, control, nuts, rng
         end
         B.records = 0
         any(!isempty, kept) && (B.first = false)
-        batch_stop(kept, draws, stop_rule, b, on_batch, state)
+        at_batch!(b)
     end
     while true
         round = minimum(last_round(c) for c in 1:C if stream || P.warming[c])
@@ -484,7 +518,7 @@ function pooled_stream!(chains, step::AbstractVector{<:Real}, control, nuts, rng
         if stream && round > next_batch_round(B, rounds)            # an empty stretch: the next batch is yielded anyway
             rounds = next_batch_round(B, rounds)
             max_rounds !== nothing && rounds > max_rounds && return (; step, P, kept, rounds, ended_round, stopped = :rounds)
-            stream_round!(B, rounds, 0, false) && batch_stop(kept, draws, stop_rule, rounds, on_batch, state) &&
+            stream_round!(B, rounds, 0, false) && at_batch!(rounds) &&
                 return (; step, P, kept, rounds, ended_round, stopped = ended_by)
             continue
         end
@@ -497,9 +531,9 @@ function pooled_stream!(chains, step::AbstractVector{<:Real}, control, nuts, rng
         if any(ended)
             acceptance = [ended[c] && isfinite(pending[c][4]) ? Float64(pending[c][4]) : 0.0 for c in 1:C]
             lp_now = [finished[c] ? Float64(pending[c][2]) : Float64(chains[c].f) for c in 1:C]
-            arrived = lp_now .>= numpy_quantile(lp_now, 0.75) - bulk_band
-            settled = barrier ? pooled_round!(P, ended, acceptance, step; ending = false, settled_pooled) :
-                                pooled_round!(P, ended, acceptance, step; arrived)
+            arrived = member_arrivals(lp_now, member, bulk_band)
+            settled = barrier ? pooled_round!(P, ended, acceptance, step; ending = false, settled_pooled, member) :
+                                pooled_round!(P, ended, acceptance, step; arrived, member)
             on_round === nothing || on_round((; round, ended, acceptance, step = copy(step), settled, P))
         end
         records = 0
@@ -533,7 +567,7 @@ function pooled_stream!(chains, step::AbstractVector{<:Real}, control, nuts, rng
                 return (; step, P, kept, rounds, ended_round, stopped = ended_by)
         elseif stream
             warm_over = any(warming) && !any(P.warming)
-            stream_round!(B, round, records, warm_over) && batch_stop(kept, draws, stop_rule, round, on_batch, state) &&
+            stream_round!(B, round, records, warm_over) && at_batch!(round) &&
                 return (; step, P, kept, rounds, ended_round, stopped = ended_by)
         end
     end

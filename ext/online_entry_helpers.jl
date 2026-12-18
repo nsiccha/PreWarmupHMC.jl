@@ -374,6 +374,75 @@ end
 @traceable function online_count_positive(w)
     sum(ifelse.(w .> 0.0, 1, 0))
 end
+
+# ---------------------------------------------------------------- a refit's rows: those that carry weight
+
+# How many rows a refit of a window of `N` rows reads when `m` of them carry weight: 64, 128, 256, … rows, the
+# smallest that holds all `m`, but at most `N`; with no row of weight, `N`. Rounding up to a power of two keeps the
+# number of sizes a target prepares (or a JAX entry traces) to a few, and the floor of 64 rows keeps the first refits,
+# with a few dozen rows of weight, from each needing a size of their own.
+@traceable function online_refit_size(m, N)
+    n = 64
+    while n < m
+        n = 2 * n
+    end
+    ifelse(m == 0, N, min(n, N))
+end
+
+# The sizes a refit of a window of `N` rows can have (`online_refit_size`), smallest first: 64, 128, … below `N`,
+# then `N`.
+function online_refit_sizes(N::Integer)
+    sizes = Int[]
+    n = 64
+    while n < N
+        push!(sizes, n)
+        n *= 2
+    end
+    push!(sizes, Int(N))
+    sizes
+end
+
+# The first index `i` with `pos[i] >= target` of a nondecreasing `pos` (its last index if there is none), by bisection.
+@traceable function online_first_at_least(pos, target)
+    lo = 1
+    hi = length(pos)
+    while lo < hi
+        mid = div(lo + hi, 2)
+        if pos[mid] >= target
+            hi = mid
+        else
+            lo = mid + 1
+        end
+    end
+    lo
+end
+
+# The rows a refit of size `n` reads from a window with weights `w`: those of positive weight in their order, then the
+# last of them again up to `n` rows (the first row if none has weight). `n log N` work: one running count of the
+# weighted rows and a bisection of it for each of the `n` rows.
+@traceable function online_weighted_index(w, n)
+    pos = cumsum(ifelse.(w .> 0.0, 1, 0))
+    m = pos[length(w)]
+    [online_first_at_least(pos, min(k, m)) for k in 1:n]
+end
+
+# The weights of the rows `online_weighted_index(w, n)` picks: a repeated row has weight 0, so it changes a refit only
+# by rounding (its sums run over more terms).
+@traceable function online_gathered_weights(w, n)
+    idx = online_weighted_index(w, n)
+    m = online_count_positive(w)
+    [ifelse(k <= m, w[idx[k]], 0.0) for k in 1:n]
+end
+
+# The rows of a window matrix (one row per draw) and of a window vector that a refit of size `n` reads.
+@traceable function online_gathered_rows(M, w, n)
+    idx = online_weighted_index(w, n)
+    [M[idx[k], j] for k in 1:n, j in 1:size(M, 2)]
+end
+@traceable function online_gathered_entries(v, w, n)
+    idx = online_weighted_index(w, n)
+    [v[idx[k]] for k in 1:n]
+end
 @traceable function online_any(mask)
     out = false
     for i in 1:length(mask)
@@ -1057,22 +1126,140 @@ end
 end
 
 # The pooled state's start (`PooledStep(log.(step))`): each chain's step size from its log step size, their logarithms,
-# the mean of those, each chain's own `1 / step^2` and the median of its logarithm.
-@traceable function online_pool_start(log_step)
+# the mean of those, each chain's own `1 / step^2` and the median of its logarithm. Only the chains in the chart
+# (`in_chart`) make the mean and the median: for the median, any other stands at the mean.
+@traceable function online_pool_start(log_step, in_chart)
     C = length(log_step)
     step = zeros(C)
     logs = zeros(C)
     own = zeros(C)
     own_logs = zeros(C)
     total = 0.0
+    members = 0
     for c in 1:C
         step[c] = exp(log_step[c])
         logs[c] = log(step[c])
-        total = total + logs[c]
+        total = total + ifelse(in_chart[c], logs[c], 0.0)
+        members = members + ifelse(in_chart[c], 1, 0)
         own[c] = exp(-2 * logs[c])
         own_logs[c] = log(own[c])
     end
-    (step, total / C, own, online_median(own_logs))
+    shared = total / max(members, 1)
+    for c in 1:C
+        own_logs[c] = ifelse(in_chart[c], own_logs[c], -2 * shared)
+    end
+    (step, shared, own, online_median(own_logs))
+end
+
+# ---------------------------------------------------------------- chains outside the chart (`in_chart` false)
+
+# `v` if `keep`, else zeros: of a chart's control, the model's own coordinates; of a metric's directions, none.
+@traceable function online_vector_if(v, keep)
+    out = copy(v)
+    for i in 1:length(v)
+        out[i] = ifelse(keep, v[i], 0.0)
+    end
+    out
+end
+@traceable function online_matrix_if(A, keep)
+    out = copy(A)
+    for j in 1:size(A, 2)
+        for i in 1:size(A, 1)
+            out[i, j] = ifelse(keep, A[i, j], 0.0)
+        end
+    end
+    out
+end
+# `a` if `keep`, else `b`; and the same chain by chain, `keep` a mask over the entries or the columns.
+@traceable function online_pick(keep, a, b)
+    out = copy(a)
+    for i in 1:length(a)
+        out[i] = ifelse(keep, a[i], b[i])
+    end
+    out
+end
+@traceable function online_pick_entries(keep, a, b)
+    out = copy(a)
+    for c in 1:length(a)
+        out[c] = ifelse(keep[c], a[c], b[c])
+    end
+    out
+end
+@traceable function online_pick_columns(keep, A, B)
+    out = copy(A)
+    for c in 1:size(A, 2)
+        for i in 1:size(A, 1)
+            out[i, c] = ifelse(keep[c], A[i, c], B[i, c])
+        end
+    end
+    out
+end
+# Whether a chart may be taken: some chain has a say (`asked`), and each that has sits in it.
+@traceable function online_bulk_sits(sitting, asked)
+    some = false
+    ok = true
+    for c in 1:length(asked)
+        some = some | asked[c]
+        ok = ok & (sitting[c] | !asked[c])
+    end
+    some & ok
+end
+# The starts in the bulk: a finite log density within `band` of the upper quartile of the starts' (`in_bulk`).
+@traceable function online_start_bulk(LP, band)
+    lp = copy(LP)
+    for c in 1:length(LP)
+        lp[c] = ifelse(isfinite(LP[c]), LP[c], -Inf)
+    end
+    edge = online_upper_quartile(lp) - band
+    out = fill(false, length(LP))
+    for c in 1:length(LP)
+        out[c] = isfinite(lp[c]) & (lp[c] >= edge)
+    end
+    out
+end
+# The chains of `now` that were not in `before`.
+@traceable function online_newly(before, now)
+    C = length(now)
+    out = fill(false, C)
+    for c in 1:C
+        out[c] = now[c] & !before[c]
+    end
+    out
+end
+# The log densities with every chain outside the chart at the lowest of those in it, so that only the latter say where
+# the bulk is, however many are outside; and an arrival mask without the chains outside.
+@traceable function online_lowest_outside(F, in_chart)
+    lowest = Inf
+    for c in 1:length(F)
+        lowest = ifelse(in_chart[c], min(lowest, F[c]), lowest)
+    end
+    out = copy(F)
+    for c in 1:length(F)
+        out[c] = ifelse(in_chart[c], F[c], lowest)
+    end
+    out
+end
+@traceable function online_members_arrived(arrived, in_chart)
+    out = copy(arrived)
+    for c in 1:length(arrived)
+        out[c] = ifelse(in_chart[c], arrived[c], 0.0)
+    end
+    out
+end
+# The carried step sizes, which are for the chart: NaN, so searched, for a chain that starts outside it.
+@traceable function online_carried_steps(log_step, in_chart)
+    out = copy(log_step)
+    for c in 1:length(log_step)
+        out[c] = ifelse(in_chart[c], log_step[c], NaN)
+    end
+    out
+end
+@traceable function online_joined_steps(log_step, joined, shared)
+    out = copy(log_step)
+    for c in 1:length(log_step)
+        out[c] = ifelse(joined[c], shared, log_step[c])
+    end
+    out
 end
 
 # The round in which the first chains' warm-up ended (0 if none has), and the most transitions any of them completed.
@@ -1120,18 +1307,6 @@ const FRAME_FIELDS = (:effects, :shared, :form, :data)
     o = 1 + 2 * J + J * p + p
     for k in 1:p
         ok = ok & (control[o + (k - 1) * p + k] > 0.0)
-    end
-    ok
-end
-
-# Whether every chain's position, log density and gradient are finite.
-@traceable function online_frame_finite(R, F, G)
-    ok = true
-    for c in 1:length(F)
-        ok = ok & isfinite(F[c])
-        for i in 1:size(R, 1)
-            ok = ok & isfinite(R[i, c]) & isfinite(G[i, c])
-        end
     end
     ok
 end

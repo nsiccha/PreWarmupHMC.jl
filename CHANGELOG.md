@@ -1,5 +1,92 @@
 # Changelog
 
+## 0.1.51
+
+- **WarmupHMC's quorum sampler with the chart route runs its chains on Julia's threads.**
+  `completion_warmup_mcmc(rngs, t; adaptation = :chart)` used threads only in the first stage. Learning and the
+  stream then stepped every chain from one task: a 25-chain fit on 16 threads kept 1.6 cores busy for 5,000 s of
+  its stream. The route now steps consecutive chains in groups, as many as `Threads.nthreads()` and no more than
+  the chains, at once between two barriers (every `rounds_per_batch` rounds). 25 chains on 16 threads make 13
+  groups, 12 of two chains. Start Julia with threads (`julia -t N`); there is no new keyword.
+  - The first group runs on the entries' own native functions (`online_group`). Each other group runs on a worker
+    built on a replicate of the target (`t.replicate()`, which `Target(built, plan; …)` provides). A worker holds
+    only the group entry, compiled with its replicate's model, NUTS and chart functions. The window, the store and
+    the barrier's work (`online_join`, `online_coordinate`) stay with the entries, on the calling task.
+  - The results' gradients, and the gradients at `draws` given without `GD`, are evaluated on the replicates'
+    tasks too.
+  - The draws, checks and every reported number but `elapsed_seconds` are the same for any number of threads:
+    every grouping gives `online_step`'s draws and states bit for bit. With one thread the call runs as before.
+  - `completion.groups` gives the chains of each group.
+  - A run saved with `checkpoint_dir` (0.1.47) may resume on another number of threads; it draws the same.
+  - The calling task now waits on the groups at every barrier, so a monitor task or `Timer` beside the call runs
+    there. Before, on Julia 1.10, one printed nothing between the first stage and the results. In the run below a
+    1 s `Timer` fired 59 times in 129 s, against 2 times in 191 s on one thread.
+  - Measured with `bench/route_threads.jl`, a synthetic hierarchical model of 385 coordinates (a gradient takes
+    0.085 ms) and 25 chains, on 12 threads with a 12-CPU share of a busy host. The call took 129 s instead of
+    192 s (1.48×): learning 69 s instead of 97 s (1.41×), the stream 47 s instead of 89 s (1.90×). The process kept
+    1.8 cores busy instead of 1.0. Building the 8 workers took 9 s of the call.
+  - The coordinator's work at the barriers stays on the calling task and bounds the gain. Run on one thread, it
+    took 66% of learning (the window, the refit, the step-size searches) and 38% of the stream (the window, the
+    store, the look). With every group at once, learning can then be at most 1.38× and the stream 2.15× faster.
+    The groups run every leapfrog step, so a model whose gradient costs more spends a larger share there.
+
+## 0.1.50
+
+- **`Target(built, plan; cells, progress = node)` shows what it is compiling.** A large model's gradient can take
+  minutes to compile, in one silent call until now. With a Treebars node the phases of each preparation appear under
+  it with their elapsed times, the native compile among them. The default `nothing` records nothing and prepares the
+  same target.
+- **ReactiveKernelsPPL's 0.1 floor rises from 0.1.406 to 0.1.422,** for the `progress` keyword of its
+  preparations. The 0.2 line, admitted since 0.1.46, is unchanged. ReactiveKernelsPPL 0.1.422 itself needs
+  ReactiveKernels 0.1.694 or later, or 0.2, and Treebars 0.1.14 or later.
+- **A checkpoint from 0.1.47 is refused by its schema.** The chart route's checkpoint schema is now 2: 0.1.48 added
+  keys to the state a save holds. A 0.1.47 save (schema 1) was accepted until now and its resume failed on a missing
+  `in_chart`. It is now refused before any RNG is read: "has checkpoint schema 1; this PreWarmupHMC reads 2".
+
+## 0.1.49
+
+- **Every chart refit, and the metric fit at a refit, now reads only the window's rows that carry weight, in every
+  target.** Until now only the effects chart's native refit did (0.1.32). The few-directions chart's native refit, the
+  metric fit and every emitted C++, wasm and JAX entry read all of the window's `rows` slots: 16,000 by default, 4,000
+  in a browser module built with a smaller window. An EpiNow2 run in such a module refits 22 times. Its refits would
+  now read at most 15,744 rows in all instead of 88,000.
+  - The weighted rows are taken in order and padded to 64, 128, 256, … rows with weight-0 copies of the last one. Once
+    that size reaches the window's, the refit reads the whole window. A refit therefore costs what its weighted rows
+    cost.
+  - `bench/online_refit_bound_cost.jl` times the refit on a toy at that module's size: 45 effects, a 4,000-row window
+    and `FewChartFamily(8)`. As a wasm32 module in Node it took 3.8 ms with 40 weighted rows, 30 ms with 680 and
+    87 ms with all 4,000. Before, every refit took the 4,000-row time.
+  - The bench also takes another model. EpiNow2's own refit ran natively with the module's draws as rows. It took
+    51 ms reading 512 rows, 96 ms reading 1,024, 184 ms reading 2,048 and 0.33 s reading all 4,000. Applied to that
+    run's 22 refits, those ratios bring the refits from 20.1 s to about 4 s. This is an estimate until the module is
+    rebuilt.
+  - Results change only by rounding: on a toy, the refit differs by about 1e-15 relative and the metric fit not at all.
+  - The emitted entries choose the size at run time, from one lazy branch per size (`jax.lax.cond` in JAX). In C++
+    each branch carries its own copy of the refit and the metric fit. A toy's step entry grows by 2–3% and takes
+    about twice as long to emit.
+- **Regenerate emitted entries:** the step and coordinate entries take a new binding, `metric_fit`.
+  `online_entries` and `online_closed_bindings` include it, but bindings assembled by hand must add it. The group
+  entry's bindings are unchanged.
+
+## 0.1.48
+
+- **One chain that no chart can hold no longer keeps the chart from the others.** A refit used to take
+  a chart only if every chain's point mapped into it and back. One chain at an extreme point, such as
+  a scale that overflows, failed that test at every refit, so no chain ever got a chart. Now only the
+  chains in the bulk must pass.
+  - **The other chain goes on in the model's own coordinates,** with its own step size. Its point is
+    tested again at every barrier, and it joins the chart with a newly searched step size once it fits.
+  - **Outside the chart it gives nothing to the pooled step size, stays in warm-up and keeps no draws.** A
+    chain that never joins is not counted; `completion` reports it with `stuck_reason = :outside_chart`,
+    or `:not_finite` if its log density is not finite.
+  - `carried_start` follows the same rule: one start that the carried chart does not hold no longer
+    sends every chain back to learning.
+  - **Regenerate emitted entries and start new states.** The state adds `in_chart`, one flag a chain. The
+    group entry also takes `in_chart` and `uncharted_var`, and the carried entry takes `bulk_band`.
+  - `PooledStep`, `pooled_round!` and `online_pooled` take `member`, one flag a chain (every chain by
+    default): a chain that is not a member adapts its own step size, gives the pool nothing and does not
+    end its warm-up. The compiled pooled step takes it as an input.
+
 ## 0.1.47
 
 - **A chart-route run can be resumed.** `WarmupHMC.completion_warmup_mcmc(rngs, target; adaptation = :chart, ...)`
@@ -48,7 +135,7 @@
   - The end still waits for the chains outside 4 times as long as the last mark took (`outwaited`), and a loss
     watched on fewer chains is noisier. So learning can still reach the cap: on a toy with two of four chains stuck,
     the resumable entries count the evidence from transition 104 but had not ended at a cap of 8,000. In
-    OutbreakNow's EpiNow2 fit (national seed 3) it now ends at transition 1,398 instead of 4,000.
+    a fit of a renewal-equation epidemic model it now ends at transition 1,398 instead of 4,000.
 - **Regenerate emitted entries and start a new state:** the state adds `held` and `held_since` (how many chains were in
   the bulk after the last segment, and since which transition). `online_end` and `online_ending` take the number of
   chains in the bulk (`n_in`) after `most`.

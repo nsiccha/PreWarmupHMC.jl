@@ -94,25 +94,104 @@ end
 draws_checked(draws, init, first_stage, d, n, rows) =
     throw(ArgumentError("`draws` must be a NamedTuple `(; D, GD, log_step, metric)`; `D` alone will do"))
 
-# The target's gradients at the draws, one evaluation a draw: NaN where the log density is not finite, so that the
-# chart's fit leaves that draw out.
-function draw_gradients(t::Target, D)
-    GD, g = similar(D), zeros(size(D, 1))
-    for j in axes(D, 2)
+# The chains in groups for `threads` of Julia's threads: consecutive chains, as many groups as threads and no more than
+# the chains, of `cld(n, groups)` chains (the last can hold fewer). A stretch between two barriers lasts as long as its
+# largest group, so groups of that size are all it takes: 25 chains on 16 threads are 13 groups, 12 of two chains.
+function chain_groups(n::Integer, threads::Integer)
+    per = cld(n, clamp(threads, 1, n))
+    [i:min(i + per - 1, n) for i in 1:per:n]
+end
+
+# `f(target, i)` for `i` in `items`, on as many tasks as `targets`, one target a task: the functions of a
+# ReactiveKernelsPPL model keep work space, so one task at a time may call each (`PreWarmupHMC.replicates`). The results
+# are in `items`' order; which task evaluates an item changes none of them.
+function threaded_map(f, targets, items)
+    out = Vector{Any}(undef, length(items))
+    k = min(length(targets), length(items))
+    @sync for slot in 1:k
+        Threads.@spawn for i in slot:k:length(items)
+            out[i] = f(targets[slot], items[i])
+        end
+    end
+    identity.(out)    # of the results' own type, as `map` gives it
+end
+
+# The target's gradients at the draws, one evaluation a draw, on the tasks of `targets` (replicates of the target): NaN
+# where the log density is not finite, so that the chart's fit leaves that draw out.
+function draw_gradients(targets, D)
+    GD = similar(D)
+    threaded_map(targets, collect(axes(D, 2))) do t, j
+        g = zeros(size(D, 1))
         v = Float64(t.density(g, D[:, j]))
         GD[:, j] .= isfinite(v) ? g : NaN
+        nothing
     end
     GD
 end
 
 # The draws' gradients and the target evaluations they cost: the caller's `GD` as given, nonfinite entries included,
 # for none, or the target's at the draws, one evaluation a draw, when the caller gave none.
-carried_gradients(t::Target, carried) =
-    carried.GD === nothing ? (draw_gradients(t, carried.D), size(carried.D, 2)) : (carried.GD, 0)
+carried_gradients(targets, carried) =
+    carried.GD === nothing ? (draw_gradients(targets, carried.D), size(carried.D, 2)) : (carried.GD, 0)
 
-# Why a chain that does not count was left out: its log density is not a number where it ended, it never ended its
-# warm-up, or it kept too few draws to count.
-left_out_reason(s, i) = !isfinite(s.F[i]) ? :not_finite : s.warming[i] != 0 ? :warming : :lagging
+# How the route steps its chains from one report to the next. With one group, all chains in one call of the step entry
+# (`online_step`). With more, the groups at once on Julia's threads, each with its own native functions: the first on
+# the entries' own (`online_group`), the others on workers built on replicates of the target, then the coordinator's
+# work at the barrier (`online_join`, `online_coordinate`). Every grouping gives `online_step`'s draws and states bit
+# for bit (warmuphmc-use topic 35, "Chains in groups"), so the route's result does not depend on the threads.
+struct ChainSteps{E}
+    entries::E
+    groups::Vector{UnitRange{Int}}
+    run::Vector{Any}    # run[g](seeds, record, chains) -> part, one per group
+end
+
+function chain_steps(ext, E, targets, groups)
+    length(groups) == 1 && return ChainSteps(E, groups, Any[])
+    workers = [ext.group_worker(E, targets[g]) for g in 2:length(groups)]
+    ext.prepare_group!(E, length(groups[1]))
+    foreach((w, g) -> ext.prepare_group!(w, length(g)), workers, groups[2:end])
+    run = Any[(seeds, record, chains) -> PreWarmupHMC.online_group(E, seeds, record, chains)]
+    for w in workers
+        push!(run, (seeds, record, chains) -> ext.worker_group(w, E, seeds, record, chains))
+    end
+    ChainSteps(E, groups, run)
+end
+
+# The coordinator's call that prepares the first stretch from a start (`online_step` does that inside its first call).
+# That call keeps no draw and takes no look.
+function prepare_first(c::ChainSteps, seeds, s)
+    record, r = PreWarmupHMC.online_coordinate(c.entries, seeds, s)
+    r.kept_count == 0 && isnan(r.look_row[1]) && !r.finished || error(
+        "the coordinator's first call kept $(r.kept_count) draws (look $(r.look_row[1]), finished $(r.finished)); " *
+        "it only prepares the first stretch")
+    record
+end
+
+# From one report to the next. A stop runs no stretch: `online_step` with `stop` takes its last look without one, and so
+# does the coordinator when no group has run. A state that no call has stepped yet (`online_start`'s, `carried_start`'s,
+# or a checkpoint of either) is prepared first, as `online_step` prepares it in its first call (the step-size searches,
+# or the start of the stream); every call leaves the state learning, sampling or ended (phase 1, 3 or 4). A stop on such
+# a state prepares nothing either: the coordinator's stop on it does what `online_step`'s does.
+unprepared(s) = s.phase == 0 || s.phase == 2
+
+function step_chains(c::ChainSteps, seeds, s; stop::Bool)
+    length(c.groups) == 1 && return PreWarmupHMC.online_step(c.entries, seeds, s; stop)
+    unprepared(s) && !stop && (s = prepare_first(c, seeds, s))
+    if !stop
+        parts = Vector{Any}(undef, length(c.groups))
+        # every group joins before the coordinator reads any part, also when one fails
+        @sync for g in eachindex(c.groups)
+            Threads.@spawn parts[g] = c.run[g](seeds, s, c.groups[g])
+        end
+        s = PreWarmupHMC.online_join(c.entries, s, parts, c.groups)
+    end
+    PreWarmupHMC.online_coordinate(c.entries, seeds, s; stop)
+end
+
+# Why a chain that does not count was left out: its log density is not a number where it ended, the chart the others
+# sampled in never held its point, it never ended its warm-up, or it kept too few draws to count.
+left_out_reason(s, i) = !isfinite(s.F[i]) ? :not_finite : !s.in_chart[i] ? :outside_chart :
+                        s.warming[i] != 0 ? :warming : :lagging
 
 const NO_CHECKS = (; n = 0, first_ess = nothing, waiting_for_rhat = 0, waiting_for_rhat_all = 0)
 
@@ -149,7 +228,9 @@ end
 # draws, divergences and steps, the checks so far, whether the run has finished and the seconds it took up to the save.
 # The variates are counter-based, so a run resumed from a save draws what one unstopped run draws.
 const CHECKPOINT = "cp_latest.jls"
-const CHECKPOINT_SCHEMA = 1
+# 2 from 0.1.50: 0.1.48's chart rule added keys to the entries' state (`in_chart`, `uncharted_var`, …), which a
+# schema-1 save (0.1.47) lacks.
+const CHECKPOINT_SCHEMA = 2
 
 checkpoint_files(dir) =
     isdir(dir) ? sort!(filter(f -> startswith(f, "cp_") && endswith(f, ".jls"), readdir(dir))) : String[]
@@ -317,12 +398,15 @@ function chart_completion(rngs, t; progress = nothing, description = "MCMC", on_
     on_progress === nothing || applicable(on_progress, (; phase = :first_stage, look = nothing)) ||
         throw(ArgumentError("on_progress must accept one event with fields phase and look"))
     with_progress(progress; description) do node
-        run_chart(ChartProgress(node, on_progress), rngs, t; kwargs...)
+        run_chart(ChartProgress(node, on_progress), rngs, t, Threads.nthreads(); kwargs...)
     end
 end
 
-function run_chart(p, rngs::AbstractVector, t::Target; init = missing, draws = nothing, min_completed = nothing,
-                   settings = nothing, family = nothing, first_stage::NamedTuple = (;),
+# `threads`: how many of Julia's threads the chains are spread over (`chain_groups`); the first stage's lanes take
+# `lanes`' own default.
+function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Threads.nthreads(); init = missing,
+                   draws = nothing, min_completed = nothing, settings = nothing, family = nothing,
+                   first_stage::NamedTuple = (;),
                    stop_requested = nothing, warn_divergent_fraction::Real = 0.01, checkpoint_dir = nothing,
                    resume::Bool = false, overwrite::Bool = false, checkpoint_interval = nothing, kwargs...)
     refuse(kwargs)
@@ -343,9 +427,16 @@ function run_chart(p, rngs::AbstractVector, t::Target; init = missing, draws = n
     saved === nothing || resume_checked(saved, t, n, settings, family)
     began = time_ns()
     ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
+    # The chains run in groups at once on Julia's threads, as many as the first stage's lanes use (`lanes`' `tasks`),
+    # each group with a target of its own: the functions of a ReactiveKernelsPPL model keep work space. The grouping
+    # changes no draw, so a resume may take other threads than the run it resumes.
+    threads >= 1 || throw(ArgumentError("threads must be at least 1, got $threads"))
+    groups = chain_groups(n, threads)
+    targets = PreWarmupHMC.replicates(t, min(n, threads))
+    grouped = length(groups) > 1
     if saved === nothing
         run, E, s = chart_start(p, ext, rngs, t, n, d; init, draws, settings, family, first_stage,
-                                probe = plan !== nothing)
+                                probe = plan !== nothing, targets, grouped)
         checks, finished = NO_CHECKS, false
         X = [Vector{Float64}[] for _ in 1:n]
         div = [Bool[] for _ in 1:n]
@@ -357,7 +448,7 @@ function run_chart(p, rngs::AbstractVector, t::Target; init = missing, draws = n
         s, E = saved.state, nothing
         if !finished
             phase!(p, :building_entries, "Building sampling entries")
-            E = PreWarmupHMC.online_entries(t; chains = n, run.settings, run.family)
+            E = PreWarmupHMC.online_entries(t; chains = n, run.settings, run.family, groups = grouped)
         end
         phase!(p, :starting, finished ? "Reopening the finished run from its checkpoint" :
                              "Resuming the chains from their checkpoint")
@@ -368,6 +459,7 @@ function run_chart(p, rngs::AbstractVector, t::Target; init = missing, draws = n
         save!(saves, run, began, s, X, div, steps, checks)
     end
     if !finished
+        stepping = chain_steps(ext, E, targets, groups)
         s.phase < 2 ? phase!(p, :learning, "Learning the chart") : phase!(p, :stream, "Sampling")
         unsaved = false
         while true
@@ -375,7 +467,7 @@ function run_chart(p, rngs::AbstractVector, t::Target; init = missing, draws = n
             # The state this call ends is the one a resume continues, so it is saved before the call.
             stop && unsaved && save!(saves, run, began, s, X, div, steps, checks)
             learning = s.phase < 2
-            s, r = PreWarmupHMC.online_step(E, run.seeds.warmup, s; stop)
+            s, r = step_chains(stepping, run.seeds.warmup, s; stop)
             if p.node !== nothing || p.observer !== nothing
                 report_step!(p, learning, s, r)
             end
@@ -401,7 +493,7 @@ function run_chart(p, rngs::AbstractVector, t::Target; init = missing, draws = n
         saves === nothing || s.stopped || save!(saves, run, began, s, X, div, steps, checks; finished = true)
     end
     chart_outcome(p, ext, t, run, s, X, div, steps, checks; min_completed, warn_divergent_fraction, began, saves,
-                  resumed = saved !== nothing)
+                  resumed = saved !== nothing, targets, groups)
 end
 
 # What a checkpoint keeps of the run, besides where it stands.
@@ -411,7 +503,8 @@ const RUN_KEYS = (:sampler, :schema, :names, :effects, :form, :coupled, :setting
 # A fresh run's start, before which its inputs are checked and after which the entries take over: the first stage, or
 # the chart fitted from `draws`, then the entries and their first state. Returns the run (`RUN_KEYS`), the entries and
 # that state.
-function chart_start(p, ext, rngs, t::Target, n, d; init, draws, settings, family, first_stage, probe::Bool)
+function chart_start(p, ext, rngs, t::Target, n, d; init, draws, settings, family, first_stage, probe::Bool, targets,
+                     grouped::Bool)
     pool = draws === nothing ? pool_matrix(init, d, n) : nothing
     settings = something(settings, default_settings(t; chains = n))
     settings.chains == n || throw(ArgumentError("`settings.chains` is $(settings.chains); there are $n RNGs"))
@@ -430,11 +523,11 @@ function chart_start(p, ext, rngs, t::Target, n, d; init, draws, settings, famil
     else
         phase!(p, :preparing_draws, "Preparing saved draws")
         stage = nothing
-        GD, initialization = carried_gradients(t, carried)
+        GD, initialization = carried_gradients(targets, carried)
         update_progress!(p.node, nothing; saved_draws = size(carried.D, 2))
     end
     phase!(p, :building_entries, "Building sampling entries")
-    E = PreWarmupHMC.online_entries(t; chains = n, settings, family)
+    E = PreWarmupHMC.online_entries(t; chains = n, settings, family, groups = grouped)
     if carried === nothing
         phase!(p, :starting, "Starting chains")
         s = PreWarmupHMC.online_start(E, stage.x; metric = stage.metric)
@@ -475,7 +568,7 @@ end
 # log densities, gradients and ESS evaluated here, and the completion WarmupHMC's quorum sampler reports. Throws
 # `WarmupHMC.CompletionQuorumError` with that outcome when the quorum is not met.
 function chart_outcome(p, ext, t::Target, run, s, X, div, steps, checks; min_completed, warn_divergent_fraction, began,
-                       saves, resumed)
+                       saves, resumed, targets, groups)
     phase!(p, :results, "Preparing results")
     n, d = length(X), length(t.names)
     stage = run.stage
@@ -488,17 +581,21 @@ function chart_outcome(p, ext, t::Target, run, s, X, div, steps, checks; min_com
     cut = Int(s.cut)
     costs = slot_costs(steps, s.counted, cut)
     # A counted chain's draws are its first `cut` kept draws, those the end's evidence read. The route reports no log
-    # density or gradient at a kept draw; they are evaluated here, one gradient a draw (`result_gradient_calls`).
-    results = map(enumerate(counted)) do (index, i)
+    # density or gradient at a kept draw; they are evaluated here, one gradient a draw (`result_gradient_calls`), the
+    # chains on the targets' tasks.
+    done, reported = Threads.Atomic{Int}(0), ReentrantLock()
+    results = threaded_map(targets, counted) do target, i
         P = reduce(hcat, X[i][1:cut]; init = zeros(d, 0))
         G, g = zeros(d, cut), zeros(d)
         lp = map(1:cut) do j
-            v = Float64(t.density(g, P[:, j]))
+            v = Float64(target.density(g, P[:, j]))
             G[:, j] .= g
             v
         end
         ess = [Float64(ext.online_coordinate_diagnostics(P[k, :], 1, cut)[1]) for k in 1:d]
-        p.node === nothing || update_progress!(p.node, nothing; results = "$index of $(length(counted)) chains")
+        index = Threads.atomic_add!(done, 1) + 1
+        p.node === nothing ||
+            lock(() -> update_progress!(p.node, nothing; results = "$index of $(length(counted)) chains"), reported)
         sampling = costs.retained[i]
         (; posterior_position = P, posterior_gradient = G, posterior_log_density = lp, ess,
          stepsize = Float64(s.step[i]), n_divergent_samples = count(div[i][1:cut]),
@@ -564,6 +661,9 @@ function chart_outcome(p, ext, t::Target, run, s, X, div, steps, checks; min_com
         first_stage = stage === nothing ? nothing :
                       (; stage.gradients, stage.below, stage.level, stage.timed, stage.status),
         seeds = (; first_stage = stage === nothing ? nothing : run.seeds.first_stage, run.seeds.warmup), run.settings,
+        # the chains stepped at once on Julia's threads, a group each (one group: all chains in one call); the draws are
+        # the same for every grouping
+        groups = [collect(g) for g in groups],
         selection_warning, checks,
         # the run's saves with `checkpoint_dir` (`nothing` without): where, how many this call wrote, whether it
         # resumed a saved run, and the seconds that run had taken up to the save it resumed from

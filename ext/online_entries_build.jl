@@ -168,12 +168,67 @@ struct NativeBookPooled <: Function
 end
 function (b::NativeBookPooled)(ended, acceptance, step, count, metric_since, step_count, step_weight, inverse_step,
                                log_step, step_lag, step_since, own_reports, own_steps, own_metric_since, own_step_since,
-                               own_start, completed, own_step, anchor, pool_settled, warming, arrived, own_gain,
+                               own_start, completed, own_step, anchor, pool_settled, warming, arrived, member, own_gain,
                                tolerance, target, growth)::BookPooledTuple
     tuple_of(transition!(b.prepared; ended, acceptance, step, count, metric_since, step_count,
                          step_weight, inverse_step, log_step, step_lag, step_since, own_reports, own_steps,
                          own_metric_since, own_step_since, own_start, completed, own_step, anchor, pool_settled,
-                         warming, arrived, own_gain, tolerance, target, growth), POOLED_OUTPUTS)
+                         warming, arrived, member, own_gain, tolerance, target, growth), POOLED_OUTPUTS)
+end
+
+# The metric fit at a refit, the learning barrier's `metric_fit` binding: `online_metric_update` of the window's rows
+# (`WX`, `WGX`, `WLP`, their segments `WS`) of weight `w`, mapped into the chart `fc` by `frame_rows` when `charted`,
+# against the watched rows `NX`, `NGX`, `NLP` (already in that frame) and their mask `watched`, from the metric `D`, `U`,
+# `S`. With `n` (a literal row count, or an expression of one) it reads only the window's rows of weight, gathered to `n`
+# rows as a refit's are (`online_gathered_rows`); with `n = nothing`, the whole window. One expression for every
+# target: the native binding runs it as a Julia function (`online_metric_fit_rows`), the closed one in a lazy branch a
+# size (`closed_metric_fit`).
+const METRIC_FIT_ARGUMENTS = (:WX, :WGX, :WLP, :w, :WS, :now, :NX, :NGX, :NLP, :watched, :D, :U, :S, :changed, :fc,
+                              :charted)
+const METRIC_FIT_OUTPUTS = (:D, :U, :S, :changed)
+function metric_fit_expr(frame_rows, n)
+    rows(M) = n === nothing ? M : :(online_gathered_rows($M, w, $n))
+    entries(v) = n === nothing ? v : :(online_gathered_entries($v, w, $n))
+    weights = n === nothing ? :w : :(online_gathered_weights(w, $n))
+    X, GX, LP, stamps = rows(:WX), rows(:WGX), entries(:WLP), entries(:WS)
+    rest = (:now, :NX, :NGX, :NLP, :watched, :D, :U, :S, :changed)
+    :(charted ? online_metric_update_framed($frame_rows($X, $GX, $LP, fc), $weights, $stamps, $(rest...)) :
+                online_metric_update($X, $GX, $LP, $weights, $stamps, $(rest...)))
+end
+@eval online_metric_fit_whole(frame_rows, $(METRIC_FIT_ARGUMENTS...)) = $(metric_fit_expr(:frame_rows, nothing))
+@eval online_metric_fit_rows(frame_rows, n, $(METRIC_FIT_ARGUMENTS...)) = $(metric_fit_expr(:frame_rows, :n))
+
+const MetricFitTuple = Tuple{Vector{Float64},Matrix{Float64},Vector{Float64},Bool}
+struct NativeMetricFit <: Function
+    frame_rows::Any
+end
+function (b::NativeMetricFit)(WX, WGX, WLP, w, WS, now, NX, NGX, NLP, watched, D, U, S, changed, fc,
+                              charted)::MetricFitTuple
+    N = length(w)
+    n = online_refit_size(online_count_positive(w), N)
+    n == N ? online_metric_fit_whole(b.frame_rows, WX, WGX, WLP, w, WS, now, NX, NGX, NLP, watched, D, U, S, changed,
+                                     fc, charted) :
+             online_metric_fit_rows(b.frame_rows, n, WX, WGX, WLP, w, WS, now, NX, NGX, NLP, watched, D, U, S, changed,
+                                    fc, charted)
+end
+
+# The `metric_fit` binding as a pure kernel, for the closed `frame_rows` of a window of `N` rows: a lazy branch for each
+# size of `online_refit_sizes(N)`, chosen by `online_refit_size` (the local `fit_rows`, computed once), the whole window
+# last.
+function closed_metric_fit(frame_rows::PureKernel, N::Integer)
+    fname, name = gensym(:online_frame_rows_kernel), gensym(:online_metric_fit)
+    Core.eval(@__MODULE__, :(const $fname = $(frame_rows.spec)))
+    call = metric_fit_expr(fname, nothing)
+    for n in reverse(online_refit_sizes(N)[1:end-1])
+        call = :(fit_rows == $n ? $(metric_fit_expr(fname, n)) : $call)
+    end
+    wants = Tuple(Symbol(:out_, o) for o in METRIC_FIT_OUTPUTS)
+    Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $name($(METRIC_FIT_ARGUMENTS...)) = begin
+        fit_rows = online_refit_size(online_count_positive(w), $(Int(N)))
+        fit = $call
+        $((:($w = fit[$i]) for (i, w) in enumerate(wants))...)
+    end))
+    PureKernel(getfield(@__MODULE__, name); have = METRIC_FIT_ARGUMENTS, want = wants)
 end
 
 """
@@ -202,6 +257,7 @@ function online_native_bindings(@nospecialize(t::Target), nuts, chart, steps; vg
        vg_model,
        vg_frame = NativeFrameVG(frame),
        chart.model_rows, chart.frame_rows, chart.sits, chart.model_points, chart.refit,
+       metric_fit = NativeMetricFit(chart.frame_rows),
        book_segment = NativeBookSegment(steps.segment_prepared),
        book_end = NativeBookEnd(steps.ending_prepared),
        book_pooled = NativeBookPooled(steps.pooled_prepared))
@@ -293,7 +349,7 @@ entry_built(E::OnlineEntries, kind::Symbol, part::Symbol = :compiled) =
 function online_state_exemplar(d, C, J, p, N, F, L, K, rank = 8; learn_slots::Integer = 10, max_depth::Integer = 10)
     k = min(d, rank)
     z, i, b, M = zeros(C), zeros(Int, C), fill(false, C), zeros(d, C)
-    head = (; phase = 0, R = M, F = z, G = M, X = M, LP = z, GX = M, log_step = z, next_t = i, control = zeros(L),
+    head = (; phase = 0, R = M, F = z, G = M, X = M, LP = z, GX = M, in_chart = fill(true, C), log_step = z, next_t = i, control = zeros(L),
        next_control = zeros(L), uncharted_centre = zeros(d), uncharted_var = ones(d), uncharted_rows = 0,
        inverse_mass = ones(d), metric_directions = zeros(d, k), metric_variances = ones(k),
        WX = zeros(N, d), WGX = zeros(N, d), WS = zeros(N), WLP = zeros(N), WC = zeros(N), wnext = 0,
@@ -369,8 +425,9 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol, rank, nu
                        initial = (v, v, zeros(d, k_metric), ones(k_metric), 0)))
     kind === :start && return start()
     kind === :carried && return merge(start(),
-                                      (; carried_control = zeros(L), carried_log_step = zeros(C), valid = false,
-                                         cfc = fc, XT = zeros(C, d), csits = false, GXT = zeros(C, d),
+                                      (; carried_control = zeros(L), carried_log_step = zeros(C),
+                                         cfc = fc, XT = zeros(C, d), GXT = zeros(C, d), inside = fill(false, C),
+                                         sitting = fill(false, C), sits_c = false, finite_c = false, one_X = zeros(1, d),
                                          cinto = frame(C), cand_R = zeros(d, C), cand_F = zeros(C),
                                          cand_G = zeros(d, C), saved_mass = v, saved_valid = fill(false, d),
                                          metric = (v, 0), saved_metric_mass = v))
@@ -400,7 +457,7 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol, rank, nu
         dim = 0, C = 0, charted = false, fc, single_count = 0, no_depth = 0, longest = 0, e = 0.0, seed_c = Int64(0),
         first_c = 0, normals = tapes(1, 0), new_next_t = 0, p0 = v, r0 = v, search_rounds = 0, search_max = 0.0,
         search_min = 0.0, search_floor = 0.0, search_settings = online_search_settings(0.8), found = (0.0, 0),
-        tries = 0, new_log_step = 0.0,
+        tries = 0, new_log_step = 0.0, holds_c = false, charted_c = false, mass_c = v, dirs_c = zeros(d, k_metric),
         # learn!
         threshold = 0.0, acceptance = zeros(C), steps_taken = zeros(Int, C), divergent = 0,
         NX = zeros(sC, d), NGX = zeros(sC, d), NLP = zeros(sC), rc = v, f_c = 0.0, gc = v,
@@ -411,7 +468,7 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol, rank, nu
         w = zeros(N), next_log_step = zeros(C), watched = bs, learn_edge = 0.0,
         row = zeros(online_trace_length(numbers)), taken = false, scored = false, train_w = zeros(N), refit_now = false,
         metric_edge = 0.0, metric_rows = (zeros(N), bs),
-        changed_frame = false, metric_changed = false, active_fc = fc, training_frame = frame(N),
+        changed_frame = false, metric_changed = false, active_fc = fc,
         watched_frame = frame(sC), updated_metric = (v, zeros(d, k_metric), ones(k_metric), false),
         new_effect = 0.0, new_population = 0.0, previous = fc, fit = refitted,
         new_control = zeros(L), nfc = fc, XT = zeros(C, d),
@@ -425,12 +482,16 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol, rank, nu
         mapped_one = (zeros(1, d), zeros(1, d), zeros(1)), LRX = zeros(1, d), LRGX = zeros(1, d), LRLP = zeros(1),
         new_count = 0, new_acc = 0.0, new_steps = 0, new_div = 0, learn_total = 0, per_chain = 0.0,
         # begin!, advance! (one leapfrog step of a tree, online_tree.jl) and land! (an ended transition across a refit)
+        pin_control = zeros(L), pin_mass = v, all_U = zeros(d * k_metric), own_control = zeros(L),
         new_PR = v, new_PF = 0.0, new_PG = v, new_Pacc = 0.0, new_Pn = 0, new_Pdiv = false, pin_U = zeros(d * k_metric),
         no_steps = 0, t_c = 0, leaf_count = 0, leaf_variates = tapes(1, D), q_c = v, lp_c = 0.0, g_c = v, im_c = v,
         U_flat = zeros(d * k_metric), S_c = zeros(k_metric), U_c = zeros(d, k_metric), control_c = zeros(L), fc_c = fc,
         leaf_column = 0, pinned = zeros(L), pfc = fc, from_pinned = (zeros(1, d), zeros(1, d), zeros(1)),
         land_X = zeros(1, d), land_GX = zeros(1, d), land_LP = zeros(1), cfc = fc, lands = false, into_now = frame(1),
         tree_hints(d, k_metric, D)...,
+        # chains outside the chart
+        sitting = bC, sits_c = false, was_in = bC, joined = bC, jfc = fc, into_one = frame(1), member = zeros(C),
+        chart_F = zeros(C), new_own = 0.0, join_round = 0,
         # stream_start!, stream!, step!
         N = 0, bad_step = bC, buf = 0, kept_F = zeros(B), kept_G = zeros(d, B),
         pool = (zeros(C), 0.0, zeros(C), 0.0), first_round = 0, yielded = false, next_batch = 0,
@@ -444,7 +505,7 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol, rank, nu
         one_X = zeros(1, d), one_GX = zeros(1, d), one_LP = zeros(1), kstamp = 0.0,
         kpushed = (zeros(N, d), zeros(N, d), zeros(N), zeros(N), 0, 0, zeros(N)),
         firsts = (0, 0.0), which = (bC, 0, 0.0), ffc = fc, RT = zeros(C, d), fpoints = zeros(C, d), kw = zeros(N),
-        kprev = fc, kfit = refitted, knew = zeros(L), knfc = fc, FXT = zeros(C, d), ktaken = false, everyone = bC,
+        kprev = fc, kfit = refitted, knew = zeros(L), knfc = fc, ktaken = false, everyone = bC,
         # the store and the look (online_ess.jl)
         store_columns = 0, stored_now = (zeros(Int, K * C), zeros(Int, C), 0), store_source = zeros(Int, K * C),
         due = (false, 0.0), reached = false, lwhich = (bC, 0, 0.0),
@@ -585,7 +646,7 @@ function build_entry_part(E::OnlineEntries, kind::Symbol, ::Val{:inputs})
     kind === :carried ? (; X0 = zeros(d, C), control = zeros(L), log_step = zeros(C), saved_mass = ones(d),
                           saved_valid = fill(false, d), rows = N, default_control,
                           effects, shared, form, flat_segments = F, trace_length = online_trace_length(q.numbers), buffer,
-                          learn_slots = 2 * q.n_seg, capacity = K, q.metric_rank, q.max_depth, data) :
+                          learn_slots = 2 * q.n_seg, capacity = K, q.metric_rank, q.max_depth, getfield(E, :inputs).bulk_band, data) :
     kind in (:draws, :scaled_draws) ? (; D = zeros(d, N), GD = zeros(d, N), logw = zeros(N), ndraws = N, chains = C, default_control,
                         effects, shared, form, q.min_rows, levels = q.levels, data) :
     kind === :frame ? (; D = zeros(d, N), GD = zeros(d, N), control = zeros(L), effects, shared, form, data) :
@@ -683,16 +744,7 @@ end
 function online_group_entries(step_inputs, bindings, q)
     out0 = online_group_out_exemplar(q.d, q.C, q.n_seg, q.rounds_per_batch)
     group_bindings = NamedTuple{GROUP_BINDINGS}(map(k -> bindings[k], GROUP_BINDINGS))
-    function group_of(C)
-        sized = merge(q, (; C))
-        record = merge(plan_state(sized), online_group_out_exemplar(q.d, C, q.n_seg, q.rounds_per_batch))
-        inputs = NamedTuple{(GROUP_FIXED..., GROUP_OUTPUTS...)}(map((GROUP_FIXED..., GROUP_OUTPUTS...)) do k
-            k === :seeds ? collect(eltype(step_inputs.seeds), 1:C) : k in GROUP_SLICED ? record[k] : step_inputs[k]
-        end)
-        entry = compile_state_transition(online_group_point, :group!, inputs; bindings = group_bindings,
-                                         hints = plan_hints(sized, :groups).group, outputs = GROUP_OUTPUTS)
-        entry, inputs
-    end
+    group_of(C) = online_group_entry(step_inputs, group_bindings, q, C)
     group, group_inputs = group_of(q.C)
     coordinate = compile_state_transition(online_coord_point, :coordinate!, merge(step_inputs, out0); bindings,
                                           hints = plan_hints(q, :groups).coord, outputs = (ONLINE_STATE..., :ran, ONLINE_REPORTS...))
@@ -713,6 +765,71 @@ struct GroupSteppers
 end
 with_stepper(f, s::GroupSteppers, C::Int) =
     lock(() -> f(get!(() -> s.prepare(C), s.prepared, C)), s.lock)
+
+# The group entry compiled for a group of `C` chains with the bindings `group_bindings` (`GROUP_BINDINGS`), and the
+# inputs it is compiled for: the step's inputs `step_inputs` and the state of the entries' plan `q` for `C` chains.
+function online_group_entry(step_inputs, group_bindings, q, C::Integer)
+    sized = merge(q, (; C))
+    record = merge(plan_state(sized), online_group_out_exemplar(q.d, C, q.n_seg, q.rounds_per_batch))
+    inputs = NamedTuple{(GROUP_FIXED..., GROUP_OUTPUTS...)}(map((GROUP_FIXED..., GROUP_OUTPUTS...)) do k
+        k === :seeds ? collect(eltype(step_inputs.seeds), 1:C) : k in GROUP_SLICED ? record[k] : step_inputs[k]
+    end)
+    entry = compile_state_transition(online_group_point, :group!, inputs; bindings = group_bindings,
+                                     hints = plan_hints(sized, :groups).group, outputs = GROUP_OUTPUTS)
+    entry, inputs
+end
+
+# Steps groups of the chains of entries `E` with the native functions of another `Target` of the same model (a
+# replicate: `t.replicate()`), so that groups on several workers can run at once. The groups of one `E` share its native
+# functions and run one after another (`online_group`); each worker has its own model, NUTS and chart buffers. A worker
+# holds only the group entry, prepared for each size of group it steps: the window, the store and the coordinator stay
+# with `E`, so a worker costs what a group's chains cost, not what the entries do. Its groups give `online_group`'s
+# parts bit for bit. Used by the chart route of WarmupHMC's quorum sampler (`PreWarmupHMCWarmupHMCExt`).
+struct GroupWorker
+    steppers::GroupSteppers
+end
+
+function group_worker(E::OnlineEntries, @nospecialize(t::Target))
+    source = getfield(E, :binding_source)
+    q = getfield(E, :plan)
+    source isa NativeEntryBindings && source.nuts === nothing || throw(ArgumentError(
+        "a group worker builds its own native functions: it needs entries built from a Target, without `bindings` " *
+        "or `nuts`"))
+    q.groups && q.prepare || throw(ArgumentError(
+        "a group worker steps the groups of entries built with `groups = true` and `prepare = true`"))
+    dimension(t) == q.d && t.effects == q.effects && t.shared == q.shared && t.form == q.form ||
+        throw(ArgumentError("a group worker's target must be a replicate of the entries' target: the same " *
+                            "coordinates, effects, shared values and forms"))
+    family = source.family
+    # as the entries' own bindings (`build_entry_part(E, :bindings, Val(:binding))`), with `t`'s native functions
+    nuts = PreWarmupHMC.segment_online_nuts(t; max_depth = q.max_depth, family)
+    (; advance_model, advance_frame) = advance_bindings(advance_prepared(nuts, min(q.d, q.metric_rank)), nuts, zeros(q.L))
+    maps = online_chart_maps(t, family; data = q.data)
+    bindings = (; variates = native_variates(), advance_model, advance_frame, maps.model_rows, maps.frame_rows, maps.sits)
+    step_inputs = entry_part(E, :step, :inputs)
+    GroupWorker(GroupSteppers(C -> prepare_with_data(first(online_group_entry(step_inputs, bindings, q, C))),
+                              Dict{Int,Any}(), ReentrantLock()))
+end
+
+# One group's step on `steppers` (`E`'s own, or a worker's): the inputs cut from `record` for `chains` as
+# `online_group_inputs` cuts them, the outputs `GROUP_OUTPUTS`.
+function group_step(steppers::GroupSteppers, E::OnlineEntries, seeds, record::NamedTuple, chains; data)
+    inputs = online_group_inputs(E, seeds, record, chains; data)
+    with_stepper(steppers, length(inputs.seeds)) do prepared
+        outputs_of(transition!(prepared; inputs...), GROUP_OUTPUTS)
+    end
+end
+
+# `online_group` on a worker, for `E`'s record.
+function worker_group(w::GroupWorker, E::OnlineEntries, seeds::AbstractVector{<:Integer}, record::NamedTuple,
+                      chains::AbstractVector{<:Integer}; data::NamedTuple = E.inputs.data)
+    online_grouped(E)
+    group_step(w.steppers, E, seeds, record, chains; data)
+end
+
+# Prepares the worker's group entry for groups of `C` chains, so that its first stretch does not.
+prepare_group!(w::GroupWorker, C::Integer) = (with_stepper(_ -> nothing, w.steppers, Int(C)); w)
+prepare_group!(E::OnlineEntries, C::Integer) = (with_stepper(_ -> nothing, online_grouped(E).steppers, Int(C)); E)
 
 function PreWarmupHMC.online_entries(model::NamedTuple; chains::Integer,
                                      settings::OnlineSettings = PreWarmupHMC.default_settings(model; chains),
@@ -1027,11 +1144,7 @@ chain_blocks(A::AbstractMatrix, C::Integer, chains) = A[:, chain_columns(A, C, c
 
 function PreWarmupHMC.online_group(E::OnlineEntries, seeds::AbstractVector{<:Integer}, record::NamedTuple,
                                    chains::AbstractVector{<:Integer}; data::NamedTuple = E.inputs.data)
-    G = online_grouped(E)
-    inputs = online_group_inputs(E, seeds, record, chains; data)
-    with_stepper(G.steppers, length(inputs.seeds)) do prepared
-        outputs_of(transition!(prepared; inputs...), GROUP_OUTPUTS)
-    end
+    group_step(online_grouped(E).steppers, E, seeds, record, chains; data)
 end
 
 # Every input of the group entry for the chains `chains` of `record`, as any host passes them: the blocks of those chains
@@ -1289,6 +1402,7 @@ function PreWarmupHMC.online_closed_bindings(@nospecialize(t::Target), model; ch
        search_frame = unpacking(search(chart.vg_frame, chart.record), SEARCH_ARGUMENTS, SEARCH_FOUND, unpack),
        vg_model, vg_frame = unpacking(chart.vg_frame.spec, (:position, :control), (:logdensity, :gradient), unpack),
        chart.model_rows, chart.frame_rows, chart.sits, chart.model_points, chart.refit,
+       metric_fit = closed_metric_fit(chart.frame_rows, N),
        book_segment = closed(steps.segment, NamedTuple(), (:lp_now, :acceptance, :log_step, :S, :LP, :now, :in_since,
                              :evidence, :keep, :forget, :band, :bulk_band, :target, :gain, :floor_log_step,
                              :learn_bulk), SEGMENT_OUTPUTS),
@@ -1298,7 +1412,7 @@ function PreWarmupHMC.online_closed_bindings(@nospecialize(t::Target), model; ch
        book_pooled = closed(steps.pooled, NamedTuple(), (:ended, :acceptance, :step, :count, :metric_since,
                             :step_count, :step_weight, :inverse_step, :log_step, :step_lag, :step_since, :own_reports,
                             :own_steps, :own_metric_since, :own_step_since, :own_start, :completed, :own_step, :anchor,
-                            :pool_settled, :warming, :arrived, :own_gain, :tolerance, :target, :growth), POOLED_OUTPUTS))
+                            :pool_settled, :warming, :arrived, :member, :own_gain, :tolerance, :target, :growth), POOLED_OUTPUTS))
 end
 
 PreWarmupHMC.online_closed_bindings(model::NamedTuple; chains::Integer,

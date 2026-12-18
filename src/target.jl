@@ -1,5 +1,6 @@
 """
-    Target(built, plan; cells, noise_log_scale = nothing, backend = AutoEnzyme(; mode = Enzyme.Reverse))
+    Target(built, plan; cells, noise_log_scale = nothing, backend = AutoEnzyme(; mode = Enzyme.Reverse),
+           progress = nothing)
 
 How the method sees a model: a bound and built ReactiveKernelsPPL model (`plan`, `built = build_kernel(plan)`)
 together with its cells.
@@ -52,6 +53,12 @@ It stops when no candidate reduces that error by at least 1% or the cell has use
 `noise_log_scale` names a scalar model value: the logarithm of the scale of the observation noise, where the model
 has one such scale as a parameter (`noise_log_scale = :sigma_ls` with `sigma_ls = log(sigma)` in the model). The
 stand-ins are then held in units of that scale. It, too, may depend on the shared parameters only.
+
+Compiling the model's gradient can take minutes for a large model. `progress` takes a Treebars node, on which every
+preparation shows its phases with their elapsed times: ReactiveKernelsPPL's "prepare the density program" and "prepare
+its gradient", with the native compile under the second, and "prepare the query program" and "prepare its derivative"
+for the cells' prior values (and, before the gradient, their centre features). The default `nothing` records nothing
+and prepares the same target. The copies that `replicate` makes record nothing.
 
 The fields: `names` (the unconstrained coordinates, in the model's packed order), `effects` and `shared` (their
 positions), `form` (per effect, the cell's `target`), `coupled` (per effect, whether its cell is coupled), and three
@@ -504,14 +511,14 @@ function (p::PreparedCentrePullback)(out, x, c)
     _apply_query_pullback!(out, p.prepared, seed, x)
 end
 
-function target_centres(built, plan, cells, blocks, effects, backend)
+function target_centres(built, plan, cells, blocks, effects, backend, progress = nothing)
     R = ReactiveKernelsPPL
     (; layout, slots, wanted, u0, query, exemplar) = centre_layout(built, plan, cells, blocks, effects)
     layout.width == 0 && return nothing
     single = length(wanted) == 1
     values! = PreparedCentreValues(query, single, blocks, slots)
     seed = _centre_seeds(exemplar, blocks, slots, single, zeros(length(effects), layout.width), exemplar)
-    pb = R.prepare_query_ad(R.prepare_ad_pullback, built, plan, Tuple(wanted), backend, seed, u0)
+    pb = R.prepare_query_ad(R.prepare_ad_pullback, built, plan, Tuple(wanted), backend, seed, u0; progress)
     pullback! = PreparedCentrePullback(pb, exemplar, values!, any(sl -> any(last, sl), slots))
     # Keep the number of cells and candidate names out of the native Target type.
     (; layout..., candidates = collect(Symbol, layout.candidates), sites = collect(Symbol, layout.sites),
@@ -519,7 +526,7 @@ function target_centres(built, plan, cells, blocks, effects, backend)
 end
 
 function Target(built, plan; cells::Union{Nothing,NamedTuple}, noise_log_scale::Union{Nothing,Symbol} = nothing,
-                backend = AutoEnzyme(; mode = Enzyme.Reverse))
+                backend = AutoEnzyme(; mode = Enzyme.Reverse), progress = nothing)
     cells = something(cells, (;))
     R = ReactiveKernelsPPL
     layout = built.layout
@@ -552,10 +559,10 @@ function Target(built, plan; cells::Union{Nothing,NamedTuple}, noise_log_scale::
     noise = noise_log_scale === nothing ? nothing : port(noise_log_scale)
     J = length(effects)
     u0 = zeros(d)
-    centres = target_centres(built, plan, cells, blocks, effects, backend)
+    centres = target_centres(built, plan, cells, blocks, effects, backend, progress)
 
     replicate = () -> Target(built, plan; cells, noise_log_scale, backend)
-    sampler = R.prepare_sampler(built, plan, u0; backend, warm = true)      # the gradient is compiled here
+    sampler = R.prepare_sampler(built, plan, u0; backend, warm = true, progress)    # the gradient is compiled here
     density = PreparedSamplerDensity(sampler)
 
     if isempty(wanted)                      # every location and log scale is a constant
@@ -578,7 +585,8 @@ function Target(built, plan; cells::Union{Nothing,NamedTuple}, noise_log_scale::
         throw(ArgumentError("`noise_log_scale` must name a scalar model value; `$noise_log_scale` has $(length(exemplar[noise])) entries"))
     prior = PreparedQueryPrior(query, single, blocks, locations, log_scales, noise)
     prepared = R.prepare_query_ad(R.prepare_ad_pullback, built, plan, selection, backend,
-                                  _query_seeds(exemplar, blocks, locations, log_scales, noise, single, zeros(J), zeros(J), 0.0), u0)
+                                  _query_seeds(exemplar, blocks, locations, log_scales, noise, single, zeros(J), zeros(J), 0.0), u0;
+                                  progress)
     pullback = PreparedQueryPullback(prepared, exemplar, single, blocks, locations, log_scales, noise)
 
     t = Target(names, effects, form, density, prior, pullback; replicate, coupled, centres)

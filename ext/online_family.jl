@@ -227,18 +227,17 @@ function online_chart_maps(@nospecialize(t::Target), ::EffectChartFamily; data::
        model_points = NativeModelPoints(maps))
 end
 
-# The rows of a window with weights `w` that the native refit reads: those of positive weight, in their order, then
-# copies of the last of them with weight 0 up to the next power of two (at least 64, at most the window's length),
-# so that a refit costs what its weighted rows cost, not what the whole window does, from a few prepared sizes. A row
-# of weight 0 adds nothing to the refit but rounding (its sums run over fewer terms). With no row of positive weight
-# the window is read whole.
+# The rows of a window with weights `w` that a native refit reads, by the same rule and helpers as the emitted entries
+# (`online_refit_size`, `online_weighted_index`, `online_gathered_weights`): those of positive weight, in their order,
+# then copies of the last of them with weight 0 up to 64, 128, … rows (at most the window's length), so that a refit
+# costs what its weighted rows cost, not what the whole window does, from a few prepared sizes. A row of weight 0 adds
+# nothing to the refit but rounding (its sums run over more terms). With no row of positive weight the window is read
+# whole.
 function online_weighted_rows(w::AbstractVector)
     N = length(w)
-    on = findall(>(0.0), w)
-    m = length(on)
-    n = m == 0 ? N : min(N, max(64, nextpow(2, m)))
+    n = online_refit_size(online_count_positive(w), N)
     n == N && return (; rows = collect(1:N), w = collect(Float64, w))
-    (; rows = vcat(on, fill(on[end], n - m)), w = vcat(Float64.(w[on]), zeros(n - m)))
+    (; rows = online_weighted_index(w, n), w = online_gathered_weights(w, n))
 end
 
 struct EffectChartRefit
@@ -335,9 +334,12 @@ online_constant(:online_effect_full_step, FULL_STEP)
 # (`name => expression` of the record `chart` and of `fc`, computed in the kernel); every other input from the record,
 # the input `i` being its field `rename[i]` when given, else `i`. With `valid` (an expression of `fc`), its one output
 # is `valid & output` (`sits`). With `finish`, its outputs are `finish`'s names, each the expression beside it of the
-# method's result `res`.
+# method's result `res`. With `bounded = N` (a refit over a window of `N` rows), the method reads only the window's rows
+# of weight `w`, gathered to their size (`online_refit_size`): one lazy branch per size (`online_refit_sizes(N)`), each
+# calling the method on `X`, `GX`, `w` and `chains` gathered to that size, the last on the whole window. The method
+# must be one that takes any number of rows.
 function chart_closed(method, bindings, before::Tuple, outputs; record, valid = nothing, rename::NamedTuple = (;),
-                      lets = (), after = (), finish = nothing, ignore::Tuple = ())
+                      lets = (), after = (), finish = nothing, ignore::Tuple = (), bounded = nothing)
     inputs = Tuple(method.program.inputs)
     given = Dict{Symbol,Any}(b => b for b in before if !(b in ignore))
     for (a, _) in after
@@ -362,7 +364,12 @@ function chart_closed(method, bindings, before::Tuple, outputs; record, valid = 
     for (a, ex) in lets
         push!(body, :($a = $ex))
     end
-    push!(body, :(res = $kname($((given[i] for i in inputs)...))))
+    if bounded === nothing
+        push!(body, :(res = $kname($((given[i] for i in inputs)...))))
+    else
+        push!(body, :(refit_rows = online_refit_size(online_count_positive(w), $(Int(bounded)))))
+        push!(body, :(res = $(chart_bounded_call(kname, inputs, given, Int(bounded)))))
+    end
     if finish !== nothing
         for (w, ex) in finish
             push!(body, :($w = $ex))
@@ -385,6 +392,22 @@ function chart_closed(method, bindings, before::Tuple, outputs; record, valid = 
     PureKernel(getfield(@__MODULE__, name); have, want)
 end
 
+# The call of a refit kernel `kname` with its inputs `given` (`chart_closed`) on the rows of weight of a window of `N`
+# rows: `refit_rows == n ? kname(<inputs gathered to n rows>) : …` for each size `n` below `N`, the whole window last.
+# `refit_rows`, the size read (`online_refit_size`), is a local of the kernel, assigned once before the call.
+function chart_bounded_call(kname, inputs, given, N::Int)
+    gathered(i, n) = i in (:X, :GX) ? :(online_gathered_rows($(given[i]), w, $n)) :
+                     i === :w ? :(online_gathered_weights(w, $n)) :
+                     i === :chains ? :(online_gathered_entries($(given[i]), w, $n)) : given[i]
+    :w in inputs || throw(ArgumentError("a bounded refit needs the window's weights `w`; the method takes $(inputs)"))
+    sizes = online_refit_sizes(N)
+    call = :($kname($((given[i] for i in inputs)...)))
+    for n in reverse(sizes[1:end-1])
+        call = :(refit_rows == $n ? $kname($((gathered(i, n) for i in inputs)...)) : $call)
+    end
+    call
+end
+
 # The effects chart's bindings as kernels, for a model written as graphs (`online_closed_bindings`): `model` holds its
 # kernels as they take `data`.
 function online_closed_chart_bindings(t::Target, family::EffectChartFamily, model; rows::Integer, settings::OnlineSettings,
@@ -399,7 +422,7 @@ function online_closed_chart_bindings(t::Target, family::EffectChartFamily, mode
     M = maps.methods
     constants = (:grid => online_effect_grid, :lambda_bam => online_effect_full_step)
     refit = chart_closed(methods.refit, row_bindings, (:X, :GX, :w, :chains, :levels), REFIT_OUTPUTS;
-                         record = online_effect_record, ignore = (:chains,),
+                         record = online_effect_record, ignore = (:chains,), bounded = rows,
                          rename = (; od = :cd, obeta = :cbeta, orho = :crho, om = :cm, oL = :cL),
                          after = map(c -> c.first => nameof(c.second), constants),
                           finish = (:out_control => :(online_chart_pack(fc.control, res.nd, res.nbeta, res.nrho, res.nm, res.nL)),

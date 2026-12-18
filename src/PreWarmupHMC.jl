@@ -211,7 +211,7 @@ prepared for the settings they are built with.
 
 The chain count of a call is the columns of `X0` for `start` and `carried`, of the state's `R` for the others. `seeds`,
 `carried`'s `log_step` and every input that holds one entry or one column a chain (the state's `F`, `X`,
-`log_step`, `next_t`, `warming`, `kept` and the like) must hold as many, or the call throws
+`in_chart`, `log_step`, `next_t`, `warming`, `kept` and the like) must hold as many, or the call throws
 `DimensionMismatch`: an emitted entry, which takes arrays of any length, returns status 1 and writes no output.
 """
 function online_entries end
@@ -245,7 +245,9 @@ A cold fallback discards the correction and fits its metric from the starts, as 
 
 Validates finite model states at `X0`, the family's `sits` on `X0` (`control[1] != 0`, finite entries, the family's
 own conditions such as a positive diagonal of `L`, and the round trip), and finite mapped frame states `(R, F, G)` via
-`frame_rows` (using only the `C` model evaluations at `X0`). On success returns a
+`frame_rows` (using only the `C` model evaluations at `X0`). Every start in the bulk, within `bulk_band` of the upper
+quartile of the starts' log densities, must pass; any other that does not starts outside the chart
+(`state.in_chart`, see [`online_step`](@ref)) with a step size searched there. On success returns a
 `phase = 2` state (`learned = true`, `learning = 1.0`, `control` installed) so [`online_step`](@ref) enters the
 pooled step-size stream directly; on any failure falls back cleanly to the cold `phase = 0` state (`control = 0`,
 `learned = false`, `learning = 0.0`).
@@ -441,10 +443,17 @@ on in the next. A learning segment ends with the first batch in which the chains
 its rows, and its acceptance over the segment sets its step size (a chain that ended none keeps its own). The chart
 and the metric are refitted at the end of a segment once the transitions have grown by the share
 `settings.refit_growth` since the last refit; a segment without a refit scores the current chart on its rows. The
-refit takes a chart if the chains' current points sit in it. A trajectory still running then finishes in the chart,
-metric and step size it started with; its draw then moves into the current chart, and if it does not sit there the
-chain stays at its point, as if the transition had been rejected. When learning ends, the stream starts every chain
-afresh, in the same call: that call keeps no draws and returns `phase = 3`, and the next one runs the stream.
+refit takes a chart if the current points of the chains in the bulk sit in it (map into it and back). A trajectory still
+running then finishes in the chart, metric and step size it started with; its draw then moves into the current chart,
+and if it does not sit there the chain stays at its point, as if the transition had been rejected. When learning ends,
+the stream starts every chain afresh, in the same call: that call keeps no draws and returns `phase = 3`, and the next
+one runs the stream.
+
+A chain outside the bulk may be at a point no chart can hold, for example where a scale overflows. It does not keep the
+chart from the others: it goes on in the model's own coordinates, on the diagonal `state.uncharted_var` and with its own
+step size (`state.in_chart` is false for it). Every barrier after that tests its point again. Once it sits in the chart
+the chain joins the others there, with a step size searched anew. Outside the chart it gives nothing to the pooled step
+size, stays in warm-up and keeps no draws, so a chain that never joins is not counted.
 
 During learning, a candidate chart is fit without the newest segment's transitions and compared with the current
 chart on them. Changes in shared positions or gradients reset the plateau clock, with uncertainty estimated across
@@ -500,7 +509,7 @@ The other chains end their warm-up and the run ends on their evidence.
 At `phase = 4` (`reports.finished == true`), `state.control` remains the frozen sampling chart, `state.X` holds every
 chain's final position in model coordinates, and `state.next_control` holds a chart refitted once from the stream's
 kept draws (falling back to `state.control` when fewer than the family's least number of rows, 32
-for [`EffectChartFamily`](@ref), are finite or the candidate fails `sits`), ready together with `log.(state.step)` (or `state.pool_log_step`) for a subsequent [`carried_start`](@ref).
+for [`EffectChartFamily`](@ref), are finite or the candidate fails `sits` for a chain in the chart), ready together with `log.(state.step)` (or `state.pool_log_step`) for a subsequent [`carried_start`](@ref).
 
 Neither fraction is a share of a preset warm-up length; there is none, and no report divides by `settings.cap`.
 
@@ -533,6 +542,9 @@ The result holds these chains only, in the order given: their state and what the
 Groups read nothing of each other, so emitted entries can run them at once (workers, devices), each from the same
 record. Natively the groups of one `E` run one after another, also when called from several tasks: they share the
 model's native functions, whose buffers one group uses at a time. The entry is prepared once for each size of group.
+The chart route of WarmupHMC's quorum sampler (`completion_warmup_mcmc(rngs, t; adaptation = :chart)`) runs its groups
+at once on Julia's threads: one on `E`, each other on a worker of its own, which holds the group entry only, compiled
+with the native functions of a replicate of the target (`t.replicate()`), and gives this function's parts bit for bit.
 """
 function online_group end
 
@@ -571,6 +583,10 @@ the state `online_step`'s `k`-th call returns from the same start (the first cal
 
 `stop`, `data` and `carried` are as for `online_step`. A `stop` after the groups have run keeps their stretch. The
 `reports` are `online_step`'s; `reports.kept_*` holds the draws kept since the last barrier.
+
+In learning, most of the coordinator's time goes to the refits. One is due whenever the transitions have grown by
+`refit_growth` since the last. The chart and the metric are then fitted from the window's rows that carry weight, not
+from all of its `rows` slots: their work grows with those rows. The chains wait for the refit at its barrier.
 
 The coordinator evaluates gradients only in the step-size searches, one chain after another. They cover every chain
 at the start and, after each learning segment, the chains not yet in the bulk (every chain where the chart or the
@@ -720,10 +736,12 @@ function online_segment end
 function online_ending end
 
 """
-    online_pooled(methods, P, ended, acceptance, step; arrived = trues(length(ended))) -> (; settled, P)
+    online_pooled(methods, P, ended, acceptance, step; arrived = trues(length(ended)), member = trues(length(ended))) -> (; settled, P)
 
 [`pooled_round!`](@ref) as a method: whether every chain has finished warming after the round, and the pooled state after it
-(a new [`PooledStep`](@ref); `P` is not changed). A chain's warm-up ends only where `arrived` is true (in the bulk).
+(a new [`PooledStep`](@ref); `P` is not changed). A chain's warm-up ends only where `arrived` is true (in the bulk). A chain
+whose `member` is false (outside the chart the others sample in) adapts its own step size, gives the pool nothing and
+does not end its warm-up.
 """
 function online_pooled end
 

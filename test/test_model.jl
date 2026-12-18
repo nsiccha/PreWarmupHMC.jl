@@ -1,3 +1,7 @@
+if Base.find_package("Treebars") !== nothing
+    import Treebars
+end
+
 @testset "a ReactiveKernelsPPL model with its cells" begin
     plan, built = toy_model()
     cells = (x = (location = :m, log_scale = :x_ls, target = 1.0),)
@@ -55,4 +59,34 @@
     out = fill(NaN, length(noisy.names))
     noisy.pullback(out, v, zeros(J), zeros(J), 2.5)
     @test out ≈ [0.0, 0.0, 2.5, zeros(J)...]
+end
+
+# `progress`: a Treebars node shows the phases of what `Target` compiles, under that node, and changes no result.
+if Base.find_package("Treebars") !== nothing
+    @testset "a target shows the phases of its preparation" begin
+        plan, built = toy_model()
+        cells = (x = (location = :m, log_scale = :x_ls, target = 1.0),)
+        plain = Target(built, plan; cells)
+        root = Treebars.initialize_progress!(:state; description = "host")
+        shown = Target(built, plan; cells, progress = root)
+        rows = split(Treebars.render_text(root), '\n')
+        row(label) = findfirst(contains(label), rows)
+        depth(label) = first(findfirst(r"[·▶✓↺✗⊘]", rows[row(label)]))
+        mine = ("prepare the density program", "prepare its gradient", "prepare the query program", "prepare its derivative")
+        @test issorted(map(row, mine)) && allequal(map(depth, mine)) && depth(first(mine)) > depth("host")
+        # ReactiveKernels' own phases, the native compile among them, under the gradient's
+        compile = "prepare, compile and check the derivative"
+        @test row("prepare its gradient") < row(compile) < row("prepare the query program")
+        @test depth(compile) > depth("prepare its gradient")
+        Treebars.finalize_progress!(root)
+
+        d, J = length(plain.names), length(plain.effects)
+        u = collect(range(-0.4, 0.6; length = d))
+        g, h = zeros(d), zeros(d)
+        @test shown.density(g, u) == plain.density(h, u) && g == h
+        out, want = zeros(d), zeros(d)
+        shown.pullback(out, u, ones(J), ones(J), 1.0)
+        plain.pullback(want, u, ones(J), ones(J), 1.0)
+        @test out == want && shown.names == plain.names
+    end
 end

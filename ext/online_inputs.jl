@@ -91,7 +91,7 @@ online_inputs_prepared(entry, bindings) =
 function online_entry_inputs_of(r, data::NamedTuple)
     start = (; r.default_control, r.effects, r.shared, r.form, data)
     step = (; r.effects, r.shared, r.form, r.default_control, r.band, r.bulk_band, r.min_rows, r.log_first_step, data)
-    (; start, carried = start, step)
+    (; start, carried = merge((; r.bulk_band), start), step)
 end
 
 # The record `ONLINE_INPUTS` natively from a layout, by the same @traceable functions as the entry's.

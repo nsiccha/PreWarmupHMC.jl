@@ -187,9 +187,9 @@ end
         @test typeof(ext.entry_part(E_eff_h, :maps, :binding).frame_rows.maps.prepared[(map_kind, 64)].workspace) === eff_map_type
     end
 
-    few_refit_type = typeof(ext.entry_part(E_few_1, :refit, :binding).refit.state.prepared[].workspace)
-    @test typeof(ext.entry_part(E_few_2, :refit, :binding).refit.state.prepared[].workspace) === few_refit_type
-    @test typeof(ext.entry_part(E_few_h, :refit, :binding).refit.state.prepared[].workspace) === few_refit_type
+    few_refit_type = typeof(ext.entry_part(E_few_1, :refit, :binding).refit.state.prepared[64].workspace)
+    @test typeof(ext.entry_part(E_few_2, :refit, :binding).refit.state.prepared[64].workspace) === few_refit_type
+    @test typeof(ext.entry_part(E_few_h, :refit, :binding).refit.state.prepared[64].workspace) === few_refit_type
     for map_kind in (:frame_rows, :sits)
         few_map_type = typeof(ext.entry_part(E_few_1, :maps, :binding).frame_rows.maps.prepared[(map_kind, 64)].workspace)
         @test typeof(ext.entry_part(E_few_2, :maps, :binding).frame_rows.maps.prepared[(map_kind, 64)].workspace) === few_map_type
@@ -205,6 +205,13 @@ end
     @test !ext.entry_built(E_lazy, :bindings, :binding)
     lazy_keys = sort!(collect(keys(ext.entry_part(E_lazy, :refit, :binding).refit.state.prepared)))
     @test lazy_keys == [64]
+    # So does the few-directions chart's (0.1.49): it reads the 48 weighted rows padded to 64, not the 200.
+    E_lazy_few = PreWarmupHMC.online_entries(t1_brm; chains = 2, settings = mksettings(t1_brm),
+                                             family = PreWarmupHMC.FewChartFamily(4), rows = 200)
+    D48b, GD48b = spec_draws(t1_brm, 48)
+    fit_lazy_few = PreWarmupHMC.draws_chart(E_lazy_few, D48b, GD48b; metric = :diagonal)
+    @test fit_lazy_few.used == 48 && fit_lazy_few.control[1] == 1.0
+    @test sort!(collect(keys(ext.entry_part(E_lazy_few, :refit, :binding).refit.state.prepared))) == [64]
 
     # Opt-in refit threading (0.1.34) preserves exact workspace types and matches single-threaded refit.
     E_thr = PreWarmupHMC.online_entries(t1_plain; chains = 2, settings = mksettings(t1_plain),

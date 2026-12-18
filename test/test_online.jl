@@ -732,6 +732,22 @@ end
                 @test rel([Q.inverse_step, Q.log_step], [P.inverse_step, P.log_step]) < 1e-13
             end
             @test P.pool_settled && P.warming == [true; true; falses(C - 2)] && exp(P.log_step) ≈ 0.3
+            # one chain outside the chart the others sample in (`member` false): the method, as the plain Julia, adapts its
+            # own step size, gives the pool nothing and does not end its warm-up, though its own step size would let a
+            # member end
+            member = [trues(C - 1); false]
+            acc, st = [fill(0.8, C - 1); 0.1], [fill(0.3, C - 1); 3.0]
+            P = P_ONLINE.PooledStep(log.(st); member)
+            for k in 1:6
+                out = Base.invokelatest(P_ONLINE.online_pooled, steps, P, trues(C), acc, st; member)
+                settled = P_ONLINE.pooled_round!(P, trues(C), acc, st; member)
+                Q = out.P
+                @test out.settled == settled && Q.pool_settled == P.pool_settled && Q.warming == P.warming
+                @test Q.own_step ≈ P.own_step && Q.anchor ≈ P.anchor && Q.step_count == P.step_count &&
+                      Q.completed == P.completed
+                @test rel([Q.inverse_step, Q.log_step], [P.inverse_step, P.log_step]) < 1e-13
+            end
+            @test P.pool_settled && P.warming == [falses(C - 1); true] && exp(P.log_step) ≈ 0.3
         end
     end
 
@@ -1141,6 +1157,67 @@ end
                                           max_rounds = 200_000)
             @test stuck_run.counted == [1, 3, 4] && last(stuck_run.trace)["chains_sampling"] == 3
             @test all(isfinite, stuck_run.draws)
+            # One chain starts at a point no chart can hold (a location of 1e200 overflows). The other three take the
+            # chart without it and end on their evidence, near the step size of the healthy run `s`. The chain outside
+            # goes on in the model's own coordinates: no kept draw, not counted, nothing for the pooled step size.
+            # Before, the chart stayed away from every chain and the run had not ended after 3000 calls.
+            x0_far = copy(x0)
+            x0_far[1, 4] = 1e200
+            on_entries(one) = (seeds, u) -> Base.invokelatest(P_ONLINE.online_group, E, seeds, u, one)
+            function far_run(groupings; group = on_entries)
+                u, rep = Base.invokelatest(P_ONLINE.online_start, E, x0_far), (; finished = false)
+                groupings === nothing || ((u, rep) = Base.invokelatest(P_ONLINE.online_coordinate, E, seeds, u))
+                calls, kept_X = 0, Vector{Float64}[]
+                while !rep.finished && calls < 2000
+                    calls += 1
+                    if groupings !== nothing
+                        g = groupings[mod1(calls, length(groupings))]
+                        parts = [group(one)(seeds, u) for one in g]
+                        u = Base.invokelatest(P_ONLINE.online_join, E, u, parts, g)
+                        u, rep = Base.invokelatest(P_ONLINE.online_coordinate, E, seeds, u)
+                    else
+                        u, rep = Base.invokelatest(P_ONLINE.online_step, E, seeds, u)
+                    end
+                    append!(kept_X, [rep.kept_X[:, j] for j in 1:rep.kept_count])
+                end
+                u, rep, kept_X
+            end
+            far, far_rep, far_X = far_run(nothing)
+            @test far_rep.finished && far.status == 0 && far.learned && far.learned_at < settings.cap && far.control[1] == 1.0
+            @test far.in_chart == Bool[1, 1, 1, 0] && far.counted == Bool[1, 1, 1, 0] && far.kept[4] == 0 && far.warming[4] > 0.5
+            @test far.rhat < 1.01 && far.ess_bulk >= 100 && all(x -> all(isfinite, x), far_X)
+            @test 0.5 < exp(far.pool_log_step - s.pool_log_step) < 2.0
+            @test all(s.in_chart)
+            # the same run with the chains in groups, bit for bit
+            far_g, _, far_gX = far_run(([[4], [1, 2, 3]], [[3, 4], [1, 2]]))
+            @test isequal(far_gX, far_X) && all(k -> isequal(far_g[k], far[k]), EXT_ONLINE.ONLINE_STATE)
+            # and with the groups on a worker of their own (`group_worker`, as WarmupHMC's chart route runs all but
+            # the first on Julia's threads), which slices the chain outside the chart and its diagonal as
+            # `online_group` does
+            w = Base.invokelatest(EXT_ONLINE.group_worker, E, t)
+            on_worker(one) = (seeds, u) -> Base.invokelatest(EXT_ONLINE.worker_group, w, E, seeds, u, one)
+            far_w, _, far_wX = far_run(([[4], [1, 2, 3]], [[3, 4], [1, 2]]); group = on_worker)
+            @test isequal(far_wX, far_X) && all(k -> isequal(far_w[k], far[k]), EXT_ONLINE.ONLINE_STATE)
+            # the plain loop keeps the same rule
+            far_plain = Base.invokelatest(P_ONLINE.online_warmup, t, x0_far, nuts, Xoshiro(2); settings, max_rounds = 200_000)
+            @test far_plain.chart !== nothing && far_plain.counted == [1, 2, 3] && all(isfinite, far_plain.draws)
+            # A carried chain at a location of 1e15, where the day's chart cannot hold it but the log density is finite:
+            # it starts outside. The chart the first call refits from the bulk holds its point, so it joins there, at the
+            # same point. Its density is still far below the bulk's, so it keeps no draw and does not count, and the
+            # other three end without it. (No start of this toy was seen to come back far enough to count.)
+            x_join = copy(s.X)
+            x_join[1, 4] = 1e15
+            u = Base.invokelatest(P_ONLINE.carried_start, E, x_join, s.next_control, log.(s.step))
+            @test u.phase == 2 && u.in_chart == Bool[1, 1, 1, 0] && isfinite(u.LP[4])
+            joined_at, calls, rep = 0, 0, (; finished = false)
+            while !rep.finished && calls < 2000
+                calls += 1
+                u, rep = Base.invokelatest(P_ONLINE.online_step, E, seeds .+ 100, u)
+                joined_at == 0 && u.in_chart[4] && (joined_at = calls)
+            end
+            @test joined_at == 1
+            @test rep.finished && u.status == 0 && all(u.in_chart)
+            @test u.counted == Bool[1, 1, 1, 0] && u.kept[4] == 0 && u.rhat < 1.01
             s2 = Base.invokelatest(P_ONLINE.carried_start, E, s.X, s.next_control, log.(s.step))
             @test s2.phase == 2 && s2.learned && s2.learning == 1.0 && s2.n_model_evaluations == 4
             saw_learn = false

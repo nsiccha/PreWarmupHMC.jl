@@ -374,6 +374,12 @@ end
     (selected[1], selected[2], selected[3], changed | (selected[4] > 0))
 end
 
+# `online_metric_update` of window rows in a chart's frame as the `frame_rows` binding gives them: `frame` is
+# `(R, F, G)`, the rows' positions, log densities and gradients there.
+@traceable function online_metric_update_framed(frame, w, stamps, now, NX, NGX, NLP, watched, D, U, S, changed)
+    online_metric_update(frame[1], frame[3], frame[2], w, stamps, now, NX, NGX, NLP, watched, D, U, S, changed)
+end
+
 # Validate a first-stage estimate before it becomes mutable sampler state.
 # Inactive columns are zero with unit variance. Active directions must be
 # orthonormal for the momentum transform to invert the velocity transform.

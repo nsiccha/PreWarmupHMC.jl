@@ -489,7 +489,9 @@ After each segment of `segment` transitions of every chain:
    `(s / now)^forget` ([`online_weights`](@ref));
 4. once at least `max(32, 2 (p + 1))` training draws have weight, the chart is refitted ([`refit_chart`](@ref)) when
    a refit is due (`refit_growth`, `online_refit_due`); otherwise the incumbent is scored on the watched draws.
-   Every chain must map into the candidate and back ([`chart_sits`](@ref)). With `ending = :evidence` the newest
+   Every chain in the bulk must map into the candidate and back ([`chart_sits`](@ref)). Any other that does not goes on
+   in the model's own coordinates, and joins at the end of the first segment or batch at which its point sits in the
+   chart; outside it, it keeps no draws and does not count. With `ending = :evidence` the newest
    segment is excluded from training and the candidate must score a finite loss on its watched draws, at most
    the current chart's loss if that is finite. The selected chart supplies the loss even if the current chart wins.
    The trace's `window_used` includes the eligible held-out rows.
@@ -554,6 +556,11 @@ function online_warmup(t::Target, x0::AbstractMatrix, nuts::OnlineTransition, rn
     chart = nothing
     old = Chart(t)
     control() = online_control(t, chart)
+    # A chain whose point a chart taken by the others does not hold goes on outside it: in the model's own coordinates,
+    # on the diagonal fitted there (`model_mass`), until its point sits in the chart (`join!`).
+    in_chart = trues(C)
+    model_control, model_mass = online_control(t, nothing), ones(d)
+    model_transition = initial_diagonal ? ((args...) -> nuts(args...; inverse_mass = model_mass)) : nuts
     counts = Dict("nuts" => 0, "first_step" => 0, "model_evaluations" => 0, "divergent" => 0)
     trace = Dict{String,Any}[]
 
@@ -564,10 +571,28 @@ function online_warmup(t::Target, x0::AbstractMatrix, nuts::OnlineTransition, rn
         push!(chains, OnlineChain(collect(Float64, x0[:, c]), f, g, x, lp, gx))
     end
     diagonal = initial_diagonal ? rules.start(x0, [ch.lp for ch in chains], stack(ch -> ch.gx, chains)) : nothing
-    vg(r) = online_value_and_gradient(nuts, t, control(), r)
+    function move(c, step)                                                  # chain `c`'s next transition
+        ch = chains[c]
+        in_chart[c] ? transition(ch.r, ch.f, ch.g, step, control(), draw_key!(rng, c)) :
+                      model_transition(ch.r, ch.f, ch.g, step, model_control, draw_key!(rng, c))
+    end
+    function join!()                                                        # returns which chains joined
+        joined = falses(C)
+        chart === nothing && return joined
+        for (c, ch) in enumerate(chains)
+            if !in_chart[c] && chart_sits(t, chart, reshape(ch.r, d, 1))
+                ch.x, ch.lp, ch.gx = copy(ch.r), ch.f, copy(ch.g)
+                into!(ch, t, chart)
+                in_chart[c] = joined[c] = true
+            end
+        end
+        joined
+    end
+    vg(r, c) = online_value_and_gradient(nuts, t, in_chart[c] ? control() : model_control, r)
     function search!(log_step, todo)
         R = reduce(hcat, [ch.r for ch in chains])
-        steps, used = first_step_size(vg, R, inverse_mass, draw_normals!(rng, nuts, d, todo), exp.(log_step); todo,
+        masses = stack(c -> in_chart[c] ? inverse_mass : model_mass, 1:C)
+        steps, used = first_step_size(vg, R, masses, draw_normals!(rng, nuts, d, todo), exp.(log_step); todo,
                                       target)
         counts["first_step"] += used
         log.(steps)
@@ -577,14 +602,20 @@ function online_warmup(t::Target, x0::AbstractMatrix, nuts::OnlineTransition, rn
     evidence || s.ending === :count || throw(ArgumentError("settings.ending is $(repr(s.ending)); :evidence or :count"))
     s.learn in (:bulk, :band) || throw(ArgumentError("settings.learn is $(repr(s.learn)); :bulk or :band"))
     carried = false
-    if carried_chart !== nothing && chart_valid(t, carried_chart) &&
-            all(ch -> all(isfinite, ch.x) && isfinite(ch.lp) && all(isfinite, ch.gx), chains) &&
-            chart_sits(t, carried_chart, reduce(hcat, [ch.x for ch in chains]))
-        mapped = [into!(OnlineChain(copy(ch.r), ch.f, copy(ch.g), copy(ch.x), ch.lp, copy(ch.gx)), t, carried_chart)
-                  for ch in chains]
-        if all(ch -> all(isfinite, ch.r) && isfinite(ch.f) && all(isfinite, ch.g), mapped)
+    if carried_chart !== nothing && chart_valid(t, carried_chart)
+        # as at a refit: the chains in the bulk must all sit in it, any other that does not starts outside it
+        start_lp = [isfinite(ch.lp) ? ch.lp : -Inf for ch in chains]
+        inside = isfinite.(start_lp) .& first(in_bulk(start_lp, d, s.bulk))
+        sitting = [all(isfinite, ch.x) && isfinite(ch.lp) && all(isfinite, ch.gx) &&
+                   chart_sits(t, carried_chart, reshape(ch.x, d, 1)) for ch in chains]
+        mapped = [sitting[c] ? into!(deepcopy(ch), t, carried_chart) : ch for (c, ch) in enumerate(chains)]
+        sitting .&= [all(isfinite, ch.r) && isfinite(ch.f) && all(isfinite, ch.g) for ch in mapped]
+        if any(inside) && all(sitting[inside])
             chart = copy(carried_chart)
-            chains = mapped
+            for c in findall(sitting)
+                chains[c] = mapped[c]
+            end
+            in_chart .= sitting
             carried = true
         end
     end
@@ -602,13 +633,14 @@ function online_warmup(t::Target, x0::AbstractMatrix, nuts::OnlineTransition, rn
         log_step = carried_log_step === nothing ? fill(NaN, C) :
                    carried_log_step isa Real ? fill(Float64(carried_log_step), C) :
                    collect(Float64, carried_log_step)
+        log_step[.!in_chart] .= NaN                                         # it was for the chart: search
         bad = [!(isfinite(l) && isfinite(exp(l)) && exp(l) > 0.0) for l in log_step]
         if any(bad)
             log_step[bad] .= log(8.0 * d^-0.25)
             log_step = search!(log_step, bad)
         end
     else
-        initial_diagonal && copyto!(inverse_mass, diagonal[2])
+        initial_diagonal && (copyto!(inverse_mass, diagonal[2]); copyto!(model_mass, diagonal[2]))
         log_step = search!(fill(log(8.0 * d^-0.25), C), trues(C))
     end
     while !carried && (evidence ? !(E.learned || capped) : transitions < learn_until)
@@ -619,13 +651,13 @@ function online_warmup(t::Target, x0::AbstractMatrix, nuts::OnlineTransition, rn
         new_rows = Tuple{Vector{Float64},Vector{Float64},Float64}[]          # chain by chain
         for (c, ch) in enumerate(chains)
             for k in 1:n
-                r, f, g, acc, nsteps, div = transition(ch.r, ch.f, ch.g, exp(log_step[c]), control(), draw_key!(rng, c))
+                r, f, g, acc, nsteps, div = move(c, exp(log_step[c]))
                 counts["nuts"] += nsteps
                 steps_taken[c] += nsteps
                 divergent += div
                 acceptance[c] += isfinite(acc) ? acc : 0.0
                 ch.r, ch.f, ch.g = r, f, g
-                if chart === nothing
+                if chart === nothing || !in_chart[c]
                     ch.x, ch.lp, ch.gx = copy(r), f, copy(g)
                 else
                     ch.x, ch.gx = model_gradient_from_frame(t, chart, r, g)
@@ -670,6 +702,7 @@ function online_warmup(t::Target, x0::AbstractMatrix, nuts::OnlineTransition, rn
         # window_used counts eligible rows. Only the older rows train an evidence-based candidate.
         train_w = evidence ? online_training_weights(w, W.S, transitions) : w
         found_anew = scored = false
+        was_in = copy(in_chart)
         can_fit = count(>(0), train_w) >= min_rows
         due = online_refit_due(Float64(transitions), refit_at, s.refit_growth)
         if can_fit && !due && evidence && (chart !== nothing || initial_diagonal)
@@ -683,10 +716,11 @@ function online_warmup(t::Target, x0::AbstractMatrix, nuts::OnlineTransition, rn
             end
         elseif can_fit && due
             refit_at = Float64(transitions)
-            X = reduce(hcat, [ch.x for ch in chains])
             previous = chart === nothing ? old : chart
             new_chart, info = fit_window(W, train_w, previous)
-            taken = chart_sits(t, new_chart, X)
+            # the chains in the bulk must all sit in it; one outside the bulk keeps no chart from the others
+            sitting = [chart_sits(t, new_chart, reshape(ch.x, d, 1)) for ch in chains]
+            taken = any(inside) && all(sitting[inside])
             if taken
                 candidate = new_draw_loss(t, new_chart, watched)
                 if evidence
@@ -718,20 +752,27 @@ function online_warmup(t::Target, x0::AbstractMatrix, nuts::OnlineTransition, rn
                 found_anew = chart === nothing
                 found_anew && fill!(inverse_mass, 1.0)
                 chart = new_chart
-                foreach(ch -> into!(ch, t, chart), chains)
+                for (c, ch) in enumerate(chains)
+                    into!(ch, t, sitting[c] ? chart : nothing)
+                end
+                in_chart .= sitting
             end
             on_segment === nothing || on_segment((; segment = segments, transitions, window = W, weights = train_w, edge,
                                                   learn_edge, arrived, inside, most, previous, refit = new_chart, info,
-                                                  taken, chart, chains))
+                                                  taken, chart, chains, in_chart))
         end
+        join!()
+        joined = in_chart .& .!was_in
+        row["chains_in_chart"] = count(in_chart)
         seed = gain_step.(log_step, acceptance, target)
         refit_diagonal = initial_diagonal && chart === nothing && !can_fit && row["window_used"] >= 2
         if refit_diagonal
             centre, variance = rules.fit(W.X, W.GX, w)
             diagonal = (centre, variance, row["window_used"])
             copyto!(inverse_mass, variance)
+            copyto!(model_mass, variance)
         end
-        again = (found_anew || refit_diagonal) ? trues(C) : .!arrived
+        again = (found_anew || refit_diagonal) ? trues(C) : .!arrived .| joined
         log_step = chart === nothing || found_anew ? seed :
             online_chart_steps(log_step, seed, again, acceptance, target, POOLED_STEP_GROWTH, POOLED_OWN_GAIN, log(1e-290))
         any(again) && (log_step = search!(log_step, again))
@@ -757,7 +798,7 @@ function online_warmup(t::Target, x0::AbstractMatrix, nuts::OnlineTransition, rn
         end
         push!(trace, row)
         if on_report !== nothing
-            report = (; segment = segments, transitions, chains, log_step, chart, window = W, lp_now,
+            report = (; segment = segments, transitions, chains, in_chart, log_step, chart, window = W, lp_now,
                        evidence = E, learning_reference, refit_at, capped, counts, row)
             if initial_diagonal
                 report = merge(report, (; uncharted_centre = diagonal[1], uncharted_var = diagonal[2],
@@ -778,7 +819,8 @@ function online_warmup(t::Target, x0::AbstractMatrix, nuts::OnlineTransition, rn
         rule = stop_rule === nothing ? nothing : (kept, round) -> stop_rule(kept, round, model_point)
         S = pooled_stream!(chains, step, control, transition, rng, counts; draws = rule === nothing ? s.draws : nothing,
                            stop_rule = rule, s.tolerance, target, s.rounds_per_batch, max_rounds,
-                           bulk_band = s.bulk * sqrt(d / 2), on_round, on_batch, barrier)
+                           bulk_band = s.bulk * sqrt(d / 2), on_round, on_batch, barrier,
+                           outside = (; in_chart, move, join!, search!))
         S.stopped === :rounds && error(stop_rule === nothing ?
             "the stream was stopped after $(S.rounds) rounds (max_rounds), before the median chain had $(s.draws) kept draws" :
             "the stream was stopped after $(S.rounds) rounds (max_rounds), before stop_rule ended it")
@@ -799,7 +841,7 @@ function online_warmup(t::Target, x0::AbstractMatrix, nuts::OnlineTransition, rn
             draws[:, k, j] .= model_point(q.r)
             steps[k, j], divergent[k, j], acceptance[k, j], completed[k, j] = q.steps, q.divergent, q.acceptance, q.round
         end
-        final_x = reduce(hcat, [model_point(ch.r) for ch in chains])
+        final_x = reduce(hcat, [in_chart[c] ? model_point(ch.r) : copy(ch.r) for (c, ch) in enumerate(chains)])
         Wk = OnlineWindow(d, window_size(s))
         all_kept = [(q.round, c, q) for c in 1:C for q in S.kept[c]]
         sort!(all_kept; by = item -> (item[1], item[2]))
@@ -818,7 +860,7 @@ function online_warmup(t::Target, x0::AbstractMatrix, nuts::OnlineTransition, rn
         if count(>(0), kw) >= min_rows
             previous = chart === nothing ? old : chart
             cand, _ = fit_window(Wk, kw, previous)
-            next_chart = chart_sits(t, cand, final_x) ? cand : chart
+            next_chart = all(c -> chart_sits(t, cand, final_x[:, [c]]), findall(in_chart)) ? cand : chart
         else
             next_chart = chart
         end
@@ -828,7 +870,8 @@ function online_warmup(t::Target, x0::AbstractMatrix, nuts::OnlineTransition, rn
                                       "sampler_transitions_min" => minimum(S.P.completed[firsts]),
                                       "sampler_transitions_max" => maximum(S.P.completed[firsts]),
                                       "rounds" => S.rounds, "pool_round" => pool_round,
-                                      "chains_sampling" => count(>(0), S.ended_round), "chains_counted" => length(counted),
+                                      "chains_sampling" => count(>(0), S.ended_round), "chains_in_chart" => count(in_chart),
+                                      "chains_counted" => length(counted),
                                       "draws_used" => n, "kept_draws" => kept, "ended_round" => S.ended_round,
                                       "transitions_per_chain" => S.P.completed, "step_size" => exp(S.P.log_step),
                                       "sampler_error" => S.P.error, "sampler_change" => S.P.change, "nuts" => counts["nuts"]))
@@ -836,7 +879,7 @@ function online_warmup(t::Target, x0::AbstractMatrix, nuts::OnlineTransition, rn
         duals = [DualAveraging(exp(log_step[c])) for c in 1:C]
         tuning = carried ? s.final : s.warm - transitions
         for (c, ch) in enumerate(chains), k in 1:tuning
-            r, f, g, acc, nsteps, div = nuts(ch.r, ch.f, ch.g, step[c], control(), draw_key!(rng, c))
+            r, f, g, acc, nsteps, div = move(c, step[c])
             counts["nuts"] += nsteps
             counts["divergent"] += div
             ch.r, ch.f, ch.g = r, f, g
@@ -847,20 +890,22 @@ function online_warmup(t::Target, x0::AbstractMatrix, nuts::OnlineTransition, rn
         push!(trace, Dict{String,Any}("transition" => transitions, "phase" => "step size", "ended" => ended,
                                       "learned_at" => learned_at, "step_size_median" => median(step),
                                       "step_size_min" => minimum(step), "step_size_max" => maximum(step),
-                                      "nuts" => counts["nuts"]))
-        counted, n = collect(1:C), s.draws
-        draws = zeros(d, n, C)
-        steps, divergent, acceptance, completed = zeros(Int, n, C), falses(n, C), zeros(n, C), zeros(Int, n, C)
-        for (c, ch) in enumerate(chains), k in 1:n
-            r, f, g, acc, nsteps, div = nuts(ch.r, ch.f, ch.g, step[c], control(), draw_key!(rng, c))
+                                      "chains_in_chart" => count(in_chart), "nuts" => counts["nuts"]))
+        counted, n = findall(in_chart), s.draws                             # a chain outside the chart does not count
+        K = length(counted)
+        draws = zeros(d, n, K)
+        steps, divergent, acceptance, completed = zeros(Int, n, K), falses(n, K), zeros(n, K), zeros(Int, n, K)
+        for (j, c) in enumerate(counted), k in 1:n
+            ch = chains[c]
+            r, f, g, acc, nsteps, div = move(c, step[c])
             ch.r, ch.f, ch.g = r, f, g
-            draws[:, k, c] .= model_point(r)
-            steps[k, c], divergent[k, c], acceptance[k, c] = nsteps, div, acc
+            draws[:, k, j] .= model_point(r)
+            steps[k, j], divergent[k, j], acceptance[k, j] = nsteps, div, acc
         end
-        final_x = reduce(hcat, [model_point(ch.r) for ch in chains])
+        final_x = reduce(hcat, [in_chart[c] ? model_point(ch.r) : copy(ch.r) for (c, ch) in enumerate(chains)])
         next_chart = chart
         counts["kept_nuts"] = sum(steps)
-        kept, step_size = fill(n, C), step
+        kept, step_size = [in_chart[c] ? n : 0 for c in 1:C], step[counted]
     end
     OnlineRun(chart, next_chart, final_x, counted, step_size, draws, steps, Matrix{Bool}(divergent), acceptance, completed, kept, trace, counts)
 end

@@ -2267,11 +2267,12 @@ end
 # batched-nuts 0.1.26: each chain's own step, reports from agreeing chains only (a chain that leaves keeps what it
 # gave), individual completion after the shared estimate settles, and each chain's count on its estimate's own clock.
 # Masks at the interface are Float64. One addition: a chain's warm-up ends only while it is in the bulk (`arrived`), so
-# that a chain still on its way in keeps no draws from there.
+# that a chain still on its way in keeps no draws from there. And another: a chain outside the chart (`member` 0) adapts
+# its own step size, and neither gives it to the pool nor ends its warm-up.
 @kernel online_pooled_point(ended, acceptance, step, count, metric_since, step_count, step_weight, inverse_step, log_step,
                             step_lag, step_since, own_reports, own_steps, own_metric_since, own_step_since, own_start,
                             completed, own_step, anchor,
-                            pool_settled, warming, arrived, tolerance, target, growth, own_gain) = begin
+                            pool_settled, warming, arrived, member, tolerance, target, growth, own_gain) = begin
     limit = log(tolerance)
     reach = 2.0 * log(growth)
     reports = ifelse.((ended .> 0.5) .& (warming .> 0.5), 1.0, 0.0)
@@ -2279,7 +2280,7 @@ end
     raw_implied = online_implied_all(acceptance, step, target, growth)
     next_own_step = online_own_next_all(own_step, raw_implied, reports, own_gain)
     log_own = log.(next_own_step)
-    pooling = ifelse.((warming .> 0.5) .& ifelse(pool_settled, false, true), 1.0, 0.0)
+    pooling = ifelse.((warming .> 0.5) .& (member .> 0.5) .& ifelse(pool_settled, false, true), 1.0, 0.0)
     middle = online_lane_median(log_own, pooling)
     agree = abs.(log_own .- middle) .<= reach
     pooled = ifelse.((pooling .> 0.5) .& agree, 1.0, 0.0)
@@ -2327,7 +2328,7 @@ end
     stable = held & (clusters > 1.0) & (2.0 * error < limit) & ifelse(behind, false, true)
     next_pool_settled = pool_settled | stable
     joins = log_own .+ 2.0 * log(exp(next_log_step)) .<= reach
-    freeze = (warming .> 0.5) .& (arrived .> 0.5) .& next_pool_settled .& ((pooled .> 0.5) .| joins)
+    freeze = (warming .> 0.5) .& (member .> 0.5) .& (arrived .> 0.5) .& next_pool_settled .& ((pooled .> 0.5) .| joins)
     next_warming = ifelse.(freeze, 0.0, warming)
     still_warming = online_sum(next_warming)
     settled = still_warming == 0.0
@@ -2398,7 +2399,7 @@ function PreWarmupHMC.online_step_methods(d::Integer, chains::Integer, rows::Int
         (; ended = v, acceptance = v, step = v, count = 0.0, metric_since = 0.0, step_count = 0.0, step_weight = 0.0,
            inverse_step = 0.0, log_step = 0.0, step_lag = 0.0, step_since = 0.0, own_reports = v, own_steps = v,
            own_metric_since = v, own_step_since = v, own_start = v, completed = v, own_step = ones(C), anchor = 0.0, pool_settled = false, warming = ones(C),
-           arrived = ones(C), own_gain = PreWarmupHMC.POOLED_OWN_GAIN, tolerance = Float64(settings.tolerance), target = PreWarmupHMC.ONLINE_TARGET,
+           arrived = ones(C), member = ones(C), own_gain = PreWarmupHMC.POOLED_OWN_GAIN, tolerance = Float64(settings.tolerance), target = PreWarmupHMC.ONLINE_TARGET,
            growth = PreWarmupHMC.POOLED_STEP_GROWTH);
         hints = (; n = 0.0, middle = 0.0, total_implied = 0.0, sums = (0.0, 0.0), behind = false, still_warming = 0.0,
                    raw_implied = v, next_own_step = v), outputs = POOLED_OUTPUTS)
@@ -2446,7 +2447,7 @@ function PreWarmupHMC.online_ending(m::OnlineStepMethods, E::PreWarmupHMC.Online
 end
 
 function PreWarmupHMC.online_pooled(m::OnlineStepMethods, P::PreWarmupHMC.PooledStep, ended, acceptance, step;
-                                    arrived = trues(length(ended)))
+                                    arrived = trues(length(ended)), member = trues(length(ended)))
     out = transition!(m.pooled_prepared; ended = Float64.(ended), acceptance = collect(Float64, acceptance),
                       step = collect(Float64, step), count = P.count, metric_since = P.metric_since, step_count = P.step_count,
                       step_weight = P.step_weight, inverse_step = P.inverse_step, log_step = P.log_step,
@@ -2455,7 +2456,7 @@ function PreWarmupHMC.online_pooled(m::OnlineStepMethods, P::PreWarmupHMC.Pooled
                       own_step_since = Float64.(P.own_step_since), own_start = Float64.(P.own_start),
                       completed = Float64.(P.completed),
                       own_step = copy(P.own_step), anchor = P.anchor, pool_settled = P.pool_settled, warming = Float64.(P.warming),
-                      arrived = Float64.(arrived), tolerance = P.tolerance, target = P.target)
+                      arrived = Float64.(arrived), member = Float64.(member), tolerance = P.tolerance, target = P.target)
     next = PreWarmupHMC.PooledStep(P.tolerance, P.target, out.next_count, out.next_metric_since, out.next_step_count,
                                    out.next_step_weight, out.next_inverse_step, out.next_log_step, out.next_step_lag,
                                    out.next_step_since, copy(out.next_own_reports), copy(out.next_own_steps),

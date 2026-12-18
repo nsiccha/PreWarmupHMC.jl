@@ -97,6 +97,9 @@ names the model value that is the logarithm of the noise scale: `Target(built, p
 BayesianRegressionModels' `rk_centering_cells` gives for it): its chart is then the Gaussian of those parameters
 alone.
 
+`Target` compiles the model's gradient, which can take minutes for a large model. Pass a Treebars node to see its
+phases: `with_progress(node -> Target(built, plan; cells, progress = node), :state; description = "Model")`.
+
 ## The lanes
 
 ```julia

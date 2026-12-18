@@ -140,7 +140,7 @@ end
             end
             for ch in c.chains
                 @test ch.status === (ch.chain_index in c.completed_chain_indices ? :completed : :stuck)
-                ch.status === :stuck && @test ch.stuck_reason in (:not_finite, :warming, :lagging)
+                ch.status === :stuck && @test ch.stuck_reason in (:not_finite, :outside_chart, :warming, :lagging)
             end
             s, X, looks = direct(reference, t8, pool8; settings = c.settings)
             @test rngs == reference
@@ -241,6 +241,100 @@ end
             @test all(r -> r.posterior_position == reduce(hcat, X[r.chain_index][1:s.cut]), e.outcome.results)
         end
 
+        @testset "chains in groups on Julia's threads: the same outcome as all chains in one call" begin
+            ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCWarmupHMCExt)
+            # as many groups as threads and no more than the chains, each of at most the largest group's size
+            @test ext.chain_groups(25, 16) == [i:min(i + 1, 25) for i in 1:2:25]
+            @test ext.chain_groups(8, 3) == [1:3, 4:6, 7:8] && ext.chain_groups(8, 4) == [1:2, 3:4, 5:6, 7:8]
+            @test ext.chain_groups(8, 1) == [1:8] && ext.chain_groups(4, 32) == [1:1, 2:2, 3:3, 4:4]
+            settings = PreWarmupHMC.default_settings(t8; chains = n8)
+            family = PreWarmupHMC.default_family(t8)
+            # The route on `threads` of Julia's threads (`run_chart`'s own argument, `Threads.nthreads()` from
+            # `completion_warmup_mcmc`): on one thread of Julia the groups' tasks run one after another, on more at once.
+            # Returns its outcome (a quorum error's too), the events its observer saw, how often it asked whether to stop
+            # (once a call of the entries) and how often by the call in which learning ended.
+            function route(threads; stop_after = typemax(Int), kwargs...)
+                events, polls, learned_at = [], Ref(0), Ref(0)
+                stop = () -> (polls[] += 1) > stop_after
+                function observe(event)
+                    push!(events, event)
+                    event.phase === :stream && event.look === nothing && (learned_at[] = polls[])
+                    true
+                end
+                p = ext.ChartProgress(nothing, observe)
+                out = try
+                    Base.invokelatest(ext.run_chart, p, [Xoshiro(300 + i) for i in 1:n8], t8, threads;
+                                      settings, family, stop_requested = stop, kwargs...)
+                catch e
+                    e isa WarmupHMC.CompletionQuorumError || rethrow()
+                    e.outcome
+                end
+                out, events, polls[], learned_at[]
+            end
+            # every field of the outcomes but the time and the groups, as `isequal` compares them (NaN equal to NaN)
+            function same((a, events_a), (b, events_b), _...)
+                ca, cb = a.completion, b.completion
+                @test propertynames(ca) == propertynames(cb)
+                for k in propertynames(ca)
+                    k in (:elapsed_seconds, :groups) || @test (k, isequal(getproperty(ca, k), getproperty(cb, k))) == (k, true)
+                end
+                @test isequal(a.results, b.results)
+                @test isequal(events_a, events_b)
+            end
+            one = route(1; init = pool8)
+            @test one[1].completion.groups == [collect(1:n8)] && one[1].completion.quorum_met
+            for threads in (2, 3, n8)
+                many = route(threads; init = pool8)
+                @test many[1].completion.groups == collect.(ext.chain_groups(n8, threads))
+                same(one, many)
+            end
+            # a stop at the first call (it prepares nothing: no step-size search), one in learning, one early in the
+            # stream and one halfway (no stretch runs in the call that stops; the last can end on the evidence of its
+            # final look), and starts from draws
+            calls_in_all, calls_in_learning = one[3], one[4]
+            @test 2 < calls_in_learning < calls_in_all
+            halfway = (calls_in_learning + calls_in_all) ÷ 2
+            for stop_after in (0, calls_in_learning ÷ 2, calls_in_learning + 1, halfway)
+                stopped = route(1; init = pool8, stop_after)
+                stop_after > calls_in_learning + 1 ||
+                    @test (stop_after, stopped[1].completion.stop_reason) == (stop_after, :stopped)
+                # the stream began in the call in which learning ended
+                @test (stop_after, any(e -> e.phase === :stream, stopped[2])) == (stop_after, stop_after >= calls_in_learning)
+                same(stopped, route(3; init = pool8, stop_after))
+            end
+            D, GD = fit_draws(one[1])
+            same(route(1; draws = (; D, GD)), route(3; draws = (; D, GD)))
+            # a stop at the first call from draws starts no stream: the start's gradients only, no look
+            for draws in ((; D, GD), (; D, GD, metric = :unit))
+                stopped = route(1; draws, stop_after = 0)
+                @test stopped[1].completion.stop_reason === :stopped && stopped[1].completion.result_gradient_calls == 0
+                same(stopped, route(3; draws, stop_after = 0))
+            end
+            # the route's gradients at the draws, evaluated on the targets' tasks when the caller gives none
+            same(route(1; draws = (; D)), route(3; draws = (; D)))
+            # a run saved with `checkpoint_dir` and resumed on other threads draws what one unstopped run draws: from
+            # the start's save (a stop at the first call, so the resume prepares it) and from one early in the stream,
+            # each way round
+            for stop_after in (0, calls_in_learning + 1), (before, after) in ((1, 3), (3, 1))
+                dir = mktempdir()
+                stopped = route(before; init = pool8, stop_after, checkpoint_dir = dir)[1]
+                @test (stop_after, before, stopped.completion.stop_reason) == (stop_after, before, :stopped)
+                resumed = route(after; checkpoint_dir = dir, resume = true, settings = nothing, family = nothing)[1]
+                @test resumed.completion.checkpoint.resumed
+                @test (stop_after, before, isequal(resumed.results, one[1].results),
+                       isequal(resumed.completion.checks, one[1].completion.checks)) == (stop_after, before, true, true)
+            end
+            # `completion_warmup_mcmc` takes Julia's threads; with more than one, the groups run at once
+            if Threads.nthreads() > 1
+                rngs = [Xoshiro(300 + i) for i in 1:n8]
+                out = complete(rngs, t8; adaptation = :chart, init = pool8, settings, family)
+                @test out.completion.groups == collect.(ext.chain_groups(n8, Threads.nthreads()))
+                @test isequal(out.results, one[1].results) && isequal(out.completion.checks, one[1].completion.checks)
+            else
+                @test_skip Threads.nthreads() > 1
+            end
+        end
+
         @testset "only fresh checks meeting both ESS targets count towards an R-hat wait" begin
             ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCWarmupHMCExt)
             settings = PreWarmupHMC.default_settings(t8; chains = 4, ess = 40.0, rhat = 1.05)
@@ -272,11 +366,13 @@ end
             D = randn(Xoshiro(7), d8, 5)
             GD = fill(NaN, d8, 5)               # supplied values are kept as given, nonfinite ones included
             GD[:, 2] .= 1.0
-            G, cost = Base.invokelatest(ext.carried_gradients, counted, (; D, GD))
+            G, cost = Base.invokelatest(ext.carried_gradients, [counted], (; D, GD))
             @test calls[] == 0 && cost == 0 && isequal(G, GD)
-            G, cost = Base.invokelatest(ext.carried_gradients, counted, (; D, GD = nothing))
+            G, cost = Base.invokelatest(ext.carried_gradients, [counted], (; D, GD = nothing))
             @test calls[] == size(D, 2) && cost == size(D, 2)
-            @test isequal(G, Base.invokelatest(ext.draw_gradients, t8, D)) && all(isfinite, G)
+            @test isequal(G, Base.invokelatest(ext.draw_gradients, [t8], D)) && all(isfinite, G)
+            # on the tasks of several replicates, the same gradients
+            @test isequal(G, Base.invokelatest(ext.draw_gradients, PreWarmupHMC.replicates(t8, 3), D))
         end
 
         @testset "draws that give no chart: the chains start cold from them, and the completion says so" begin
@@ -435,6 +531,10 @@ end
             foreign = mktempdir()     # a save of another sampler, as WarmupHMC's adaptive payload starts
             ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCWarmupHMCExt)
             Base.invokelatest(ext.atomic_serialize, joinpath(foreign, "cp_latest.jls"), (; schema_version = 6))
+            older = mktempdir()     # this run's save as an older schema says it, as 0.1.47 wrote it (schema 1)
+            saved = Base.invokelatest(ext.deserialize, joinpath(dir, "cp_latest.jls"))
+            Base.invokelatest(ext.atomic_serialize, joinpath(older, "cp_latest.jls"),
+                              merge(saved, (; schema = ext.CHECKPOINT_SCHEMA - 1)))
             rngs = fresh()
             for (target, kw, needle) in (
                     (t8, (; checkpoint_dir = dir), "`resume = true`"),               # a run is there: say what to do
@@ -448,7 +548,8 @@ end
                      "`settings` differ"),
                     (t8, (; checkpoint_dir = dir, resume = true, family = PreWarmupHMC.FewChartFamily(2)), "`family` differs"),
                     (shifted, (; checkpoint_dir = dir, resume = true), "another model or other data"),
-                    (t8, (; checkpoint_dir = foreign, resume = true), "not written by the chart route"))
+                    (t8, (; checkpoint_dir = foreign, resume = true), "not written by the chart route"),
+                    (t8, (; checkpoint_dir = older, resume = true), "has checkpoint schema 1; this PreWarmupHMC reads 2"))
                 e = refusal(() -> complete(rngs, target; adaptation = :chart, init = pool8, kw...))
                 @test e isa ArgumentError && occursin(needle, e.msg)
             end

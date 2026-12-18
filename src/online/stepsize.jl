@@ -87,27 +87,30 @@ Stan's first-step heuristic per chain: from `step0` (one per chain or one for
 all) the step size is doubled while one leapfrog step from the chain's position `r0[:, c]` is accepted with
 probability `target` (0.8 by default) or more, or halved until it is. `momentum[:, c]` are the chain's standard normal variates (supplied by
 the caller, divided here by `sqrt(inverse_mass)`); `value_and_gradient(r)` returns the log density at `r` and its
-gradient. `todo` restricts the search to some chains; the others keep `step0`. Every round evaluates every chain, and
+gradient. With an inverse mass per chain (a matrix, a column a chain) it is called as `value_and_gradient(r, c)`. `todo` restricts the search to some chains; the others keep `step0`. Every round evaluates every chain, and
 `gradients` counts them.
 """
-function first_step_size(value_and_gradient, r0::AbstractMatrix, inverse_mass::AbstractVector, momentum::AbstractMatrix,
+function first_step_size(value_and_gradient, r0::AbstractMatrix, inverse_mass::AbstractVecOrMat, momentum::AbstractMatrix,
                          step0; todo::AbstractVector{Bool} = trues(size(r0, 2)), target::Real = ONLINE_TARGET)
     d, C = size(r0)
     steps = collect(Float64, step0 isa Real ? fill(Float64(step0), C) : step0)
+    each = inverse_mass isa AbstractMatrix
+    mass(c) = each ? view(inverse_mass, :, c) : inverse_mass
+    evaluate(r, c) = each ? value_and_gradient(r, c) : value_and_gradient(r)
     p0 = momentum ./ sqrt.(inverse_mass)
     l0, g0 = zeros(C), zeros(d, C)
     for c in 1:C
-        l0[c], g = value_and_gradient(view(r0, :, c))
+        l0[c], g = evaluate(view(r0, :, c), c)
         g0[:, c] .= g
     end
-    h0 = [-l0[c] + 0.5 * sum(inverse_mass .* view(p0, :, c) .^ 2) for c in 1:C]
+    h0 = [-l0[c] + 0.5 * sum(mass(c) .* view(p0, :, c) .^ 2) for c in 1:C]
     function accepted(e)
         out = falses(C)
         for c in 1:C
             ph = view(p0, :, c) .+ 0.5 .* e[c] .* view(g0, :, c)
-            l1, g1 = value_and_gradient(view(r0, :, c) .+ e[c] .* inverse_mass .* ph)
+            l1, g1 = evaluate(view(r0, :, c) .+ e[c] .* mass(c) .* ph, c)
             p1 = ph .+ 0.5 .* e[c] .* g1
-            a = exp(min(0.0, h0[c] - (-l1 + 0.5 * sum(inverse_mass .* p1 .^ 2))))
+            a = exp(min(0.0, h0[c] - (-l1 + 0.5 * sum(mass(c) .* p1 .^ 2))))
             out[c] = (isfinite(a) ? a : 0.0) >= target
         end
         out

@@ -40,7 +40,7 @@
 # a family's refit reads (the effects chart's `levels`) are the entries' inputs, passed to `refit` on every call.
 
 # The state the entries carry, in the order `start` and `carried` return it and `step` takes it.
-const ONLINE_STATE = (:phase, :R, :F, :G, :X, :LP, :GX, :log_step, :next_t, :control, :next_control, :uncharted_centre,
+const ONLINE_STATE = (:phase, :R, :F, :G, :X, :LP, :GX, :in_chart, :log_step, :next_t, :control, :next_control, :uncharted_centre,
     :uncharted_var, :uncharted_rows, :inverse_mass, :metric_directions, :metric_variances, :WX, :WGX, :WS,
     :WLP, :WC, :wnext, :wfilled, :lp_now, :learning_reference, :refit_at, :in_since, :ring, :losses, :mark, :since, :last_move, :held, :held_since, :learned, :transitions, :segments,
     :LX, :LGX, :LLP, :Lcount, :Lacc, :Lsteps, :Ldiv, :learned_at, :n_nuts, :n_first_step, :n_model_evaluations, :n_divergent, :n_kept_divergent, :n_kept_nuts, :step, :pool_count,
@@ -121,6 +121,7 @@ end
     LP = online_copy(F)
     GX = online_copy(G)
     log_step = online_zeros(C)
+    in_chart = online_bools(C, true)
     next_t = online_int_zeros(C)
     WX = online_zeros_matrix(rows, dim)
     WGX = online_zeros_matrix(rows, dim)
@@ -218,7 +219,7 @@ end
     metric_applied = 0
     look_row = online_nan_fill(8)
     $(TREE_INIT.args...)
-    return phase, R, F, G, X, LP, GX, log_step, next_t, control, next_control, uncharted_centre, uncharted_var,
+    return phase, R, F, G, X, LP, GX, in_chart, log_step, next_t, control, next_control, uncharted_centre, uncharted_var,
            uncharted_rows, inverse_mass, metric_directions, metric_variances, WX, WGX, WS, WLP, WC, wnext, wfilled,
            lp_now, learning_reference, refit_at, in_since, ring, losses, mark, since, last_move, held, held_since, learned, transitions, segments, LX, LGX, LLP,
            Lcount, Lacc, Lsteps, Ldiv, learned_at, n_nuts, n_first_step,
@@ -232,8 +233,8 @@ end
 end
 
 # Carried-chart start: validates a carried `control` against `X0`, maps `(X0, LP, GX)` into the carried frame without
-# extra model gradients, and enters `phase = 2` (`learned = true`, `learning = 1.0`) directly; any invalid or
-# non-sitting chart falls back cleanly to the cold `phase = 0` state. So does a `control` whose length is not the
+# extra model gradients, and enters `phase = 2` (`learned = true`, `learning = 1.0`) directly; any invalid chart, or one a
+# chain in the starts' bulk does not sit in, falls back cleanly to the cold `phase = 0` state. So does a `control` whose length is not the
 # family's (yesterday's chart for a model of another dimension): it is never read, so a target that takes
 # arrays of any length (C++, wasm) cannot read past its end.
 @kernel online_carried_phase(X0, control, log_step, saved_mass, saved_valid) = begin
@@ -241,7 +242,7 @@ end
 end
 
 @eval @kernel online_carried_start!(s, rows, default_control, effects, shared, form, flat_segments, trace_length,
-                                     buffer, learn_slots, capacity, metric_rank, max_depth, data) = begin
+                                     buffer, learn_slots, capacity, metric_rank, max_depth, bulk_band, data) = begin
     starts = s.X0
     carried_control = s.control
     carried_log_step = s.log_step
@@ -271,24 +272,37 @@ end
     learning = 0.0
     saved_metric_mass = online_fill(dim, 1.0)
     metric_applied = 0
-    # `sits` also says whether the control holds a chart at all (non-zero flag, finite numbers, the family's checks)
-    valid = online_frame_finite(X, LP, GX) & (length(carried_control) == length(default_control))
-    if valid
+    in_chart = online_bools(C, true)
+    # `sits` also says whether the control holds a chart at all (non-zero flag, finite numbers, the family's checks).
+    # As at a refit, the chains in the bulk must all sit in the chart; any other that does not starts outside it.
+    if length(carried_control) == length(default_control)
         cfc = online_frame_control(carried_control, effects, shared, form, data)
-        XT = online_transpose(X)
-        csits = sits(XT, cfc)
-        if csits
+        inside = online_start_bulk(LP, bulk_band)
+        sitting = online_bools(C, false)
+        for c in 1:C
+            one_X = online_column_rows(X, c)
+            sits_c = sits(one_X, cfc)
+            finite_c = online_column_finite(X, GX, LP, c)
+            sitting = online_with_entry(sitting, c, sits_c & finite_c)
+        end
+        if online_bulk_sits(sitting, inside)
+            XT = online_transpose(X)
             GXT = online_transpose(GX)
             cinto = frame_rows(XT, GXT, LP, cfc)
             cand_R = online_transpose(cinto[1])
             cand_F = online_copy(cinto[2])
             cand_G = online_transpose(cinto[3])
-            if online_frame_finite(cand_R, cand_F, cand_G)
+            for c in 1:C
+                finite_c = online_column_finite(cand_R, cand_G, cand_F, c)
+                sitting = online_with_entry(sitting, c, sitting[c] & finite_c)
+            end
+            if online_bulk_sits(sitting, inside)
                 control = online_copy(carried_control)
-                R = online_copy(cand_R)
-                F = online_copy(cand_F)
-                G = online_copy(cand_G)
-                log_step = online_copy(carried_log_step)
+                R = online_pick_columns(sitting, cand_R, X)
+                F = online_pick_entries(sitting, cand_F, LP)
+                G = online_pick_columns(sitting, cand_G, GX)
+                in_chart = online_copy(sitting)
+                log_step = online_carried_steps(carried_log_step, sitting)
                 metric = online_carried_metric(saved_mass, saved_valid, dim)
                 saved_metric_mass = online_copy(metric[1])
                 metric_applied = metric[2] + 0
@@ -406,7 +420,7 @@ end
     stopped = false
     look_row = online_nan_fill(8)
     $(TREE_INIT.args...)
-    return phase, R, F, G, X, LP, GX, log_step, next_t, control, next_control, uncharted_centre, uncharted_var,
+    return phase, R, F, G, X, LP, GX, in_chart, log_step, next_t, control, next_control, uncharted_centre, uncharted_var,
            uncharted_rows, inverse_mass, metric_directions, metric_variances, WX, WGX, WS, WLP, WC, wnext, wfilled,
            lp_now, learning_reference, refit_at, in_since, ring, losses, mark, since, last_move, held, held_since, learned, transitions, segments, LX, LGX, LLP,
            Lcount, Lacc, Lsteps, Ldiv, learned_at, n_nuts, n_first_step,
@@ -546,7 +560,7 @@ const STEP_FIXED = (:seeds, :n_seg, :max_depth, :effects, :shared, :form, :defau
     :stop, :data)
 # The model and its chart (`online_native_bindings` in online_entries_build.jl).
 const STEP_BINDINGS = (:variates, :advance_model, :advance_frame, :search_model, :search_frame, :vg_model, :vg_frame,
-    :model_rows, :frame_rows, :sits, :model_points, :refit, :book_segment, :book_end, :book_pooled)
+    :model_rows, :frame_rows, :sits, :model_points, :refit, :metric_fit, :book_segment, :book_end, :book_pooled)
 
 # The state of a group's chains that a group changes, in the order `group` returns it.
 const GROUP_CHAINS = (:R, :F, :G, :X, :LP, :GX, :next_t, :step, :start, :PR, :PF, :PG, :Pacc, :Pn, :Pdiv, TREE_STATE...,
@@ -560,13 +574,13 @@ const GROUP_CHAINS = (:R, :F, :G, :X, :LP, :GX, :next_t, :step, :start, :PR, :PF
 const GROUP_OUT = (:r_round, :r_acc, :r_step, :r_n, :g_X, :g_F, :g_G, :g_round, :g_acc, :g_steps, :g_div, :g_n, :w_div, :ran)
 # What a group reads besides: the fixed inputs it uses and the last barrier's values.
 const GROUP_FIXED = (:seeds, :n_seg, :max_depth, :effects, :shared, :form, :target, :growth, :own_gain,
-    :rounds_per_batch, :data, :phase, :control, :inverse_mass, :metric_directions, :metric_variances,
-    :warming, :own_step, :rounds, :log_step)
+    :rounds_per_batch, :data, :phase, :control, :inverse_mass, :metric_directions, :metric_variances, :uncharted_var,
+    :in_chart, :warming, :own_step, :rounds, :log_step)
 const GROUP_BINDINGS = (:variates, :advance_model, :advance_frame, :model_rows, :frame_rows, :sits)
 # The inputs of a group's entry that hold one block a chain, its outputs among them. It shares the others with every
 # other group.
 const GROUP_OUTPUTS = (GROUP_CHAINS..., GROUP_OUT...)
-const GROUP_SLICED = (:seeds, :warming, :own_step, :log_step, GROUP_OUTPUTS...)
+const GROUP_SLICED = (:seeds, :in_chart, :warming, :own_step, :log_step, GROUP_OUTPUTS...)
 
 # Each point's parameters, in order.
 const STEP_PARAMS = (STEP_FIXED..., ONLINE_STATE..., ONLINE_REPORTS..., STEP_BINDINGS...)
@@ -579,7 +593,7 @@ const COORD_PARAMS = (STEP_FIXED..., ONLINE_STATE..., GROUP_OUT..., ONLINE_REPOR
 # the check a `seeds` one short ran one chain fewer and returned status 0. The blocks of a kind a chain (the store
 # `KS`, the learning buffer `LX`, a batch's `r_*` and `g_*`) are sized by run-time settings and left to the bounds
 # checks.
-const CHAIN_ENTRIES = (:seeds, :F, :LP, :log_step, :next_t, :lp_now, :step, :own_reports, :own_steps,
+const CHAIN_ENTRIES = (:seeds, :F, :LP, :in_chart, :log_step, :next_t, :lp_now, :step, :own_reports, :own_steps,
     :own_metric_since, :own_step_since, :own_start, :completed, :own_step, :warming, :settled_pooled, :start, :PF,
     :Pacc, :Pn, :Pdiv, :ended_round, :kept, :kept_divergent, :counted, :kstored, :Lcount, :Lacc, :Lsteps, :Ldiv, :r_n, :g_n, :w_div,
     :ran, TREE_ENTRIES...)
@@ -606,7 +620,8 @@ online_statements(blocks...) =
 # call, on the chains' metric with acceptance threshold `target` and the rule's own bounds
 # (220 rounds, 1e6, 1e-250, the floor 1e-290). Each searched chain reads the standard normals of its next number.
 # Every chain's log step size goes through `log(max(step, 1e-290))`. The gradients counted: two per chain, then one per
-# chain in every round while any chain moves.
+# chain in every round while any chain moves. A chain outside the chart (`in_chart`) is searched in the model's own
+# coordinates, on the diagonal its trajectories run on (`begin!`).
 const ROUTINE_SEARCH = :(search!(todo) = begin
     dim = size(R, 1)
     C = length(seeds)
@@ -630,12 +645,16 @@ const ROUTINE_SEARCH = :(search!(todo) = begin
             next_t[c] = new_next_t
             p0 = online_column(normals[1], 1)
             r0 = online_column(R, c)
-            if charted
-                found = search_frame(p0, r0, inverse_mass, metric_directions, metric_variances, fc,
+            holds_c = in_chart[c]
+            charted_c = charted & holds_c
+            mass_c = online_pick(holds_c, inverse_mass, uncharted_var)
+            dirs_c = online_matrix_if(metric_directions, holds_c)
+            if charted_c
+                found = search_frame(p0, r0, mass_c, dirs_c, metric_variances, fc,
                                      search_settings, e, target, search_rounds,
                                      search_max, search_min, search_floor)
             else
-                found = search_model(p0, r0, inverse_mass, metric_directions, metric_variances, fc,
+                found = search_model(p0, r0, mass_c, dirs_c, metric_variances, fc,
                                      search_settings, e, target, search_rounds,
                                      search_max, search_min, search_floor)
             end
@@ -688,7 +707,9 @@ const LEARN_ROUNDS = quote
                 one_R = online_column_rows(PR, c)
                 one_G = online_column_rows(PG, c)
                 one_F = online_entry_vector(PF, c)
-                if charted
+                holds_c = in_chart[c]
+                charted_c = charted & holds_c
+                if charted_c
                     mapped_one = model_rows(one_R, one_G, one_F, fc)
                     LRX = online_copy(mapped_one[1])
                     LRGX = online_copy(mapped_one[2])
@@ -720,6 +741,33 @@ const LEARN_ROUNDS = quote
                 new_step = exp(log_step[c])
                 step[c] = new_step
                 begin!(c, next_round)
+            end
+        end
+    end
+end
+
+# The chains outside the chart (`in_chart` false: their point did not sit when it was taken) whose point sits in it now go
+# into it. `R`, `F`, `G` of such a chain are its model coordinates, log density and gradient. Only at a barrier, so that a
+# group reads nothing of the other chains in between.
+const JOIN_CHAINS = quote
+    if (control[1] != 0.0) & !online_all(in_chart)
+        jfc = online_frame_control(control, effects, shared, form, data)
+        for c in 1:C
+            if !in_chart[c]
+                one_R = online_column_rows(R, c)
+                sits_c = sits(one_R, jfc)
+                if sits_c
+                    one_G = online_column_rows(G, c)
+                    one_F = online_entry_vector(F, c)
+                    into_one = frame_rows(one_R, one_G, one_F, jfc)
+                    new_R = online_row(into_one[1], 1)
+                    R[:, c] = new_R
+                    new_F = online_first(into_one[2])
+                    F[c] = new_F
+                    new_G = online_row(into_one[3], 1)
+                    G[:, c] = new_G
+                    in_chart[c] = sits_c
+                end
             end
         end
     end
@@ -788,6 +836,7 @@ const LEARN_BARRIER = quote
     taken = false
     scored = false
     changed_frame = false
+    was_in = online_copy(in_chart)
     new_effect = online_nan(0.0)
     new_population = online_nan(0.0)
     train_w = online_training_weights(w, WS, t_now)
@@ -818,8 +867,15 @@ const LEARN_BARRIER = quote
         fit = refit(WX, WGX, train_w, WC, levels, previous)
         new_control = online_copy(fit[1])
         nfc = online_frame_control(new_control, effects, shared, form, data)
-        XT = online_transpose(X)
-        taken = sits(XT, nfc)
+        # The chains in the bulk must all sit in the candidate, each held to its own point's size. A chain outside
+        # the bulk that does not sit goes on in the model's own coordinates (`in_chart`) and keeps no chart from the others.
+        sitting = online_bools(C, false)
+        for c in 1:C
+            one_X = online_column_rows(X, c)
+            sits_c = sits(one_X, nfc)
+            sitting[c] = sits_c
+        end
+        taken = online_bulk_sits(sitting, inside)
         if taken
             fresh = frame_rows(NX, NGX, NLP, nfc)
             losses_new = online_new_draw_loss(fresh[1], fresh[3], watched, effects, shared)
@@ -846,13 +902,17 @@ const LEARN_BARRIER = quote
             changed_frame = online_frame_changed(control, new_control)
             control = online_copy(new_control)
             next_control = online_copy(control)
+            XT = online_transpose(X)
             GXT = online_transpose(GX)
             into = frame_rows(XT, GXT, LP, nfc)
-            R = online_transpose(into[1])
-            F = online_copy(into[2])
-            G = online_transpose(into[3])
+            R = online_pick_columns(sitting, online_transpose(into[1]), X)
+            F = online_pick_entries(sitting, into[2], LP)
+            G = online_pick_columns(sitting, online_transpose(into[3]), GX)
+            in_chart = online_copy(sitting)
         end
     end
+    $(online_statements(JOIN_CHAINS)...)
+    joined = online_newly(was_in, in_chart)
     # Until the first full fit is possible, refresh at every barrier. The window can replace all its rows
     # without growing. Its newest segment is safe to use here: only the next segment will score this metric.
     # Once a full fit competes, keep the winner of the held-out comparison.
@@ -868,22 +928,23 @@ const LEARN_BARRIER = quote
     # coordinates, including rows collected before the most recent chart change. A metric is
     # fitted only when a refit is due (`online_refit_due`), as the chart is: its fit reads
     # the window's rows too, so a fit at every barrier would cost learning time quadratic
-    # in its length. Between refits the metric stays.
+    # in its length. Between refits the metric stays. The fit (`metric_fit`) reads only the
+    # window's rows of weight, as the refit does, mapped into the chart if there is one; the
+    # watched rows are mapped here.
     metric_changed = changed_frame & true
     if refit_now
         metric_edge = online_upper_quartile(lp_now) - bulk_band
         metric_rows = online_metric_bulk(train_w, WLP, watched, NLP, metric_edge)
         if (online_count_positive(metric_rows[1]) >= 2) & (online_count(metric_rows[2]) >= 2)
+            active_fc = online_frame_control(control, effects, shared, form, data)
             if control[1] != 0.0
-                active_fc = online_frame_control(control, effects, shared, form, data)
-                training_frame = frame_rows(WX, WGX, WLP, active_fc)
                 watched_frame = frame_rows(NX, NGX, NLP, active_fc)
-                updated_metric = online_metric_update(training_frame[1], training_frame[3], training_frame[2],
-                    metric_rows[1], WS, t_now, watched_frame[1], watched_frame[3], watched_frame[2], metric_rows[2],
-                    inverse_mass, metric_directions, metric_variances, changed_frame)
+                updated_metric = metric_fit(WX, WGX, WLP, metric_rows[1], WS, t_now, watched_frame[1],
+                    watched_frame[3], watched_frame[2], metric_rows[2], inverse_mass, metric_directions,
+                    metric_variances, changed_frame, active_fc, true)
             else
-                updated_metric = online_metric_update(WX, WGX, WLP, metric_rows[1], WS, t_now, NX, NGX, NLP,
-                    metric_rows[2], inverse_mass, metric_directions, metric_variances, changed_frame)
+                updated_metric = metric_fit(WX, WGX, WLP, metric_rows[1], WS, t_now, NX, NGX, NLP, metric_rows[2],
+                    inverse_mass, metric_directions, metric_variances, changed_frame, active_fc, false)
             end
             inverse_mass = online_copy(updated_metric[1])
             metric_directions = online_copy(updated_metric[2])
@@ -898,7 +959,7 @@ const LEARN_BARRIER = quote
     again = online_bools(C, true)
     if !metric_changed
         for c in 1:C
-            again = online_with_entry(again, c, !arrived[c])
+            again = online_with_entry(again, c, (!arrived[c]) | joined[c])
         end
     end
     if charted
@@ -955,7 +1016,8 @@ end
 # A chain's next trajectory, starting in round `at_round` (online_tree.jl): a fresh tree, pinned to the variates of
 # its next number, the chart's control and the metric as they are now, from the chain's point. Its first leapfrog
 # step is taken in round `at_round` (`advance!`); `PR`, `PF`, `PG` hold the integrator's point until the round in
-# which it ends, and `Pn` the leapfrog steps it has taken so far.
+# which it ends, and `Pn` the leapfrog steps it has taken so far. A chain outside the chart (`in_chart`) is pinned to the
+# model's own coordinates instead: no chart, the diagonal fitted there before the first chart (`uncharted_var`), no directions.
 const ROUTINE_BEGIN = :(begin!(c, at_round) = begin
     dim = size(R, 1)
     first_c = next_t[c]
@@ -963,9 +1025,13 @@ const ROUTINE_BEGIN = :(begin!(c, at_round) = begin
     new_next_t = first_c + 1
     next_t[c] = new_next_t
     start[c] = at_round
-    Tcontrol[:, c] = control
-    Tim[:, c] = inverse_mass
-    pin_U = online_vec(metric_directions)
+    holds_c = in_chart[c]
+    pin_control = online_vector_if(control, holds_c)
+    Tcontrol[:, c] = pin_control
+    pin_mass = online_pick(holds_c, inverse_mass, uncharted_var)
+    Tim[:, c] = pin_mass
+    all_U = online_vec(metric_directions)
+    pin_U = online_vector_if(all_U, holds_c)
     TU[:, c] = pin_U
     TS[:, c] = metric_variances
     new_PR = online_column(R, c)
@@ -1029,11 +1095,14 @@ end)
 # Chain c's ended transition, when a refit changed the chart while it ran (learning; the stream's chart stays as it
 # is): its draw, in the chart it ran in, moves into the current one (`model_rows`, then `frame_rows`). A draw that
 # does not sit in the current chart is not taken: the chain stays at its point, which the refit moved, as if the
-# transition had been rejected. The chart is taken at a refit if the chains' current points sit in it; the running
-# trajectories' draws are not known then.
+# transition had been rejected. The chart is taken at a refit if the current points of the chains in the bulk sit in it;
+# the running trajectories' draws are not known then. A chain outside the chart (`in_chart`) has the model's own
+# coordinates as its current ones, which hold any draw.
 const ROUTINE_LAND = :(land!(c) = begin
     pinned = online_column(Tcontrol, c)
-    if online_frame_changed(pinned, control)
+    holds_c = in_chart[c]
+    own_control = online_vector_if(control, holds_c)
+    if online_frame_changed(pinned, own_control)
         one_R = online_column_rows(PR, c)
         one_G = online_column_rows(PG, c)
         one_F = online_entry_vector(PF, c)
@@ -1048,17 +1117,24 @@ const ROUTINE_LAND = :(land!(c) = begin
             land_GX = online_copy(one_G)
             land_LP = online_copy(one_F)
         end
-        cfc = online_frame_control(control, effects, shared, form, data)
-        lands = sits(land_X, cfc)
-        if lands
-            into_now = frame_rows(land_X, land_GX, land_LP, cfc)
-            new_PR = online_row(into_now[1], 1)
-            new_PF = online_first(into_now[2])
-            new_PG = online_row(into_now[3], 1)
+        if holds_c
+            cfc = online_frame_control(control, effects, shared, form, data)
+            lands = sits(land_X, cfc)
+            if lands
+                into_now = frame_rows(land_X, land_GX, land_LP, cfc)
+                new_PR = online_row(into_now[1], 1)
+                new_PF = online_first(into_now[2])
+                new_PG = online_row(into_now[3], 1)
+            else
+                new_PR = online_column(R, c)
+                new_PF = F[c]
+                new_PG = online_column(G, c)
+            end
         else
-            new_PR = online_column(R, c)
-            new_PF = F[c]
-            new_PG = online_column(G, c)
+            # the refit's chart does not hold this chain: its draw stays in model coordinates
+            new_PR = online_row(land_X, 1)
+            new_PF = online_first(land_LP)
+            new_PG = online_row(land_GX, 1)
         end
         PR[:, c] = new_PR
         PF[c] = new_PF
@@ -1086,7 +1162,7 @@ const ROUTINE_STREAM_START = :(stream_start!() = begin
     wnext = 0
     wfilled = 0
     next_control = online_copy(control)
-    pool = online_pool_start(log_step)
+    pool = online_pool_start(log_step, in_chart)
     step = online_copy(pool[1])
     pool_log_step = pool[2] + 0.0
     step_lag = pool[2] + 0.0
@@ -1103,12 +1179,14 @@ end)
 # pool settled, every warming chain in the bulk (read from every chain's log density now) that was pooled in the
 # round the pool settled, or whose own step size is close enough to the shared one, ends its warm-up
 # (`online_barrier_end`): it takes the shared step size and abandons its pending trajectory for one that starts in
-# the round after.
+# the round after. A chain outside the chart whose point now sits in it joins (`JOIN_CHAINS`) and starts afresh there.
 const ROUTINE_BARRIER = :(barrier!(b) = begin
     C = length(seeds)
     if (online_sum(warming) > 0.0) & pool_settled
         nobody_done = online_bools(C, false)
-        in_bulk_now = online_arrived(F, PF, nobody_done, bulk_band)
+        # `F` of a chain outside the chart lacks the chart's volume, and such a chain keeps no draws: it stays in warm-up
+        chart_F = online_lowest_outside(F, in_chart)
+        in_bulk_now = online_members_arrived(online_arrived(chart_F, PF, nobody_done, bulk_band), in_chart)
         before = online_copy(warming)
         warming = online_barrier_end(warming, settled_pooled, own_step, pool_log_step, in_bulk_now, pool_settled,
                                      growth)
@@ -1119,6 +1197,24 @@ const ROUTINE_BARRIER = :(barrier!(b) = begin
                 new_step = exp(pool_log_step)
                 step[c] = new_step
                 begin!(c, after_round)
+            end
+        end
+    end
+    was_in = online_copy(in_chart)
+    $(online_statements(JOIN_CHAINS)...)
+    joined = online_newly(was_in, in_chart)
+    if online_any(joined)
+        # from the shared step size, one fitted to the chain's point in the chart; its running trajectory is dropped
+        log_step = online_joined_steps(log_step, joined, pool_log_step)
+        search!(joined)
+        join_round = b + 1
+        for c in 1:C
+            if joined[c]
+                new_own = exp(-2.0 * log_step[c])
+                own_step[c] = new_own
+                new_step = exp(log_step[c])
+                step[c] = new_step
+                begin!(c, join_round)
             end
         end
     end
@@ -1219,7 +1315,7 @@ const ROUTINE_FINISH = :(finish!() = begin
         ffc = online_frame_control(control, effects, shared, form, data)
         RT = online_transpose(R)
         fpoints = model_points(RT, ffc)
-        X = online_transpose(fpoints)
+        X = online_pick_columns(in_chart, online_transpose(fpoints), R)
     else
         X = online_copy(R)
     end
@@ -1233,8 +1329,13 @@ const ROUTINE_FINISH = :(finish!() = begin
         kfit = refit(WX, WGX, kw, WC, levels, kprev)
         knew = online_copy(kfit[1])
         knfc = online_frame_control(knew, effects, shared, form, data)
-        FXT = online_transpose(X)
-        ktaken = sits(FXT, knfc)
+        sitting = online_bools(C, false)
+        for c in 1:C
+            one_X = online_column_rows(X, c)
+            sits_c = sits(one_X, knfc)
+            sitting[c] = sits_c
+        end
+        ktaken = online_bulk_sits(sitting, in_chart)
         if ktaken
             next_control = online_copy(knew)
         end
@@ -1408,6 +1509,7 @@ end
         kept_F = online_zeros(buf)
         kept_G = online_zeros_matrix(dim, buf)
         nobody_arrived = online_zeros(C)
+        member = online_mask_float(in_chart)
         charted = control[1] != 0.0
         fc = online_frame_control(control, effects, shared, form, data)
         yielded = false
@@ -1428,7 +1530,7 @@ end
                 pooled = book_pooled(ended_mask, ended_acc, step, pool_count, metric_since, step_count, step_weight,
                                      inverse_step, pool_log_step, step_lag, step_since, own_reports, own_steps,
                                      own_metric_since, own_step_since, own_start, completed, own_step, anchor,
-                                     pool_settled, warming, nobody_arrived, own_gain, tolerance, target, growth)
+                                     pool_settled, warming, nobody_arrived, member, own_gain, tolerance, target, growth)
                 $(online_statements(POOL_TAKE)...)
             end
             for c in 1:C
@@ -1586,6 +1688,7 @@ end
         C = length(seeds)
         buf = size(kept_X, 2)
         nobody_arrived = online_zeros(C)
+        member = online_mask_float(in_chart)
         next_batch = rounds + rounds_per_batch - rounds % rounds_per_batch
         first_round = rounds + 1
         span = next_batch - rounds
@@ -1602,7 +1705,7 @@ end
                 pooled = book_pooled(ended_mask, ended_acc, step_at, pool_count, metric_since, step_count, step_weight,
                                      inverse_step, pool_log_step, step_lag, step_since, own_reports, own_steps,
                                      own_metric_since, own_step_since, own_start, completed, own_step, anchor,
-                                     pool_settled, warming, nobody_arrived, own_gain, tolerance, target, growth)
+                                     pool_settled, warming, nobody_arrived, member, own_gain, tolerance, target, growth)
                 $(online_statements(POOL_TAKE)...)
             end
         end

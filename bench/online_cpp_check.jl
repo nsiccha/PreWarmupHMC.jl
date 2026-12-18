@@ -351,12 +351,12 @@ function online_cpp_check(; seed = 1, J = 5, rows = 40, chains = 6, window = 30)
          in_since = rand(rng, (-1.0, 5.0, 40.0)), ring = rand(rng, F), losses, mark = rand(rng), since,
          last_move = rand(rng, (-1.0, 45.0)), flat_segments = Float64(F), flat_tol = settings.flat_tol)
     end
-    pooled_inputs(P, ended, acceptance, step; arrived = ones(length(ended))) =
+    pooled_inputs(P, ended, acceptance, step; arrived = ones(length(ended)), member = ones(length(ended))) =
         (; ended, acceptance, step, P.count, P.metric_since, P.step_count, P.step_weight, P.inverse_step, P.log_step,
          P.step_lag, P.step_since, own_reports = copy(P.own_reports), own_steps = copy(P.own_steps),
          own_metric_since = Float64.(P.own_metric_since), own_step_since = Float64.(P.own_step_since),
          own_start = Float64.(P.own_start), completed = Float64.(P.completed), own_step = copy(P.own_step),
-         P.anchor, P.pool_settled, warming = Float64.(P.warming), arrived, own_gain = PreWarmupHMC.POOLED_OWN_GAIN,
+         P.anchor, P.pool_settled, warming = Float64.(P.warming), arrived, member, own_gain = PreWarmupHMC.POOLED_OWN_GAIN,
          tolerance = settings.tolerance,
          target = PreWarmupHMC.ONLINE_TARGET, growth = PreWarmupHMC.POOLED_STEP_GROWTH)
     pooled_cases = map(1:16) do k
@@ -382,7 +382,18 @@ function online_cpp_check(; seed = 1, J = 5, rows = 40, chains = 6, window = 30)
         foreach(_ -> PreWarmupHMC.pooled_round!(P, fill(true, chains), stuck_acceptance, stuck_step), 1:rounds)
         pooled_inputs(P, ones(chains), stuck_acceptance, stuck_step)
     end
-    pooled_cases = vcat(pooled_cases, stuck_cases)
+    # One chain outside the chart the others sample in (`member` 0): it adapts its own step size, gives the pool nothing
+    # and does not end its warm-up, 0 to 5 rounds in. Its own step size would let it end with the others if it were a
+    # member. Nothing is drawn from `rng`, so the other cases stay as they were.
+    outside_member = [trues(chains - 1); false]
+    outside_acceptance, outside_step = [fill(0.8, chains - 1); 0.1], [fill(0.3, chains - 1); 3.0]
+    outside_cases = map(0:5) do rounds
+        P = PreWarmupHMC.PooledStep(log.(outside_step); member = outside_member)
+        foreach(_ -> PreWarmupHMC.pooled_round!(P, trues(chains), outside_acceptance, outside_step; member = outside_member),
+                1:rounds)
+        pooled_inputs(P, ones(chains), outside_acceptance, outside_step; member = Float64.(outside_member))
+    end
+    pooled_cases = vcat(pooled_cases, stuck_cases, outside_cases)
     dual_cases = map(0:9) do iteration
         (; center = randn(rng, chains), iteration, error_sum = randn(rng, chains), log_average = randn(rng, chains),
          acceptance = rand(rng, chains), target = PreWarmupHMC.ONLINE_TARGET, lowest = log(floatmin(Float64)) + 1,
@@ -415,7 +426,8 @@ function online_cpp_check(; seed = 1, J = 5, rows = 40, chains = 6, window = 30)
                                     copy(c.own_steps), round.(Int, c.own_metric_since), round.(Int, c.own_step_since),
                                     round.(Int, c.own_start), round.(Int, c.completed), NaN, NaN,
                                     copy(c.own_step), c.anchor, c.pool_settled, collect(Bool, c.warming))
-        settled = PreWarmupHMC.pooled_round!(P, c.ended .> 0.5, c.acceptance, c.step; arrived = c.arrived .> 0.5)
+        settled = PreWarmupHMC.pooled_round!(P, c.ended .> 0.5, c.acceptance, c.step; arrived = c.arrived .> 0.5,
+                                             member = c.member .> 0.5)
         (; next_count = P.count, next_step_count = P.step_count, next_step_weight = P.step_weight,
          next_inverse_step = P.inverse_step, next_log_step = P.log_step, next_step_since = P.step_since,
          next_own_reports = P.own_reports, next_own_steps = P.own_steps,

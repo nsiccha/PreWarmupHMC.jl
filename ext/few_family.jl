@@ -731,27 +731,27 @@ struct FewChartRefit
     data::Any
     L::Int
     omega::Any
-    prepared::Base.RefValue{Any}
+    prepared::Dict{Int,Any}
     guard::ReentrantLock
 end
 
-function _few_refit_prepared(state::FewChartRefit)
+# A method per row count, prepared on first use: the refit reads only the window's rows of weight
+# (`online_weighted_rows`), so a window of `rows` rows needs at most a few sizes.
+function _few_refit_prepared(state::FewChartRefit, n::Int)
     lock(state.guard) do
-        p = state.prepared[]
-        if p === nothing
-            method = few_refit_method(state.target, state.q, state.rows, state.data, state.slots)
-            p = prepare_with_data(method)
-            state.prepared[] = p
+        get!(state.prepared, n) do
+            prepare_with_data(few_refit_method(state.target, state.q, n, state.data, state.slots))
         end
-        p
     end
 end
 
 # `levels` is the effects chart's setting: the few chart's refit has no zoom search to read it
 function _native_refit(state::FewChartRefit, X, GX, w, chains, levels, fc)
-    prepared = _few_refit_prepared(state)
+    read = online_weighted_rows(w)
+    prepared = _few_refit_prepared(state, length(read.rows))
     candidates = state.q.candidates
-    out = few_refit_result(prepared, state.L, candidates, X, GX, w, chains, state.omega, fc.data)
+    out = few_refit_result(prepared, state.L, candidates, X[read.rows, :], GX[read.rows, :], read.w,
+                           chains[read.rows], state.omega, fc.data)
     numbers = candidates ? few_refit_trace_picks(out.ec, out.picks) : few_refit_trace(out.ec)
     (few_control_pack_features(fc.control, out.dl, out.UF, out.e, out.B, out.m, out.Lp, out.DF), numbers)
 end
@@ -763,7 +763,7 @@ function online_chart_refit(@nospecialize(t::Target), family::FewChartFamily; ro
     L = q.L
     omega = L == 1 ? few_omega(q.J, min(q.K + 8, q.J)) : nothing
     NativeRefit(FewChartRefit(t, family.centre_slots, q, Int(rows), data, L, omega,
-                               Ref{Any}(nothing), ReentrantLock()))
+                               Dict{Int,Any}(), ReentrantLock()))
 end
 
 # ---------------------------------------------------------------- the family as kernels
@@ -795,7 +795,7 @@ function online_closed_chart_bindings(@nospecialize(t::Target), family::FewChart
                 :readable => PreWarmupHMC.centre_read(t, family.centre_slots))
     end
     outputs = methods.candidates ? FEW_CANDIDATE_OUTPUTS : FEW_REFIT_OUTPUTS
-    refit = chart_closed(methods.refit, refit_bindings, (:X, :GX, :w, :chains, :levels), outputs; record,
+    refit = chart_closed(methods.refit, refit_bindings, (:X, :GX, :w, :chains, :levels), outputs; record, bounded = rows,
                          ignore = methods.candidates ? (:levels,) : (:levels, :chains), rename = (; oUF = :UF), lets,
                          finish = (:out_control => :(few_control_pack_features(fc.control, res.dl, res.UF, res.e, res.B, res.m,
                                                                       res.Lp, res.DF)),
