@@ -28,20 +28,28 @@ effect's scale from gradients, which gives its spread with every other coordinat
 that is several times their spread given the shared values, and its frame is worse than a diagonal metric's.
 Cells are not coupled by default.
 
-A coupled cell can declare `centre_features = (:feature_a, :feature_b)`, named scalar or effect-shaped vector
-model values that describe nonlinear changes in its conditional centre. The few-directions chart fits their
-coefficients as well as a linear term in the shared coordinates. Features may read shared parameters, data and other
-cells' effects, but not their own cell's. A cell whose effects a feature reads is then charted before the cell that
-reads it: the chart comes in levels ([`FewChartFamily`](@ref)), and cells whose features read each other in a cycle
-are refused. Structural dependency validation includes reads whose derivative is zero at the validation point.
-Features and their first-order pullback are evaluated from the model graph. Products or other nonlinear combinations
-must be named explicitly. Coefficients and feature slots are local to the declaring cell.
+A cell can declare `centre_features = (:feature_a, :feature_b)`, named scalar or effect-shaped vector model values
+that describe nonlinear changes in its conditional centre. The chart fits their coefficients as well as a linear term
+in the shared coordinates. Features may read shared parameters, data and other cells' effects, but not their own
+cell's. A cell whose effects a feature reads is then charted before the cell that reads it: the chart comes in levels
+([`FewChartFamily`](@ref)), and cells whose features read each other in a cycle are refused. Structural dependency
+validation includes reads whose derivative is zero at the validation point. Features and their first-order pullback
+are evaluated from the model graph. Products or other nonlinear combinations must be named explicitly. Coefficients
+and feature slots are local to the declaring cell.
+
+A cell that is not coupled declares features where its effects each have their own data but the model's value that
+the data inform adds other cells' effects to it. Correlated effects declared by their own term are the case: with an
+LKJ Cholesky factor `C`, effect `k` enters the model as `mu_k + tau_k * (C[k, k] * z_k + sum(C[k, i] * z_i for i < k))`,
+its cell's location and log scale (`mu_k`, `log(tau_k * C[k, k])`) can read only shared values, and the cross term
+`cross_k = tau_k .* (C[k, 1] .* z_1 .+ ... .+ C[k, k - 1] .* z_(k-1))` is its feature. Without it, an effect that its
+data inform strongly is charted as a thin ridge along the earlier effects. The chart is then the per-effect Gaussian in
+levels ([`default_family`](@ref)), and the target acceptance stays that of cells that are not coupled.
 
 For a coupled cell, `centre_candidates = :model` (the default) offers every scalar or cell-length vector
 authored by the model that reads only shared coordinates, data or earlier levels, plus the logarithm of
 each such value the graph proves positive. Explicit tuples establish the chart order. The automatic pool
-can also put uncoupled cells first where a value reads their effects. It never orders peers by name or
-declaration order. Set `centre_candidates = (:value_a, :value_b)` to offer just those names, or `:none` to use only
+can also put uncoupled cells that declare no features first where a value reads their effects. It never orders
+peers by name or declaration order. Set `centre_candidates = (:value_a, :value_b)` to offer just those names, or `:none` to use only
 the declared features. An uncoupled cell offers no candidates. Only the few-directions chart
 selects candidates. Choosing another chart family explicitly leaves them unused.
 
@@ -178,8 +186,6 @@ function cell_centre_features(site, cell)
     features isa Tuple && all(x -> x isa Symbol, features) || throw(ArgumentError(
         "cell $site: `centre_features` must be a tuple of model value names"))
     allunique(features) || throw(ArgumentError("cell $site: repeated centre feature"))
-    isempty(features) || cell_coupled(site, cell) || throw(ArgumentError(
-        "cell $site: `centre_features` requires `coupled = true`"))
     features
 end
 
@@ -390,15 +396,16 @@ function centre_layout(built, plan, cells, blocks, effects, requested, available
     owners = Dict(effects[j] => c for (c, block) in enumerate(blocks) for j in block)
     explicit = [req === :model ? fs : (fs..., req...) for (fs, req) in zip(features, requested)]
     reads = [centre_feature_reads(built, plan, fs, owners) for fs in explicit]
-    # Only uncoupled cells are guaranteed to have no incoming dependencies.
-    # A value reading just these effects may establish an earlier level without
-    # breaking an explicit order or choosing an arbitrary order among peers.
-    coupled = [cell_coupled(site, cell) for (site, cell) in pairs(cells)]
+    # Only uncoupled cells without declared features are guaranteed to have no
+    # incoming dependencies. A value reading just these effects may establish an
+    # earlier level without breaking an explicit order or choosing an arbitrary
+    # order among peers.
+    rooted = [!cell_coupled(site, cell) && isempty(fs) for ((site, cell), fs) in zip(pairs(cells), features)]
     roots = Dict{Tuple,BitSet}()
     for v in available
         v.reads === :whole && continue
         deps = BitSet(owners[i] for i in v.reads if haskey(owners, i))
-        if !isempty(deps) && !any(i -> coupled[i], deps)
+        if !isempty(deps) && all(i -> rooted[i], deps)
             union!(get!(BitSet, roots, v.shape), deps)
         end
     end

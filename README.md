@@ -151,8 +151,20 @@ chart maps A first and uses its model values to compute B's centre. Declaration 
 whose effects no feature reads share the last level. Each level fits its own directions. The sampler rejects
 cycles and names the cells and features involved.
 
-Both explicit tuples establish the order. The automatic pool can also put uncoupled cells first when
-a candidate reads their effects. It skips unresolved reads and never uses effects of the same or a later level.
+A cell that is not coupled may declare `centre_features` too (0.1.52). Correlated subject effects written with an
+LKJ Cholesky factor `C` need it. Effect `k` is `mu_k + tau_k * (C[k, k] * z_k + ...)`, and its cell's location and log
+scale can read only shared values. So name each effect's cross term in the model and give it to the effect's cell:
+
+```julia
+cross3 = tau3 .* (C[3, 1] .* z1 .+ C[3, 2] .* z2)     # in the model
+# ... z3 = (location = :mu3, log_scale = :ls3, target = 0.0, centre_features = (:cross3,)), ...
+```
+
+The chart is then the per-effect Gaussian in levels (`FewChartFamily(0)`, no directions), at target acceptance 0.8.
+`bench/correlated_effects.jl` measures it against the same cells without features.
+
+Both explicit tuples establish the order. The automatic pool can also put uncoupled cells that declare no features
+first when a candidate reads their effects. It skips unresolved reads and never uses effects of the same or a later level.
 The candidate tuple adds no logs. To keep the linear centre, set `centre_candidates = :none` and omit
 `centre_features`.
 

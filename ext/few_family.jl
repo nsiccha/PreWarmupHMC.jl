@@ -250,8 +250,12 @@ end
     out[1] = online_nan(0.0)
     out[2] = online_nan(0.0)
     out[3] = online_nan(0.0)
-    out[6] = online_minimum(ec)
-    out[7] = online_maximum(ec)
+    out[6] = online_nan(0.0)
+    out[7] = online_nan(0.0)
+    if length(ec) > 0               # a chart with no directions has no spread to report
+        out[6] = online_minimum(ec)
+        out[7] = online_maximum(ec)
+    end
     out
 end
 # Candidate refits append the selected indices, grouped by cell in selection order.

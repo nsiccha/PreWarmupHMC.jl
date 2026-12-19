@@ -1,5 +1,46 @@
 # Changelog
 
+## 0.1.52
+
+- **A cell that is not coupled may declare `centre_features`.** Correlated subject effects declared by their own
+  term need it. With an LKJ Cholesky factor `C`, effect `k` enters the model as
+  `mu_k + tau_k * (C[k, k] * z_k + sum(C[k, i] * z_i for i < k))`. Its cell's location and log scale can read only
+  shared values (`mu_k`, `log(tau_k * C[k, k])`), so the per-effect chart could not follow the cross term. An effect
+  that its data inform strongly was charted as a thin ridge along the earlier effects. Name the cross term in the
+  model, `cross_k = tau_k .* (C[k, 1] .* z_1 .+ ... .+ C[k, k - 1] .* z_(k-1))`, and give cell `k`
+  `centre_features = (:cross_k,)`. Before this release such a cell was refused unless it was `coupled = true`,
+  which also chose 8 directions and the target acceptance 0.95.
+  - Such a target's default chart (`default_family`) is `FewChartFamily(0)`. This is the few-directions chart with
+    no directions: per effect the prior and one pseudo-observation, the Gaussian of `Chart`, whose centre also
+    follows the features, charted in levels as before. The target acceptance stays 0.8 (`default_settings`).
+    Targets without features, and targets with a coupled cell, keep their charts.
+  - Measured with `bench/correlated_effects.jl`, a synthetic model of 60 subjects with 6 LKJ-correlated non-centred
+    effects each, a one-compartment PK and a linear PD response (390 coordinates, 25 chains, one CPU a run):
+
+    | seed | per-effect chart, no features | cross terms as features |
+    |---|---|---|
+    | 1 | stopped at 3,018 s, R-hat 1.020; step 0.109, 119 steps a draw | ended at 1,183 s; step 0.239, 34 steps |
+    | 2 | stopped at 3,034 s, R-hat 1.034; step 0.103, 126 steps | ended at 1,712 s; step 0.256, 30 steps |
+    | 3 | stopped at 3,031 s, R-hat 1.043; step 0.100, 131 steps | ended at 1,359 s; step 0.254, 31 steps |
+    | 4 | stopped at 3,033 s, R-hat 1.018; step 0.107, 123 steps | ended at 1,175 s; step 0.248, 32 steps |
+
+    "Stopped" is the 50-minute bound and "ended" is the evidence. With the features, 0.03% to 0.07% of the kept
+    transitions diverged, against 0.02% to 0.09% without. Against two NUTS runs of 25 x 2,000 draws (WarmupHMC's
+    `adaptive_warmup_mcmc`, target 0.95; NUTS against NUTS gave a median |z| of 0.69 to 0.71), the means of the four
+    runs with features gave a median |z| of 0.60 to 0.70. They showed no excess in the slowest quarter of
+    coordinates by ESS. The slowest coordinate, an entry of the LKJ factor, mixed at 0.08 to 0.10 effective draws a
+    draw, against 0.017 to 0.024 without the features and 0.027 for NUTS.
+  - Without the features, `FewChartFamily(0)` did no better than the per-effect chart (step 0.104, 128 steps a draw,
+    stopped at 3,005 s). The features are what helps, not the family.
+  - The levelled chart costs more per gradient: 346 µs a frame density against 117 µs for the per-effect chart on
+    this model (the model's gradient takes 23 µs). Six levels evaluate the features six times, and the levels'
+    kernels allocate 0.8 MB a call.
+  - An uncoupled cell still offers no `centre_candidates`. The automatic pool of a coupled cell puts an uncoupled
+    cell first only if that cell declares no features.
+  - An explicit `EffectChartFamily()` with declared features is refused with a message naming `FewChartFamily(0)`.
+- **`FewChartFamily(0)` refits.** Its refit took the smallest and largest of its zero directions for the trace and
+  failed with a `BoundsError`. Those two trace numbers are now NaN for a chart without directions.
+
 ## 0.1.51
 
 - **WarmupHMC's quorum sampler with the chart route runs its chains on Julia's threads.**

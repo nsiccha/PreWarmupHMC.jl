@@ -86,10 +86,22 @@ largest number of slots a cell can read, capped at `centre_slots` unless more fe
 regularizes shared slopes until it has two additional rows per shared value. A candidate needs enough rows
 in both folds to score its contribution after fitting the shared values and declared terms.
 
-The default for a target with a coupled cell ([`default_family`](@ref)), and only there. Where each effect has its
-own data it is not better than [`EffectChartFamily`](@ref): on pilots (16 chains from prior draws, 8 December 2026)
-it took 148 gradients per effective draw with 8 directions, against 63 for the effects chart; with 4 directions one
-chain stayed apart in `sigma_b`, the scale of the eight effects `b`, and the run never ended.
+The default for a target with a coupled cell ([`default_family`](@ref)). Where each effect has its own data it is not
+better than [`EffectChartFamily`](@ref): on pilots (16 chains from prior draws, 8 December 2026) it took 148 gradients
+per effective draw with 8 directions, against 63 for the effects chart; with 4 directions one chain stayed apart in
+`sigma_b`, the scale of the eight effects `b`, and the run never ended.
+
+With `directions = 0` the curvature is `diag(dl)` alone: per effect the prior and one pseudo-observation, the
+Gaussian of [`Chart`](@ref) (`dl` its precision `r`, `e + B theta` its precision times its location), fitted by least
+squares on the draws and their gradients instead of the effects chart's search for each scale. It is the default
+for a target whose cells are not coupled but declare `centre_features` ([`Target`](@ref)), whose centres only it and
+its levels can carry. On a synthetic model of 60 subjects with 6 LKJ-correlated non-centred effects each (390
+coordinates, 25 chains, target 0.8, `bench/correlated_effects.jl`), the effects chart took steps of 0.10 to 0.11 and
+119 to 131 leapfrog steps a draw, and none of 4 seeds ended within 50 minutes. This chart without features did no
+better (0.104). With each effect's cross term declared it took steps of 0.24 to 0.26 and 30 to 34 leapfrog steps a
+draw. All 4 seeds then ended on evidence, in 1,175 to 1,712 s, with means that agree with NUTS, and the slowest
+coordinate mixed 4 to 6 times better per draw. Its levelled frame costs about three times the effects chart's per
+gradient on that model.
 """
 struct FewChartFamily <: ChartFamily
     directions::Int
@@ -112,7 +124,8 @@ end
 # Only the few-directions chart picks candidates. An explicit choice of
 # another chart remains available unless the cell requires declared features.
 configured_family(t, family::ChartFamily) = centre_declared(t) == 0 ? family :
-    throw(ArgumentError("centre features require FewChartFamily"))
+    throw(ArgumentError("centre features take the few-directions chart: `FewChartFamily(0)`, a Gaussian per effect " *
+                        "(the default where no cell is coupled), or `FewChartFamily(directions)`"))
 
 """
     default_family(t::Target) -> ChartFamily
@@ -120,9 +133,11 @@ configured_family(t, family::ChartFamily) = centre_declared(t) == 0 ? family :
 
 The chart family the resumable entries learn when none is passed: [`FewChartFamily`](@ref)`()` (8 directions, at
 most the number of effects) when a cell is coupled (`coupled = true` in [`Target`](@ref)'s `cells`), the per-effect
-[`EffectChartFamily`](@ref)`()` otherwise. For a model record (as from `online_rkppl_model`), its `coupled`; a
-record without one has no coupled cell. A chart with declared features or several levels includes their layout.
-The entry builders configure the feature width and first-refit size for both explicit and default families.
+[`EffectChartFamily`](@ref)`()` otherwise. Where no cell is coupled but a cell declares `centre_features`, the
+per-effect Gaussian is [`FewChartFamily`](@ref)`(0)`, which carries the features and their levels. For a model record
+(as from `online_rkppl_model`), its `coupled`; a record without one has no coupled cell. A chart with declared features
+or several levels includes their layout. The entry builders configure the feature width and first-refit size for both
+explicit and default families.
 
 Why: the per-effect chart takes each effect's scale from gradients, so its scale is the effect's spread with every
 other coordinate held fixed. Where the data hold the effects only in combination (a Gaussian process's coefficients),
@@ -139,8 +154,9 @@ nearly round itself, 1.0 to 1.1.
 default_family(t::Target) = default_family(t, t.coupled)
 default_family(model::NamedTuple) = default_family(model, get(model, :coupled, Bool[]))
 function default_family(t, coupled)
-    family = default_family(coupled)
-    centre_declared(t) > 0 || centre_level_count(t) > 1 ? configured_family(t, family) : family
+    centre_declared(t) > 0 || centre_level_count(t) > 1 || return default_family(coupled)
+    # Only the few-directions chart carries features; where every effect has its own data it needs no directions.
+    configured_family(t, any(coupled) ? FewChartFamily() : FewChartFamily(0))
 end
 default_family(coupled::AbstractVector{Bool}) = any(coupled) ? FewChartFamily() : EffectChartFamily()
 

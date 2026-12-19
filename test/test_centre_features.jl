@@ -62,7 +62,13 @@ end
     @test PreWarmupHMC.centre_width(t) == 1
     @test_throws ArgumentError Target(built, plan; cells = (; z = merge(cell, (; centre_features = (:forbidden,)))))
     @test_throws ArgumentError Target(built, plan; cells = (; z = merge(cell, (; centre_features = (:bend, :bend)))))
-    @test_throws ArgumentError Target(built, plan; cells = (; z = merge(cell, (; coupled = false, centre_features = (:bend,)))))
+    # A cell that is not coupled may declare features too: its effects each have their own data, its centre moves with
+    # the feature. The chart is then the per-effect Gaussian of the few chart (no directions), at the uncoupled target.
+    tu = Target(built, plan; cells = (; z = merge(cell, (; coupled = false, centre_features = (:bend,)))))
+    @test PreWarmupHMC.centre_width(tu) == 1 && !any(tu.coupled)
+    @test PreWarmupHMC.default_family(tu) == PreWarmupHMC.FewChartFamily(0, 1, 1)
+    @test PreWarmupHMC.default_settings(tu).target == PreWarmupHMC.ONLINE_TARGET
+    @test_throws ArgumentError PreWarmupHMC.configured_family(tu, PreWarmupHMC.EffectChartFamily())
     x = collect(range(-0.2, 0.5; length = d))
     x[t.shared] .= 0.7
     values = zeros(J, 1)
@@ -295,6 +301,14 @@ end
     two = (; a = plain, b = reading((:lift_b,)))
     three = (; a = plain, b = reading((:lift_b,)), z = reading((:lift_z,)))
     t2, t3 = Target(built, plan; cells = two), Target(built, plan; cells = three)
+    # The same reads from cells that are not coupled (each effect with its own data, as for correlated effects whose
+    # cross terms are the features): the same levels, charted by the per-effect Gaussian in levels.
+    own_data = (; a = plain, b = merge(plain, (; centre_features = (:lift_b,))),
+                z = merge(plain, (; centre_features = (:lift_z,))))
+    t3u = Target(built, plan; cells = own_data)
+    @test t3u.centres.levels == [[1, 2], [3, 4, 5], [6, 7, 8, 9]] && !any(t3u.coupled)
+    @test PreWarmupHMC.default_family(t3u) == PreWarmupHMC.FewChartFamily(0, 1, 3)
+    @test PreWarmupHMC.default_settings(t3u).target == PreWarmupHMC.ONLINE_TARGET
     # A read cell comes before the cell reading it; cells no feature reads share the last level.
     @test t2.centres.levels == [[1, 2], [3, 4, 5]]
     @test t3.centres.levels == [[1, 2], [3, 4, 5], [6, 7, 8, 9]]
@@ -343,9 +357,9 @@ end
                                              settings = PreWarmupHMC.OnlineSettings(chains = 4))
         bindings.refit(X, GX, ones(size(X, 1)), zeros(size(X, 1)), 4, fc)
     end
-    for t in (t2, t3)
+    for (t, Kb) in ((t2, 2), (t3, 2), (t3u, 0))
         L = PreWarmupHMC.centre_level_count(t)
-        J, p, d, Kb = length(t.effects), length(t.shared), length(t.names), 2
+        J, p, d = length(t.effects), length(t.shared), length(t.names)
         rng = Xoshiro(150 + L)
         chart = level_chart(t, Kb, rng)
         methods = ext.few_methods(t; directions = Kb, rows = 32)
@@ -421,7 +435,8 @@ end
         # divided by the floored scale (which differed between native and JAX by up to 14).
         @test iszero(fitted.DF[t.centres.levels[1], :])
         @test !iszero(fitted.DF[t.centres.levels[2], :])
-        @test all(isfinite, numbers[6:7])
+        # the trace's smallest and largest direction: none without directions
+        @test Kb == 0 ? all(isnan, numbers[6:7]) : all(isfinite, numbers[6:7])
         @test bindings.sits(X, ext.online_frame_control(refitted, t.effects, t.shared, t.form, (;)))
     end
 
@@ -482,8 +497,12 @@ end
                   PreWarmupHMC.online_entry_inputs(t3, settings; data = model.data))
     @test isequal(PreWarmupHMC.online_entry_inputs(model, settings; data = model2.data),
                   PreWarmupHMC.online_entry_inputs(ext.layout_only_target(model2), settings; data = model2.data))
+    # The closed methods with no directions too (cells that are not coupled): the same numbers as the native ones.
+    model_u = PreWarmupHMC.online_rkppl_model(built, plan; cells = own_data)
+    @test PreWarmupHMC.default_family(model_u) == PreWarmupHMC.FewChartFamily(0, 1, 3)
     Base.invokelatest() do
-        t, Kb, rows = t3, 2, 16
+        for (t, Kb, model) in ((t3, 2, model), (t3u, 0, model_u))
+        rows = 16
         J, p, d = length(t.effects), length(t.shared), length(t.names)
         rng = Xoshiro(170)
         chart = level_chart(t, Kb, rng)
@@ -515,6 +534,7 @@ end
         @test precision(got) ≈ precision(want) rtol = 1e-8
         @test got.e ≈ want.e && got.B ≈ want.B && got.DF ≈ want.DF && got.m ≈ want.m && got.Lp ≈ want.Lp
         @test got.ec ≈ ec
+        end
     end
 end
 
