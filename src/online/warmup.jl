@@ -43,8 +43,11 @@ default) the edge of the bulk, with `learn = :band` the arrival edge.
 A draw is learned from while it is among the latest share `keep` of the transitions so far, with weight
 `(s / now)^forget` for a draw made at transition `s`. With `ending = :evidence`, once more than half of the chains are
 in the bulk, draws made before that are no longer learned from. The newest segment is held out to score the fit.
-`window` draws are held for the fit. With 0, `:count`
-holds as many as the latest `keep` of the learning part can be (whole segments), and `:evidence` holds 16,000.
+`window` counts pooled rows across all chains. Each row keeps a position and gradient in every coordinate,
+a chain identifier, a transition stamp and a log density. With 0, `:count` holds the latest `keep` of the
+learning part (whole segments) and `:evidence` requests 16,000. The resumable entries may reduce that default
+to fit memory ([`chart_memory`](@ref)). A positive window stays fixed. Leave room for both training and
+held-out draws. The separate diagnostic store uses `capacity` draws per chain.
 `levels` zooms of the search for each effect's `rho`.
 
 The chart is refitted once the transitions so far have grown by the share `refit_growth` since its last refit, and

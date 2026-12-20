@@ -542,9 +542,11 @@ include("online_entries_build.jl")
 include("online_family.jl")
 include("online_rkppl.jl")
 # The few-directions chart: the effects' curvature a diagonal plus K directions.
+include("few_shared.jl")
 include("few_chart.jl")
 # The few-directions chart as a chart family the entries learn.
 include("few_family.jl")
+include("online_memory.jl")
 # The few-directions chart in levels, where centre features read other cells' effects.
 include("few_levels.jl")
 # The metric the chains run with: a diagonal plus a few directions, fitted from draws and gradients.

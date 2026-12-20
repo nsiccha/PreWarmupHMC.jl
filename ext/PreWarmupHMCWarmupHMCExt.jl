@@ -331,7 +331,7 @@ end
 function save!(v::Saves, run, began, s, X, div, steps, checks; finished::Bool = false)
     elapsed = v.before + (time_ns() - began) / 1e9
     atomic_serialize(joinpath(v.plan.dir, CHECKPOINT),
-                     merge(run, (; state = s, X, div, steps, checks, finished, elapsed)))
+                     merge(run, (; state = s, window = size(s.WX, 1), X, div, steps, checks, finished, elapsed)))
     v.count += 1
     v.last = time_ns()
     nothing
@@ -406,7 +406,7 @@ end
 # `lanes`' own default.
 function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Threads.nthreads(); init = missing,
                    draws = nothing, min_completed = nothing, settings = nothing, family = nothing,
-                   first_stage::NamedTuple = (;),
+                   first_stage::NamedTuple = (;), memory_limit_bytes = nothing,
                    stop_requested = nothing, warn_divergent_fraction::Real = 0.01, checkpoint_dir = nothing,
                    resume::Bool = false, overwrite::Bool = false, checkpoint_interval = nothing, kwargs...)
     refuse(kwargs)
@@ -432,11 +432,38 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
     # changes no draw, so a resume may take other threads than the run it resumes.
     threads >= 1 || throw(ArgumentError("threads must be at least 1, got $threads"))
     groups = chain_groups(n, threads)
-    targets = PreWarmupHMC.replicates(t, min(n, threads))
     grouped = length(groups) > 1
+    # Size once before replicating the target, drawing seeds or running the
+    # first stage. A checkpoint's state owns its axes even if the host changed.
+    settings = saved === nothing ? something(settings, default_settings(t; chains = n)) : saved.settings
+    family = saved === nothing ? something(family, default_family(t)) : saved.family
+    settings.chains == n || throw(ArgumentError("`settings.chains` is $(settings.chains); there are $n RNGs"))
+    rows = saved === nothing ? nothing : size(saved.state.WX, 1)
+    saved_rows = saved === nothing && draws isa NamedTuple && get(draws, :D, nothing) isa AbstractMatrix ?
+        size(draws.D, 2) : 0
+    saved_rows <= window_size(settings) || throw(ArgumentError(
+        "$saved_rows draws exceed the learning window's $(window_size(settings)) rows. Set settings.window to at least $saved_rows."))
+    memory = if saved !== nothing && saved.finished
+        nothing  # returning finished results builds no entries
+    else
+        ext.checked_chart_memory(t; chains = n, settings, family, rows, groups = grouped, saved_rows, memory_limit_bytes)
+    end
+    if memory !== nothing
+        saved === nothing || length(saved.state.control) == memory.control_length || throw(ArgumentError(
+            "The saved chart uses a different control layout. Resume with the version that wrote the checkpoint."))
+        if p.node !== nothing
+            need = Base.format_bytes(Int(memory.estimated_bytes))
+            limit = Base.format_bytes(memory.memory_limit_bytes)
+            update_progress!(p.node, nothing; window = "$(memory.rows) rows, $need estimated, $limit budget")
+        end
+        if memory.rows < memory.requested
+            @info "Shortening the default chart learning window to fit memory" memory
+        end
+    end
+    targets = PreWarmupHMC.replicates(t, min(n, threads))
     if saved === nothing
         run, E, s = chart_start(p, ext, rngs, t, n, d; init, draws, settings, family, first_stage,
-                                probe = plan !== nothing, targets, grouped)
+                                probe = plan !== nothing, targets, grouped, memory)
         checks, finished = NO_CHECKS, false
         X = [Vector{Float64}[] for _ in 1:n]
         div = [Bool[] for _ in 1:n]
@@ -448,7 +475,8 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
         s, E = saved.state, nothing
         if !finished
             phase!(p, :building_entries, "Building sampling entries")
-            E = PreWarmupHMC.online_entries(t; chains = n, run.settings, run.family, groups = grouped)
+            E = PreWarmupHMC.online_entries(t; chains = n, run.settings, run.family, groups = grouped,
+                                               memory.rows, memory.memory_limit_bytes)
         end
         phase!(p, :starting, finished ? "Reopening the finished run from its checkpoint" :
                              "Resuming the chains from their checkpoint")
@@ -493,7 +521,7 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
         saves === nothing || s.stopped || save!(saves, run, began, s, X, div, steps, checks; finished = true)
     end
     chart_outcome(p, ext, t, run, s, X, div, steps, checks; min_completed, warn_divergent_fraction, began, saves,
-                  resumed = saved !== nothing, targets, groups)
+                  resumed = saved !== nothing, targets, groups, memory)
 end
 
 # What a checkpoint keeps of the run, besides where it stands.
@@ -504,12 +532,9 @@ const RUN_KEYS = (:sampler, :schema, :names, :effects, :form, :coupled, :setting
 # the chart fitted from `draws`, then the entries and their first state. Returns the run (`RUN_KEYS`), the entries and
 # that state.
 function chart_start(p, ext, rngs, t::Target, n, d; init, draws, settings, family, first_stage, probe::Bool, targets,
-                     grouped::Bool)
+                     grouped::Bool, memory)
     pool = draws === nothing ? pool_matrix(init, d, n) : nothing
-    settings = something(settings, default_settings(t; chains = n))
-    settings.chains == n || throw(ArgumentError("`settings.chains` is $(settings.chains); there are $n RNGs"))
-    carried = draws === nothing ? nothing : draws_checked(draws, init, first_stage, d, n, window_size(settings))
-    family = something(family, default_family(t))
+    carried = draws === nothing ? nothing : draws_checked(draws, init, first_stage, d, n, memory.rows)
     # Two counter-based seeds a chain, drawn from its RNG in this order: the first stage's lane, then the warm-up's
     # chain, so that the two never read the same numbers. A start from draws runs no first stage but draws both, so a
     # chain's warm-up seed is the one a cold call with the same RNGs gives it.
@@ -527,7 +552,8 @@ function chart_start(p, ext, rngs, t::Target, n, d; init, draws, settings, famil
         update_progress!(p.node, nothing; saved_draws = size(carried.D, 2))
     end
     phase!(p, :building_entries, "Building sampling entries")
-    E = PreWarmupHMC.online_entries(t; chains = n, settings, family, groups = grouped)
+    E = PreWarmupHMC.online_entries(t; chains = n, settings, family, groups = grouped, memory.rows,
+                                    memory.memory_limit_bytes)
     if carried === nothing
         phase!(p, :starting, "Starting chains")
         s = PreWarmupHMC.online_start(E, stage.x; metric = stage.metric)
@@ -568,7 +594,7 @@ end
 # log densities, gradients and ESS evaluated here, and the completion WarmupHMC's quorum sampler reports. Throws
 # `WarmupHMC.CompletionQuorumError` with that outcome when the quorum is not met.
 function chart_outcome(p, ext, t::Target, run, s, X, div, steps, checks; min_completed, warn_divergent_fraction, began,
-                       saves, resumed, targets, groups)
+                       saves, resumed, targets, groups, memory)
     phase!(p, :results, "Preparing results")
     n, d = length(X), length(t.names)
     stage = run.stage
@@ -657,7 +683,7 @@ function chart_outcome(p, ext, t::Target, run, s, X, div, steps, checks; min_com
         # held by the starts (`:draws`, only the step sizes adapted), or fitted from `draws` and not holding them, so
         # learned in warm-up from the draws' starts (`:cold_fallback`); `draws` holds that fit, `nothing` without it
         chart = (; run.family, control = copy(s.control), next_control = copy(s.next_control), learned = Bool(s.learned),
-                 run.source, draws = run.fitted),
+                 run.source, draws = run.fitted, window = size(s.WX, 1), memory),
         first_stage = stage === nothing ? nothing :
                       (; stage.gradients, stage.below, stage.level, stage.timed, stage.status),
         seeds = (; first_stage = stage === nothing ? nothing : run.seeds.first_stage, run.seeds.warmup), run.settings,

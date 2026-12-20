@@ -264,7 +264,32 @@ from step-size search through sampling. Passing only `fit.X0` and `fit.control` 
 With a native target, `entries = PreWarmupHMC.online_entries(t; chains, rows)` defers setup until first use.
 Fitting and mapping saved draws prepare only the refit, map and validity check. Use the same `entries` to sample
 later. The first step, grouped run or explicit read of `entries.bindings` prepares the sampler. When timing scoring,
-include construction, fitting and mapping. The `PreWarmupHMC.online_entries` docstring gives memory measurements.
+include construction, fitting and mapping.
+
+### Sizing a chart run
+
+Before starting the sampler, check its array estimate for the intended chain count and worker groups.
+
+```julia
+chains = 16
+settings = PreWarmupHMC.default_settings(t; chains)
+budget = 16 * 2^30  # example sampler allowance in bytes
+estimate = PreWarmupHMC.chart_memory(t; chains, settings, groups = Threads.nthreads() > 1,
+                                    memory_limit_bytes = budget)
+@show estimate.fits estimate.rows estimate.estimated_bytes estimate.feasible_rows
+```
+
+Pass the same `memory_limit_bytes` to `online_entries` or `completion_warmup_mcmc(...; adaptation = :chart)`.
+Omitting it uses half the available memory. Leave room for the model, compilation, the first stage and returned
+draws. The default `window = 0` requests up to 16,000 position and gradient rows across all chains. New runs
+may take fewer. Use `PreWarmupHMC.default_settings(t; chains, window = estimate.rows)` to repeat a size that fits.
+The sampler checks explicit sizes and saved states without shortening them. It reports the chosen window in
+`entries.rows` and `completion.chart.window`. For saved draws pass `saved_rows = size(D, 2)` to the estimate.
+
+Targets with more than 64 coordinates outside cells now default to a compact chart. It uses projected slopes
+and a diagonal plus eight learned directions for the shared Gaussian. The fit still uses every coordinate.
+Regenerate emitted entries and refit older wide controls from saved draws. Resume an incompatible checkpoint
+using the package version that wrote it.
 
 ## With WarmupHMC
 

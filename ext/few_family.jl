@@ -58,18 +58,19 @@ end
 # The directions of a level of the chart, and the columns of `UF` (every level's).
 few_family_directions(t::Target, family::FewChartFamily) = min(Int(family.directions), length(t.effects))
 few_family_width(t::Target, family::FewChartFamily) = family.levels * few_family_directions(t, family)
-few_control_length(J, K, p) = 1 + 2 * J + J * K + J * p + p + p * p
-few_control_length(J, K, p, F) = few_control_length(J, K, p) + (F == 0 ? 0 : 2 + J * F)
+few_control_length(J, K, p) = few_control_length(J, K, p, 0)
+@traceable few_control_length(J, K, p, F) =
+    1 + 2 * J + J * K + few_slope_length(J, p) + p + few_factor_length(p) + (F == 0 ? 0 : 2 + J * F)
 
 # ---------------------------------------------------------------- the control
 
 # The number of directions a control holds, from its length.
-@traceable few_header(control) = control[2] == -1.0 ? 2 : 0
+@traceable few_header(control, J) = J == 0 ? 0 : (control[2] == -1.0 ? 2 : 0)
 @traceable function few_width_of(control, J, p)
     width = 0
-    if few_header(control) == 2
+    if few_header(control, J) == 2
         v = control[3]
-        limit = div(length(control) - 3 - 2 * J - J * p - p - p * p, J)
+        limit = div(length(control) - 2 - few_control_length(J, 0, p, 0), max(1, J))
         if isfinite(v) & (v >= 1.0) & (v <= limit)
             width = Int(floor(v))
         end
@@ -77,17 +78,17 @@ few_control_length(J, K, p, F) = few_control_length(J, K, p) + (F == 0 ? 0 : 2 +
     width
 end
 @traceable few_directions_of(control, J, p) =
-    div(length(control) - 1 - few_header(control) - 2 * J - J * p - p - p * p, J) - few_width_of(control, J, p)
+    div(length(control) - few_header(control, J) - few_control_length(J, 0, p, 0), max(1, J)) - few_width_of(control, J, p)
 
 @traceable function few_control_unpack_features(control, J, K, p, F)
     dl, e, m = zeros(J), zeros(J), zeros(p)
-    UF, B, Lp = zeros(J, K), zeros(J, p), zeros(p, p)
+    UF, B, Lp = zeros(J, K), zeros(few_slope_rows(J, p), few_predictors(J, p)), zeros(p, few_factor_columns(p))
     H = F == 0 ? 0 : 2
     DF = zeros(J, F)
     o_UF = 1 + H + J
     o_e = o_UF + J * K
     o_B = o_e + J
-    o_D = o_B + J * p
+    o_D = o_B + few_slope_length(J, p)
     o_m = o_D + J * F
     o_L = o_m + p
     for j in 1:J
@@ -99,11 +100,15 @@ end
             UF[j, k] = control[o_UF + (k - 1) * J + j]
         end
     end
-    for k in 1:p
-        for j in 1:J
-            B[j, k] = control[o_B + (k - 1) * J + j]
+    for k in 1:size(B, 2)
+        for j in 1:size(B, 1)
+            B[j, k] = control[o_B + (k - 1) * size(B, 1) + j]
         end
+    end
+    for k in 1:p
         m[k] = control[o_m + k]
+    end
+    for k in 1:size(Lp, 2)
         for l in 1:p
             Lp[l, k] = control[o_L + (k - 1) * p + l]
         end
@@ -131,7 +136,7 @@ end
     o_UF = 1 + H + J
     o_e = o_UF + J * K
     o_B = o_e + J
-    o_D = o_B + J * p
+    o_D = o_B + few_slope_length(J, p)
     o_m = o_D + J * F
     o_L = o_m + p
     out[1] = 1.0
@@ -148,11 +153,15 @@ end
             out[o_UF + (k - 1) * J + j] = UF[j, k]
         end
     end
-    for k in 1:p
-        for j in 1:J
-            out[o_B + (k - 1) * J + j] = B[j, k]
+    for k in 1:size(B, 2)
+        for j in 1:size(B, 1)
+            out[o_B + (k - 1) * size(B, 1) + j] = B[j, k]
         end
+    end
+    for k in 1:p
         out[o_m + k] = m[k]
+    end
+    for k in 1:size(Lp, 2)
         for l in 1:p
             out[o_L + (k - 1) * p + l] = Lp[l, k]
         end
@@ -184,8 +193,7 @@ end
 @traceable function few_record_features(control, effects, shared, form, data, F)
     J = length(effects)
     p = length(shared)
-    H = F == 0 ? 0 : 2
-    K = div(length(control) - 1 - H - 2*J - J*p - J*F - p - p*p, J)
+    K = div(length(control) - few_control_length(J, 0, p, F), max(1, J))
     c = few_control_unpack_features(control, J, K, p, F)
     (; dl = c[1], UF = c[2], e = c[3], B = c[4], cm = c[5], cL = c[6], DF = c[7], effects, shared, form, data)
 end
@@ -208,11 +216,11 @@ end
 
 # A usable chart in L levels: as `few_control_valid_features`, with up to L J columns in `UF`, a block a level.
 @traceable function few_control_valid_levels(control, J, p, F, L)
+    K = div(length(control) - few_control_length(J, 0, p, F), max(1, J))
     H = F == 0 ? 0 : 2
-    K = div(length(control) - 1 - H - 2*J - J*p - J*F - p - p*p, J)
     ok = isfinite(control[1]) & (control[1] != 0.0)
     ok = ok & (K >= 0) & (K <= L * J) & (div(K, L) * L == K) &
-         (length(control) == 1 + H + 2*J + J*K + J*p + J*F + p + p*p)
+         (length(control) == few_control_length(J, K, p, F))
     if F > 0
         ok = ok & (control[2] == -1.0) & (control[3] == F)
     end
@@ -222,9 +230,14 @@ end
     for j in 1:J
         ok = ok & (control[1 + H + j] >= 0.0)
     end
-    o_L = 1 + H + 2*J + J*K + J*p + J*F + p
+    o_L = length(control) - few_factor_length(p)
     for k in 1:p
-        ok = ok & (control[o_L + (k - 1)*p + k] > 0.0)
+        ok = ok & (control[o_L + few_scale_index(k, p)] > 0.0)
+    end
+    if few_wide(p)
+        for l in 1:few_factor_columns(p)-2
+            ok = ok & (control[o_L + few_factor_length(p) - p + l] > 0.0)
+        end
     end
     ok
 end
@@ -518,8 +531,7 @@ function few_map_method(@nospecialize(t::Target), bindings, kind::Symbol, N::Int
     J, p, d = length(t.effects), length(t.shared), dimension(t)
     nf = PreWarmupHMC.centre_width(t)
     effects, shared, form = collect(Int, t.effects), collect(Int, t.shared), collect(Float64, t.form)
-    chart = (; dl = zeros(J), UF = zeros(J, K), e = zeros(J), B = zeros(J, p), DF = zeros(J, nf), cm = zeros(p),
-               cL = Matrix{Float64}(I, p, p))
+    chart = few_method_chart((; J, K, p, nf))
     M, NJ, Np, v = zeros(N, d), zeros(N, J), zeros(N, p), zeros(N)
     pr = (NJ, NJ, v)
     feature_values = zeros(N, J * nf)
@@ -566,18 +578,28 @@ end
 
 # Each of L levels has Kb columns in UF. Each effect uses only its own level's block.
 # Fit at twice the intercept, feature and direction count, regularizing the shared slopes
-# until there are also two rows per shared value.
+# until there are also two rows per predictor.
 # F stores the pool in the control. Fr counts the slots a single cell can use.
+@traceable few_training_rows(J, directions, Fr) = 2 * (1 + Fr + min(directions, J))
 @traceable function few_chart_level_sizes(J, p, directions, F, Fr, L)
     Kb = min(directions, J)
     K = L * Kb
-    H = F == 0 ? 0 : 2
-    control = online_identity_control(1 + H + 2 * J + J * K + J * p + J * F + p, p)
+    len = few_control_length(J, K, p, F)
+    o = len - few_factor_length(p)
+    control = zeros(len)
+    for k in 1:p
+        control[o + few_scale_index(k, p)] = 1.0
+    end
+    if few_wide(p)
+        for l in 1:few_factor_columns(p)-2
+            control[o + few_factor_length(p) - p + l] = 1.0
+        end
+    end
     if F > 0
         control[2] = -1.0
         control[3] = 1.0 * F
     end
-    (control, 2 * (1 + Fr + Kb))
+    (control, few_training_rows(J, directions, Fr))
 end
 @traceable few_chart_feature_sizes(J, p, directions, F, Fr) = few_chart_level_sizes(J, p, directions, F, Fr, 1)
 @traceable few_chart_sizes(J, p, directions) = few_chart_feature_sizes(J, p, directions, 0, 0)

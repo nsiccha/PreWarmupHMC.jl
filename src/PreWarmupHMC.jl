@@ -104,11 +104,35 @@ ReactiveKernels are loaded.
 function segment_online_nuts end
 
 """
+    chart_memory(t::Target; chains, settings = default_settings(t; chains), family = default_family(t),
+                 max_depth = settings.max_depth, rows = nothing, groups = false,
+                 memory_limit_bytes = nothing, saved_rows = 0, refit_tasks = 1)
+
+Estimate the sampler arrays for [`online_entries`](@ref) without building them. Load ReactiveKernelMethods.
+For chart completion pass the number of RNGs as `chains`, `groups = min(chains, Threads.nthreads()) > 1`
+and, for a saved fit, `saved_rows = size(D, 2)`. The estimate covers the entry buffers, per-chain pins,
+diagnostic store, window, reports, refits and group workspaces. It excludes the model, compilation,
+first-stage work, GC overhead and accumulated result draws. Actual resident memory varies.
+
+The default budget is half the available memory, also respecting a job allowance when supplied.
+`memory_limit_bytes` sets an explicit sampler budget in bytes. Inspect `fits`, `rows`, `estimated_bytes`
+and `memory_limit_bytes`. The estimate is `fixed_bytes + rows * bytes_per_row`. Its breakdown is
+`chart_bytes`, `store_bytes`, `workspace_bytes`, `window_bytes` and `refit_bytes`.
+
+With `settings.window == 0` and no `rows`, the resumable entries take the largest feasible window up to
+16,000 pooled draws. `minimum_rows` reserves the family's `min_rows` usable training draws plus a held-out
+segment of up to `2 * settings.segment * chains` draws, and holds all supplied draws. Filtering can leave
+fewer usable rows. `feasible_rows` is the maximum that the budget allows. Explicit `rows` or a positive
+`settings.window` stays exact, even for a short scoring window. No sampler setting changes on resume.
+"""
+function chart_memory end
+
+"""
     online_entries(t; chains, settings = default_settings(t; chains), max_depth = settings.max_depth,
-                   rows = window_size(settings), family = default_family(t), nuts = nothing, bindings = nothing,
+                   rows = nothing, memory_limit_bytes = nothing, family = default_family(t), nuts = nothing, bindings = nothing,
                    data = NamedTuple(), layout = nothing, prepare = true, groups = false, refit_tasks = 1)
     online_entries(model; chains, settings = default_settings(model; chains), max_depth = settings.max_depth,
-                   rows = window_size(settings), family = default_family(model), bindings = nothing,
+                   rows = nothing, memory_limit_bytes = nothing, family = default_family(model), bindings = nothing,
                    data = get(model, :data, NamedTuple()), prepare = true, groups = false, refit_tasks = 1)
 
 The warm-up that learns its chart (`ending = :evidence`) and its kept draws as resumable ReactiveKernelMethods
@@ -126,7 +150,8 @@ Either R-hat test can keep the stream running after both ESS targets pass. The l
 
 The chart learned is of the chart family `family` (a [`ChartFamily`](@ref)). By default it is
 [`default_family`](@ref)'s: the few-directions chart ([`FewChartFamily`](@ref)) when a cell is coupled (`coupled =
-true` in [`Target`](@ref)'s `cells`), the per-effect chart ([`EffectChartFamily`](@ref)) otherwise. The default
+true` in [`Target`](@ref)'s `cells`), also used with zero effect directions for wide shared blocks or declared
+centre features without coupling. Other targets use [`EffectChartFamily`](@ref). The default
 `settings` are [`default_settings`](@ref)'s, whose target acceptance is 0.95 when a cell is coupled and 0.8
 otherwise: the few-directions chart needs the smaller steps in a Gaussian process's tail.
 The entries hold it only as its control, a vector of the family's fixed length, and read it only through the family's
@@ -168,14 +193,12 @@ and the like), the constant inputs (`inputs`, `start_inputs`, `carried_inputs`, 
 read of its field), once, and then kept: building the result compiles none of them, so it holds only the entries its
 calls use. See the package extension. It exists once ReactiveKernelMethods and ReactiveKernels are loaded.
 
-An entry holds several copies of its arrays. Memory grows with the entries used, the window (`rows`) and the
-store (`chains` × `settings.capacity`). Measurements before native bindings were deferred used 64-bit floats on
-Gaussian targets of 220 and 420 coordinates, the few-directions chart, 16 chains and `capacity = 1000`.
-Per coordinate, fitting and scoring charts from draws used about 50 kB plus 0.64 kB per row. A cold run used
-about 1.9 MB plus 0.22 kB per row in addition to the original construction cost of 50 kB plus 0.16 kB per row.
-With the default window of 16,000 rows (when `settings.window` is 0) that was about 10 MB per coordinate for
-scoring and 8 MB for sampling. A smaller `rows` (at least the family's `min_rows`) or `settings.window` reduces
-window storage proportionally. Fewer chains or a smaller `capacity` reduce storage for kept draws.
+See [`chart_memory`](@ref) for sizing. The estimate is checked before preparing the entries. Read
+`entries.rows` for the effective pooled window and `entries.memory` for the estimate. The budget covers a
+sampling run even when the caller uses only the saved-draw scoring entries. In one state, positions and
+gradients alone use `16 * dimension(t) * entries.rows` bytes. The separate kept-draw store uses
+`8 * dimension(t) * chains * settings.capacity` bytes. The trees pin one chart per chain, independent of
+the window. Several states and workspaces coexist.
 
 With `groups = true` the result also holds, in `groups`, two entries that run the chains in groups:
 [`online_group`](@ref) steps any of the chains from one barrier to the next, and [`online_coordinate`](@ref) does the
@@ -265,7 +288,7 @@ default `1`, when omitted).
 yesterday's posterior's: the entry evaluates no density, so what they cost is the caller's to count) and `logw` a log
 weight a draw (equal by default). The fit is the learning's own refit, from the family's default chart, on the draws
 whose position, gradient and log weight are all finite, each weighted `exp(logw - maximum(logw))`; it uses every draw
-passed. It takes 1 to `entries.rows` draws, the learning window's rows (16,000 with the default settings, as many as
+passed. It takes 1 to `entries.rows` draws, the learning window's rows (up to 16,000 by default, as many as
 16 chains store): a caller with more passes a subset of its choice, and what the gradients at them cost grows with
 how many it passes. The emitted entry takes the window's shape, `D` and `GD` with `entries.rows` columns and `logw`
 as long, of which the first `ndraws` (a runtime input) are draws and the rest padding it ignores; this function pads
@@ -410,8 +433,8 @@ weight in [`daily_weigh`](@ref)'s `weighed`, with log weights `log(a) + weighed.
 run, every `stride`-th kept draw of each counted chain up to its cut, each `log(1 - a) - log(fresh)`, where
 `a = ess_carried / (ess_carried + ess_fresh)` and `ess_fresh` is the smaller of the run's last bulk and tail ESS. The
 stride keeps about `2 ess_fresh` fresh draws (`fresh_wanted`), or as many as the window's `rows` columns leave after
-the carried draws (`fresh`): build the entries with `rows` at least the carried set plus `2 settings.ess` (the default
-window's 16,000 is). `state` is the step entry's final state; without it, allowed only when the carried draws were
+the carried draws (`fresh`). Build the entries with explicit `rows` at least the carried set plus `2 * settings.ess`.
+Check the budget for that size with [`chart_memory`](@ref). `state` is the step entry's final state; without it, allowed only when the carried draws were
 `enough` (`ArgumentError` otherwise), the result is the weighted carried set. On a gated day (`ess_carried = 0`) it is
 the fresh draws alone.
 
@@ -659,10 +682,12 @@ function online_rkppl_data end
 
 """
     online_closed_bindings(t, model; chains, settings = default_settings(t; chains), max_depth = settings.max_depth,
-                           rows = window_size(settings), family = default_family(t),
+                           rows = nothing, memory_limit_bytes = nothing, groups = false, refit_tasks = 1,
+                           family = default_family(t),
                            data = get(model, :data, NamedTuple()))
     online_closed_bindings(model; chains, settings = default_settings(model; chains), max_depth = settings.max_depth,
-                           rows = window_size(settings), family = default_family(model),
+                           rows = nothing, memory_limit_bytes = nothing, groups = false, refit_tasks = 1,
+                           family = default_family(model),
                            data = get(model, :data, NamedTuple()))
 
 The bindings of [`online_entries`](@ref) as ReactiveKernels kernels throughout, for a model written as graphs: with

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.54
+
+- Chart sampling estimates storage before initialization. Inspect `PreWarmupHMC.chart_memory(t; chains)`
+  or pass `memory_limit_bytes` to set the sampler budget. The default learning window adapts to available
+  memory. Explicit windows and checkpoint sizes stay fixed, and saved draws are never truncated.
+- With more than 64 shared coordinates the default chart uses projected slopes and a diagonal plus
+  low-rank factor. This changes adaptation and the wide control layout. Rebuild emitted entries and use
+  the original package for old wide checkpoints. Small models keep their existing default.
+
 ## 0.1.53
 
 - **Cell endpoints and explicit `centre_features` accept multi-dimensional arrays and plate-member vectors of arrays

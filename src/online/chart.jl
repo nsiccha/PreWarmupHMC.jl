@@ -65,6 +65,11 @@ it, and a Gaussian `N(m, Lp Lp')` for the shared values. Its control is `[flag; 
 the range finder of its refit draws one random matrix for the whole run (ReactiveKernelMethods' extension,
 `ext/few_family.jl`).
 
+Above 64 shared coordinates the control stores a compact factor. The location slopes `B` stack the
+effect coefficients and the shared projection onto at most 64 learned directions. The shared factor stores
+per-coordinate scales, eight directions and their scales. The fit uses positions and first derivatives.
+Regenerate emitted entries for this layout and refit older wide charts from the original draws.
+
 With a cell's `centre_features`, its natural linear term additionally includes fitted coefficients times those
 model values. Controls for this form have a feature marker and width before `dl`, and the feature coefficients
 after `B`; controls without features retain the layout above. Carry controls only between runs of the same model
@@ -94,7 +99,7 @@ per effective draw with 8 directions, against 63 for the effects chart; with 4 d
 With `directions = 0` the curvature is `diag(dl)` alone: per effect the prior and one pseudo-observation, the
 Gaussian of [`Chart`](@ref) (`dl` its precision `r`, `e + B theta` its precision times its location), fitted by least
 squares on the draws and their gradients instead of the effects chart's search for each scale. It is the default
-for a target whose cells are not coupled but declare `centre_features` ([`Target`](@ref)), whose centres only it and
+for an uncoupled target with more than 64 shared coordinates or declared `centre_features` ([`Target`](@ref)), whose centres only it and
 its levels can carry. On a synthetic model of 60 subjects with 6 LKJ-correlated non-centred effects each (390
 coordinates, 25 chains, target 0.8, `bench/correlated_effects.jl`), the effects chart took steps of 0.10 to 0.11 and
 119 to 131 leapfrog steps a draw, and none of 4 seeds ended within 50 minutes. This chart without features did no
@@ -133,8 +138,8 @@ configured_family(t, family::ChartFamily) = centre_declared(t) == 0 ? family :
 
 The chart family the resumable entries learn when none is passed: [`FewChartFamily`](@ref)`()` (8 directions, at
 most the number of effects) when a cell is coupled (`coupled = true` in [`Target`](@ref)'s `cells`), the per-effect
-[`EffectChartFamily`](@ref)`()` otherwise. Where no cell is coupled but a cell declares `centre_features`, the
-per-effect Gaussian is [`FewChartFamily`](@ref)`(0)`, which carries the features and their levels. For a model record
+[`EffectChartFamily`](@ref)`()` on small uncoupled targets without features. For uncoupled targets with
+more than 64 shared coordinates or declared `centre_features`, the per-effect Gaussian is [`FewChartFamily`](@ref)`(0)`, which carries the features and their levels. For a model record
 (as from `online_rkppl_model`), its `coupled`; a record without one has no coupled cell. A chart with declared features
 or several levels includes their layout. The entry builders configure the feature width and first-refit size for both
 explicit and default families.
@@ -152,9 +157,12 @@ faster on gp_pois_regr and did not end on EpiNow2, which is why a coupled cell a
 nearly round itself, 1.0 to 1.1.
 """
 default_family(t::Target) = default_family(t, t.coupled)
+const DENSE_SHARED_LIMIT = 64
 default_family(model::NamedTuple) = default_family(model, get(model, :coupled, Bool[]))
 function default_family(t, coupled)
-    centre_declared(t) > 0 || centre_level_count(t) > 1 || return default_family(coupled)
+    wide = hasproperty(t, :names) && hasproperty(t, :effects) &&
+           length(t.names) - length(t.effects) > DENSE_SHARED_LIMIT
+    wide || centre_declared(t) > 0 || centre_level_count(t) > 1 || return default_family(coupled)
     # Only the few-directions chart carries features; where every effect has its own data it needs no directions.
     configured_family(t, any(coupled) ? FewChartFamily() : FewChartFamily(0))
 end

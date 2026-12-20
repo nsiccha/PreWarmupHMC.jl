@@ -296,6 +296,7 @@ struct OnlineEntries
     inputs::NamedTuple
     chains::Int
     rows::Int
+    memory::NamedTuple
     entry_inputs::Any
     entry_inputs_prepared::Any
     entry_inputs_bindings::Any
@@ -556,7 +557,8 @@ model_chart_levels(model::NamedTuple) = PreWarmupHMC.centre_level_count(model) =
 
 function PreWarmupHMC.online_entries(@nospecialize(t::Target); chains::Integer,
                                      settings::OnlineSettings = PreWarmupHMC.default_settings(t; chains),
-                                     max_depth::Integer = settings.max_depth, rows::Integer = window_size(settings),
+                                     max_depth::Integer = settings.max_depth, rows::Union{Nothing,Integer} = nothing,
+                                     memory_limit_bytes = nothing,
                                      family::ChartFamily = PreWarmupHMC.default_family(t), nuts = nothing,
                                      bindings = nothing, data::NamedTuple = NamedTuple(), layout = nothing,
                                      prepare::Bool = true, groups::Bool = false, refit_tasks::Integer = 1)
@@ -570,7 +572,8 @@ function PreWarmupHMC.online_entries(@nospecialize(t::Target); chains::Integer,
     K = Int(settings.capacity)
     (K >= 16 && iseven(K)) ||
         throw(ArgumentError("the store holds settings.capacity kept draws a chain, an even number of at least 16"))
-    C, N, F = Int(chains), Int(rows), Int(settings.flat_segments)
+    memory = checked_chart_memory(t; chains, settings, family, max_depth, rows, groups, memory_limit_bytes, refit_tasks)
+    C, N, F = Int(chains), memory.rows, Int(settings.flat_segments)
     # a thinned store holds at least half its capacity a chain: fewer draws than the ESS asked for could never show it
     C * K >= 2 * settings.ess || throw(ArgumentError("$C chains of at most $K stored kept draws cannot show an ESS of " *
                                                      "$(settings.ess): raise settings.capacity"))
@@ -622,7 +625,7 @@ function PreWarmupHMC.online_entries(@nospecialize(t::Target); chains::Integer,
             rounds_per_batch = Int(settings.rounds_per_batch), levels = Int(settings.levels),
             ess = Float64(settings.ess), effects, shared, form, default_control, min_rows = sized.min_rows, fc, data,
             prepare, groups, numbers = online_refit_numbers(t, family))
-    OnlineEntries(bindings, inputs, C, N, entry_inputs, entry_inputs_prepared, entry_inputs_bindings, plan,
+    OnlineEntries(bindings, inputs, C, N, memory, entry_inputs, entry_inputs_prepared, entry_inputs_bindings, plan,
                   Dict{Tuple{Symbol,Symbol},Any}(), ReentrantLock())
 end
 
@@ -833,15 +836,19 @@ prepare_group!(E::OnlineEntries, C::Integer) = (with_stepper(_ -> nothing, onlin
 
 function PreWarmupHMC.online_entries(model::NamedTuple; chains::Integer,
                                      settings::OnlineSettings = PreWarmupHMC.default_settings(model; chains),
-                                     max_depth::Integer = settings.max_depth, rows::Integer = window_size(settings),
+                                     max_depth::Integer = settings.max_depth, rows::Union{Nothing,Integer} = nothing,
+                                     memory_limit_bytes = nothing,
                                      family::ChartFamily = PreWarmupHMC.default_family(model), bindings = nothing,
                                      data::NamedTuple = get(model, :data, NamedTuple()), prepare::Bool = true,
                                      groups::Bool = false, refit_tasks::Integer = 1)
     refit_tasks >= 1 || throw(ArgumentError("refit_tasks must be at least 1, got $refit_tasks"))
     t = layout_only_target(model)
+    # Freeze the budget before preparing any exemplars in the closed bindings.
+    limit = chart_budget(memory_limit_bytes)
     closed = bindings === nothing ?
-        PreWarmupHMC.online_closed_bindings(t, model; chains, settings, max_depth, rows, family, data) : bindings
-    PreWarmupHMC.online_entries(t; chains, settings, max_depth, rows, family, bindings = closed, data,
+        PreWarmupHMC.online_closed_bindings(t, model; chains, settings, max_depth, rows, family, data,
+                                             memory_limit_bytes = limit, groups, refit_tasks) : bindings
+    PreWarmupHMC.online_entries(t; chains, settings, max_depth, rows, family, memory_limit_bytes = limit, bindings = closed, data,
                                 layout = get(model, :layout, nothing), prepare, groups, refit_tasks)
 end
 
@@ -1356,11 +1363,13 @@ The chart's bindings are the chart family's (`online_closed_chart_bindings`, giv
 """
 function PreWarmupHMC.online_closed_bindings(@nospecialize(t::Target), model; chains::Integer,
                                              settings::OnlineSettings = PreWarmupHMC.default_settings(t; chains),
-                                             max_depth::Integer = settings.max_depth, rows::Integer = window_size(settings),
+                                             max_depth::Integer = settings.max_depth, rows::Union{Nothing,Integer} = nothing,
+                                             memory_limit_bytes = nothing, groups::Bool = false, refit_tasks::Integer = 1,
                                              family::ChartFamily = PreWarmupHMC.default_family(t),
                                              data::NamedTuple = get(model, :data, NamedTuple()))
     family = PreWarmupHMC.configured_family(t, family)
-    C, N, F = Int(chains), Int(rows), Int(settings.flat_segments)
+    memory = checked_chart_memory(t; chains, settings, family, max_depth, rows, groups, memory_limit_bytes, refit_tasks)
+    C, N, F = Int(chains), memory.rows, Int(settings.flat_segments)
     J, p, d = length(t.effects), length(t.shared), dimension(t)
     effects, shared, form = collect(Int, t.effects), collect(Int, t.shared), collect(Float64, t.form)
     has_data = !isempty(data)
@@ -1417,8 +1426,9 @@ end
 
 PreWarmupHMC.online_closed_bindings(model::NamedTuple; chains::Integer,
                                     settings::OnlineSettings = PreWarmupHMC.default_settings(model; chains),
-                                    max_depth::Integer = settings.max_depth, rows::Integer = window_size(settings),
+                                    max_depth::Integer = settings.max_depth, rows::Union{Nothing,Integer} = nothing,
+                                    memory_limit_bytes = nothing, groups::Bool = false, refit_tasks::Integer = 1,
                                     family::ChartFamily = PreWarmupHMC.default_family(model),
                                     data::NamedTuple = get(model, :data, NamedTuple())) =
     PreWarmupHMC.online_closed_bindings(layout_only_target(model), model; chains, settings, max_depth, rows, family,
-                                        data)
+                                        data, memory_limit_bytes, groups, refit_tasks)

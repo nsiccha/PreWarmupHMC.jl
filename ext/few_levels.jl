@@ -249,25 +249,27 @@ end
 function few_level_refit_kernel(L, candidates = false)
     terms = candidates ? :readable : :(div(size(F, 2), size(packed[1], 2)))
     b = Any[:(pr = prior_rows(X, data)), :(MU = pr[1]), :(LS = pr[2]),
-            :(packed = few_pack(X, GX, MU, LS, effects, shared, form)), :(T = packed[4]), :(F = feature_rows(X, data)),
+            :(packed = few_pack(X, GX, MU, LS, effects, shared, form)),  :(T = packed[4]),
+            :(P = few_projection(T, GX, shared, packed[2], packed[3], w)), :(predictors = few_design(T, P)),
+            :(F = feature_rows(X, data)),
             :(lv = chart_levels(data)), :(Kb = div(size(oUF, 2), $L)),
-            :(sigma = online_support(w, size(T, 2), 1.0 + $terms + Kb)),
+            :(sigma = online_support(w, size(predictors, 2), 1.0 + $terms + Kb)),
             :(ridge = online_ridge(sigma))]
     if candidates
         push!(b, :(layout = candidate_cells(X, data)), :(cells = layout[1]), :(counts = layout[2]),
-              :(acc_0 = few_level_start_candidates(packed[1], T, F, size(oUF, 2), counts, declared, slots)))
+              :(acc_0 = few_level_start_candidates(packed[1], predictors, F, size(oUF, 2), counts, declared, slots)))
     else
-        push!(b, :(acc_0 = few_level_start(packed[1], T, F, size(oUF, 2))))
+        push!(b, :(acc_0 = few_level_start(packed[1], predictors, F, size(oUF, 2))))
     end
     add = candidates ? :few_level_fit_candidates_put : :few_level_fit_put
     extra = candidates ? (:chains, :cells, :counts, :declared, :slots) : ()
     for l in 1:L
         into = l == L ? :fit : Symbol(:acc_, l)
-        push!(b, :($into = $add($(Symbol(:acc_, l - 1)), packed[1], packed[2], packed[3], T, F, w, Kb,
+        push!(b, :($into = $add($(Symbol(:acc_, l - 1)), packed[1], packed[2], packed[3], predictors, F, w, Kb,
                                 lv[$l], $(l - 1) * Kb, $(extra...), ridge)))
     end
     candidates && push!(b, :(picks = fit[7]))
-    push!(b, :(dl = fit[1]), :(UF = fit[2]), :(e = fit[3]), :(B = fit[4]), :(ec = fit[5]), :(DF = fit[6]))
+    push!(b, :(dl = fit[1]), :(UF = fit[2]), :(e = fit[3]), :(B = few_slopes(fit[4], P)), :(ec = fit[5]), :(DF = fit[6]))
     rows(g) = :(few_rows_cotangents(X, $g, MU, LS, T, F, dl, UF, e, B, DF, effects, shared, form))
     g = :GX
     for k in 1:L-1
@@ -279,7 +281,7 @@ function few_level_refit_kernel(L, candidates = false)
     push!(b, :(rows = $(rows(g))), :(pulled = pullback_rows(X, rows[1], rows[2], rows[4], data)),
           :(feature_pulled = feature_pullback_rows(X, rows[5], data)),
           :(Gt = few_shared_gradient(GX, pulled .+ feature_pulled, rows[3], shared)),
-          :(gauss = few_gaussian(T, Gt, w, sigma)), :(m = gauss[1]), :(Lp = gauss[2]))
+          :(gauss = few_shared_fit(T, Gt, w, sigma)), :(m = gauss[1]), :(Lp = gauss[2]))
     inputs = candidates ? (:chains, :oUF, :declared, :slots, :readable) : (:oUF,)
     bindings = candidates ? (:chart_levels, :candidate_cells) : (:chart_levels,)
     few_level_kernel(gensym(:few_refit_point_levels),
@@ -379,13 +381,13 @@ function few_level_refit_hints(L, N, J, K, p, d, nf, levels)
     extra = Pair{Symbol,Any}[]
     for l in 0:L-1
         m = sum(i -> min(Kb, length(levels[i])), 1:l; init = 0)
-        push!(extra, Symbol(:acc_, l) => (zeros(J), zeros(J, K), zeros(J), zeros(J, p), zeros(m), zeros(J, nf)))
+        push!(extra, Symbol(:acc_, l) => (zeros(J), zeros(J, K), zeros(J), zeros(J, few_predictors(J, p)), zeros(m), zeros(J, nf)))
     end
     for k in 1:L-1
         push!(extra, Symbol(:rows_, k) => base.rows, Symbol(:fpr_, k) => Nd, Symbol(:GX_, k) => Nd)
     end
     merge(base, (; lv = Tuple(collect(Int, l) for l in levels), Kb = 0,
-                   fit = (zeros(J), zeros(J, K), zeros(J), zeros(J, p), ec, zeros(J, nf)), extra...))
+                   fit = (zeros(J), zeros(J, K), zeros(J), zeros(J, few_predictors(J, p)), ec, zeros(J, nf)), extra...))
 end
 
 function few_level_map_hints(L, kind, base, N, d, J, nf)

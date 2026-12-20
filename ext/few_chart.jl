@@ -104,7 +104,7 @@ end
 @traceable function few_parts(s, theta, dl, UF, e, B)
     J = length(s)
     K = size(UF, 2)
-    p = length(theta)
+    predictors = few_predict(theta, B, J)
     c, dg, h, w = zeros(J), zeros(J), zeros(J), zeros(J)
     A = zeros(J, K)
     for j in 1:J
@@ -115,8 +115,8 @@ end
             A[j, k] = sigma * UF[j, k]
         end
         t = e[j]
-        for k in 1:p
-            t = t + B[j, k] * theta[k]
+        for k in 1:length(predictors)
+            t = t + B[j, k] * predictors[k]
         end
         c[j] = t
         w[j] = sigma * t
@@ -162,8 +162,17 @@ end
     for k in 1:size(Lg, 1)
         total = total - log(Lg[k, k])
     end
-    for k in 1:size(cL, 1)
-        total = total + log(abs(cL[k, k]))
+    if size(cL, 1) == size(cL, 2)
+        for k in 1:size(cL, 1)
+            total = total + log(abs(cL[k, k]))
+        end
+    else
+        for k in 1:size(cL, 1)
+            total = total + log(cL[k, 1])
+        end
+        for l in 1:size(cL, 2)-2
+            total = total + log(cL[l, size(cL, 2)])
+        end
     end
     total
 end
@@ -191,7 +200,7 @@ end
     for k in 1:p
         t[k] = q[shared[k]] - cm[k]
     end
-    u = online_forward(cL, t)
+    u = size(cL, 2) == p ? online_forward(cL, t) : few_factor_apply(t, cL, true, true)
     r = copy(q)
     for k in 1:p
         r[shared[k]] = u[k]
@@ -353,7 +362,7 @@ end
         end
         ctheta[k] = t
     end
-    (gqe, cmu, cls, ctheta, cbar)
+    (gqe, cmu, cls, few_pull_slopes(B, J, ctheta), cbar)
 end
 
 @traceable function few_feature_location(e, D, F)
@@ -378,7 +387,7 @@ end
 
 # A row of feature values/cotangents, stored with the effect index fastest.
 @traceable function few_feature_row(F, b, J)
-    n = div(size(F, 2), J)
+    n = div(size(F, 2), max(J, 1))
     out = zeros(J, n)
     for k in 1:n
         for j in 1:J
@@ -398,7 +407,7 @@ end
     N = size(T, 1)
     J = size(Y, 2)
     p = size(T, 2)
-    nf = div(size(F, 2), J)
+    nf = div(size(F, 2), max(J, 1))
     q = p + nf
     coef = zeros(q + 1, J)
     W = 0.0
@@ -455,7 +464,7 @@ end
 @traceable function few_basis_residual(T, F, Y, w, factor, ridge)
     coef = few_basis_fit(T, F, Y, w, ridge)
     N, J, p = size(T, 1), size(Y, 2), size(T, 2)
-    nf = div(size(F, 2), J)
+    nf = div(size(F, 2), max(J, 1))
     out = zeros(N, J)
     for j in 1:J
         for b in 1:N
@@ -766,7 +775,7 @@ end
         end
     end
     X1w = few_ridge_rows(few_weighted(X1, sw), T, w, ridge)
-    nf = div(size(F, 2), J)
+    nf = div(size(F, 2), max(J, 1))
     bt = nf == 0 ? few_residual(X1, X1w, Bt, sw, invD) : few_basis_residual(T, F, Bt, w, invD, ridge)
     yt = nf == 0 ? few_residual(X1, X1w, Y, sw, D) : few_basis_residual(T, F, Y, w, D, ridge)
     Yw = few_weighted(yt, sw)
@@ -1061,7 +1070,7 @@ end
     p = size(T, 2)
     J = size(Yc, 2)
     K = size(UF, 2)
-    W = div(size(F, 2), J)
+    W = div(size(F, 2), max(J, 1))
     P = W - declared
     cap = min(slots, P)
     picks = zeros(length(counts) * cap)
@@ -1358,7 +1367,7 @@ end
 @traceable function few_effects_fit_candidates(Z, G, S, T, F, w, chains, cells, counts, declared, slots, omega, K, ridge)
     N = size(Z, 1)
     J = size(Z, 2)
-    W = div(size(F, 2), J)
+    W = div(size(F, 2), max(J, 1))
     Fd = zeros(N, J * declared)
     for b in 1:N
         for i in 1:(J * declared)
@@ -1616,22 +1625,24 @@ end
     LS = pr[2]
     packed = few_pack(X, GX, MU, LS, effects, shared, form)
     T = packed[4]
+    P = few_projection(T, GX, shared, packed[2], packed[3], w)
+    predictors = few_design(T, P)
     F = feature_rows(X, data)
     # the rows' support for the shared values' slopes and Gaussian, besides 1 + F + K regressors an effect
-    sigma = online_support(w, size(T, 2), 1.0 + div(size(F, 2), size(packed[1], 2)) + size(oUF, 2))
+    sigma = online_support(w, size(predictors, 2), 1.0 + div(size(F, 2), max(size(packed[1], 2), 1)) + size(oUF, 2))
     ridge = online_ridge(sigma)
-    fit = few_effects_fit_features(packed[1], packed[2], packed[3], T, F, w, omega, size(oUF, 2), ridge)
+    fit = few_effects_fit_features(packed[1], packed[2], packed[3], predictors, F, w, omega, size(oUF, 2), ridge)
     dl = fit[1]
     UF = fit[2]
     e = fit[3]
-    B = fit[4]
+    B = few_slopes(fit[4], P)
     ec = fit[5]
     DF = fit[6]
     rows = few_rows_cotangents(X, GX, MU, LS, T, F, dl, UF, e, B, DF, effects, shared, form)
     pulled = pullback_rows(X, rows[1], rows[2], rows[4], data)
     feature_pulled = feature_pullback_rows(X, rows[5], data)
     Gt = few_shared_gradient(GX, pulled .+ feature_pulled, rows[3], shared)
-    gauss = few_gaussian(T, Gt, w, sigma)
+    gauss = few_shared_fit(T, Gt, w, sigma)
     m = gauss[1]
     Lp = gauss[2]
 end
@@ -1652,23 +1663,25 @@ end
     LS = pr[2]
     packed = few_pack(X, GX, MU, LS, effects, shared, form)
     T = packed[4]
+    P = few_projection(T, GX, shared, packed[2], packed[3], w)
+    predictors = few_design(T, P)
     F = feature_rows(X, data)
-    sigma = online_support(w, size(T, 2), 1.0 + readable + size(oUF, 2))
+    sigma = online_support(w, size(predictors, 2), 1.0 + readable + size(oUF, 2))
     ridge = online_ridge(sigma)
-    fit = few_effects_fit_candidates(packed[1], packed[2], packed[3], T, F, w, chains, cells, counts, declared, slots,
+    fit = few_effects_fit_candidates(packed[1], packed[2], packed[3], predictors, F, w, chains, cells, counts, declared, slots,
                                      omega, size(oUF, 2), ridge)
     picks = fit[7]
     dl = fit[1]
     UF = fit[2]
     e = fit[3]
-    B = fit[4]
+    B = few_slopes(fit[4], P)
     ec = fit[5]
     DF = fit[6]
     rows = few_rows_cotangents(X, GX, MU, LS, T, F, dl, UF, e, B, DF, effects, shared, form)
     pulled = pullback_rows(X, rows[1], rows[2], rows[4], data)
     feature_pulled = feature_pullback_rows(X, rows[5], data)
     Gt = few_shared_gradient(GX, pulled .+ feature_pulled, rows[3], shared)
-    gauss = few_gaussian(T, Gt, w, sigma)
+    gauss = few_shared_fit(T, Gt, w, sigma)
     m = gauss[1]
     Lp = gauss[2]
 end
@@ -1679,10 +1692,12 @@ const FEW_CANDIDATE_OUTPUTS = (FEW_REFIT_OUTPUTS..., :picks)
 
 function few_refit_hints(N, J, K, p, d, nf = 0)
     NJ, Np, e = zeros(N, J), zeros(N, p), zeros(J)
+    r = few_predictors(J, p)
     (; pr = (NJ, NJ, zeros(N)), packed = (NJ, NJ, NJ, Np), T = Np, F = zeros(N, J * nf), sigma = 0.0, ridge = 0.0,
-       fit = (e, zeros(J, K), e, zeros(J, p), zeros(K), zeros(J, nf)),
+       P = zeros(p, few_wide(p) ? r : 0), predictors = few_wide(p) ? zeros(N, r) : Np,
+       fit = (e, zeros(J, K), e, zeros(J, r), zeros(K), zeros(J, nf)), B = zeros(few_slope_rows(J, p), r),
        rows = (NJ, NJ, Np, zeros(N), zeros(N, J * nf)), pulled = zeros(N, d), feature_pulled = zeros(N, d),
-       Gt = Np, gauss = (zeros(p), zeros(p, p)))
+       Gt = Np, gauss = (zeros(p), zeros(p, few_factor_columns(p))))
 end
 
 const FEW_FRAME_OUTPUTS = (:f, :g, :x, :lp, :gx)
@@ -1764,8 +1779,9 @@ end
 
 function few_method_chart(q)
     (; J, p, K, nf) = q
-    (; dl = zeros(J), UF = zeros(J, K), e = zeros(J), B = zeros(J, p), DF = zeros(J, nf), cm = zeros(p),
-       cL = Matrix{Float64}(I, p, p))
+    init = few_chart_level_sizes(J, p, 0, nf, 0, 1)[1]
+    c = few_control_unpack_features(init, J, 0, p, nf)
+    (; dl = c[1], UF = zeros(J, K), e = c[3], B = c[4], DF = c[7], cm = c[5], cL = c[6])
 end
 
 function few_frame_method(q, data, chart = few_method_chart(q))

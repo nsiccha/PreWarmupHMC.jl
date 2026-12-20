@@ -147,6 +147,7 @@ end
             @test [e.phase for e in events if e.look === nothing] ==
                   [:first_stage, :building_entries, :starting, :learning, :stream, :results]
             @test occursin("Finding starting points", first(live)) && occursin("Schools", first(live))
+            @test occursin("$(c.chart.window) rows", first(live)) && occursin("budget", first(live))
             @test occursin("Building sampling entries", live[2]) && occursin("first stage", live[2])
             @test occursin("Preparing results", last(live))
             @test occursin("last check", live[end - 1]) && occursin("bulk", live[end - 1])
@@ -271,12 +272,19 @@ end
                 end
                 out, events, polls[], learned_at[]
             end
-            # every field of the outcomes but the time and the groups, as `isequal` compares them (NaN equal to NaN)
+            # Only elapsed time, groups and the associated memory budget and estimate can differ.
             function same((a, events_a), (b, events_b), _...)
                 ca, cb = a.completion, b.completion
                 @test propertynames(ca) == propertynames(cb)
                 for k in propertynames(ca)
-                    k in (:elapsed_seconds, :groups) || @test (k, isequal(getproperty(ca, k), getproperty(cb, k))) == (k, true)
+                    if k === :chart
+                        ma, mb = ca.chart.memory, cb.chart.memory
+                        @test ma.rows == ca.chart.window == cb.chart.window == mb.rows
+                        @test ma.estimated_bytes < mb.estimated_bytes
+                        @test isequal(merge(ca.chart, (; memory = nothing)), merge(cb.chart, (; memory = nothing)))
+                    elseif k ∉ (:elapsed_seconds, :groups)
+                        @test (k, isequal(getproperty(ca, k), getproperty(cb, k))) == (k, true)
+                    end
                 end
                 @test isequal(a.results, b.results)
                 @test isequal(events_a, events_b)
@@ -427,6 +435,14 @@ end
             e = refusal(() -> complete(fresh(), t8; adaptation = :chart, init = pool8, checkpoint_dir = dir,
                                        stop_requested = () -> true))
             @test e isa WarmupHMC.CompletionQuorumError && e.outcome.completion.stop_reason === :stopped
+            # A resume must refuse a smaller budget before rebuilding the
+            # entries, preserving the original state and all RNGs.
+            mem = e.outcome.completion.chart.memory
+            check_rngs = fresh()
+            fail = refusal(() -> complete(check_rngs, t8; adaptation = :chart, checkpoint_dir = dir,
+                                           resume = true, memory_limit_bytes = mem.estimated_bytes - 1))
+            @test fail isa ArgumentError && occursin("memory_limit_bytes", fail.msg)
+            @test check_rngs == fresh()
             cp = e.outcome.completion.checkpoint
             @test cp.dir == dir && !cp.resumed && cp.saves == 1 && cp.elapsed_before == 0 && lists_checkpoint(dir)
             phases, other = Symbol[], fresh(900)
@@ -499,12 +515,18 @@ end
 
             # A start from draws, stopped after a check and resumed.
             D, GD = fit_draws(cold8[])
-            refd = complete(fresh(), t8; adaptation = :chart, draws = (; D, GD))
+            # Saved draws all fit in this shorter window. A larger budget on
+            # resume must still use the original window and reproduce the run.
             dir4 = mktempdir()
+            sized = PreWarmupHMC.chart_memory(t8; chains = n8, groups = Threads.nthreads() > 1)
+            rows = max(size(D, 2), sized.minimum_rows)
+            budget = sized.fixed_bytes + rows * sized.bytes_per_row
+            refd = complete(fresh(), t8; adaptation = :chart, draws = (; D, GD), memory_limit_bytes = budget)
             e5 = refusal(() -> complete(fresh(), t8; adaptation = :chart, draws = (; D, GD), checkpoint_dir = dir4,
-                                        stopping_after_checks(1)...))
+                                        memory_limit_bytes = budget, stopping_after_checks(1)...))
             @test e5 isa WarmupHMC.CompletionQuorumError && e5.outcome.completion.checkpoint.saves == 2
             outd = complete(fresh(900), t8; adaptation = :chart, checkpoint_dir = dir4, resume = true)
+            @test outd.completion.chart.window == e5.outcome.completion.chart.window == rows
             same_run(outd, refd)
             @test outd.completion.chart.source === :draws && outd.completion.first_stage === nothing
 
@@ -601,6 +623,14 @@ end
                                  ((; draws = (; D, GD = D[:, 1:3])), "gradients at the draws"))
                 e = refusal(() -> complete(rngs, t8; adaptation = :chart, kw...))
                 @test (e isa ArgumentError || e isa DimensionMismatch) && occursin(needle, sprint(showerror, e))
+            end
+            # The preflight precedes the first stage, model evaluation and seed draws.
+            for start in ((; init = pool8), (; draws = (; D)))
+                phases = Symbol[]
+                e = refusal(() -> complete(rngs, t8; adaptation = :chart, start..., memory_limit_bytes = 1,
+                                           on_progress = evt -> push!(phases, evt.phase)))
+                @test e isa ArgumentError && occursin("No learning window fits", e.msg)
+                @test isempty(phases)
             end
             rows = PreWarmupHMC.window_size(PreWarmupHMC.default_settings(t8; chains = 4))
             e = refusal(() -> complete(rngs, t8; adaptation = :chart, draws = (; D = zeros(d8, rows + 1))))

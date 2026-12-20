@@ -200,12 +200,19 @@ end
 @traceable function online_unwhiten(r, cm, cL, shared)
     q = copy(r)
     p = length(shared)
-    for k in 1:p
-        s = cm[k]
-        for l in 1:k
-            s = s + cL[k, l] * r[shared[l]]
+    if size(cL, 2) == p
+        for k in 1:p
+            s = cm[k]
+            for l in 1:k
+                s = s + cL[k, l] * r[shared[l]]
+            end
+            q[shared[k]] = s
         end
-        q[shared[k]] = s
+    else
+        y = few_factor_apply(online_theta(r, shared), cL, false, false)
+        for k in 1:p
+            q[shared[k]] = cm[k] + y[k]
+        end
     end
     q
 end
@@ -284,12 +291,19 @@ end
 @traceable function online_frame_gradient(gq, cL, shared)
     g = copy(gq)
     p = length(shared)
-    for k in 1:p
-        s = 0.0
-        for l in k:p
-            s = s + cL[l, k] * gq[shared[l]]
+    if size(cL, 2) == p
+        for k in 1:p
+            s = 0.0
+            for l in k:p
+                s = s + cL[l, k] * gq[shared[l]]
+            end
+            g[shared[k]] = s
         end
-        g[shared[k]] = s
+    else
+        y = few_factor_apply(online_theta(gq, shared), cL, false, true)
+        for k in 1:p
+            g[shared[k]] = y[k]
+        end
     end
     g
 end
@@ -910,6 +924,8 @@ end
     (d, beta, rho, loss)
 end
 
+@traceable online_cache_slots(m) = m <= 128 ? 8 : (m <= 256 ? 2 : 0)
+
 # Varying-scale path: group identical `LS` columns (contiguous or stride-interleaved) up to `G_max = 64`,
 # share an adaptive orthonormal basis `(Qt, PQt)` plus Level-1 and fixed-slot Level-2 Cholesky factors per group.
 @traceable function online_refit_varying(xc, glik, LS, is_const_all, e_lo_all, e_hi_all, Xv, centre, scale, W,
@@ -999,7 +1015,7 @@ end
         end
     end
 
-    K_l2 = m <= 128 ? 8 : (m <= 256 ? 2 : 0)
+    K_l2 = online_cache_slots(m)
     Qt = zeros(max_r, nr)
     PQt = zeros(max_r, M)
     r_used = 0

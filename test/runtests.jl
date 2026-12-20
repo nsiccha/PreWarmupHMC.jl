@@ -16,6 +16,7 @@ include("toy.jl")
     include("test_reactive.jl")
     include("test_online.jl")
     if Base.find_package("ReactiveKernelMethods") !== nothing
+        include("test_chart_memory.jl")
         include("test_saved_metric.jl")
         include("test_centre_features.jl")
         include("test_no_cells.jl")

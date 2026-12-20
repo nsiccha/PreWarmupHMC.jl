@@ -33,12 +33,23 @@ end
     Q = copy(R)
     p = length(shared)
     for b in 1:size(R, 1)
-        for k in 1:p
-            s = cm[k]
-            for l in 1:k
-                s = s + cL[k, l] * R[b, shared[l]]
+        if size(cL, 2) == p
+            for k in 1:p
+                s = cm[k]
+                for l in 1:k
+                    s = s + cL[k, l] * R[b, shared[l]]
+                end
+                Q[b, shared[k]] = s
             end
-            Q[b, shared[k]] = s
+        else
+            x = zeros(p)
+            for k in 1:p
+                x[k] = R[b, shared[k]]
+            end
+            y = few_factor_apply(x, cL, false, false)
+            for k in 1:p
+                Q[b, shared[k]] = cm[k] + y[k]
+            end
         end
     end
     Q
@@ -49,12 +60,23 @@ end
     R = copy(Q)
     p = length(shared)
     for b in 1:size(Q, 1)
-        for k in 1:p
-            s = Q[b, shared[k]] - cm[k]
-            for l in 1:k-1
-                s = s - cL[k, l] * R[b, shared[l]]
+        if size(cL, 2) == p
+            for k in 1:p
+                s = Q[b, shared[k]] - cm[k]
+                for l in 1:k-1
+                    s = s - cL[k, l] * R[b, shared[l]]
+                end
+                R[b, shared[k]] = s / cL[k, k]
             end
-            R[b, shared[k]] = s / cL[k, k]
+        else
+            x = zeros(p)
+            for k in 1:p
+                x[k] = Q[b, shared[k]] - cm[k]
+            end
+            y = few_factor_apply(x, cL, true, true)
+            for k in 1:p
+                R[b, shared[k]] = y[k]
+            end
         end
     end
     R
@@ -129,13 +151,24 @@ end
     GQ = copy(GR)
     p = length(shared)
     for b in 1:size(GR, 1)
-        for ii in 1:p
-            k = p + 1 - ii
-            s = GR[b, shared[k]]
-            for l in k+1:p
-                s = s - cL[l, k] * GQ[b, shared[l]]
+        if size(cL, 2) == p
+            for ii in 1:p
+                k = p + 1 - ii
+                s = GR[b, shared[k]]
+                for l in k+1:p
+                    s = s - cL[l, k] * GQ[b, shared[l]]
+                end
+                GQ[b, shared[k]] = s / cL[k, k]
             end
-            GQ[b, shared[k]] = s / cL[k, k]
+        else
+            x = zeros(p)
+            for k in 1:p
+                x[k] = GR[b, shared[k]]
+            end
+            y = few_factor_apply(x, cL, true, false)
+            for k in 1:p
+                GQ[b, shared[k]] = y[k]
+            end
         end
     end
     GQ
