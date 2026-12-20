@@ -11,8 +11,11 @@ model writes the effect (`target`: `1.0` centered, `0.0` noncentered):
 
     cells = (theta = (location = :mu, log_scale = :theta_ls, target = 1.0),)
 
-A location or log scale is a number or the name of a model value that is a scalar or has the effect array's shape.
-It may depend on the shared parameters only (every coordinate that is not an effect); this is checked.
+A location or log scale is a number or the name of a model value: a scalar, a real array with the cell's number of
+effects (read in Julia's column-major order), or a vector of real arrays (one per plate member, read concatenated in
+member order and column-major within each member, covering members of different sizes). It may depend on the shared
+parameters only (every coordinate that is not an effect); cell specifications, endpoint shapes and structural
+dependencies are checked before the model's gradient is compiled.
 
 A model whose parameters are all shared, such as a pooled regression, has no cells: `cells = (;)`, or `nothing` as
 BayesianRegressionModels' `rk_centering_cells` gives for it. Its chart is then the Gaussian of the shared parameters
@@ -28,14 +31,14 @@ effect's scale from gradients, which gives its spread with every other coordinat
 that is several times their spread given the shared values, and its frame is worse than a diagonal metric's.
 Cells are not coupled by default.
 
-A cell can declare `centre_features = (:feature_a, :feature_b)`, named scalar or effect-shaped vector model values
-that describe nonlinear changes in its conditional centre. The chart fits their coefficients as well as a linear term
-in the shared coordinates. Features may read shared parameters, data and other cells' effects, but not their own
-cell's. A cell whose effects a feature reads is then charted before the cell that reads it: the chart comes in levels
-([`FewChartFamily`](@ref)), and cells whose features read each other in a cycle are refused. Structural dependency
-validation includes reads whose derivative is zero at the validation point. Features and their first-order pullback
-are evaluated from the model graph. Products or other nonlinear combinations must be named explicitly. Coefficients
-and feature slots are local to the declaring cell.
+A cell can declare `centre_features = (:feature_a, :feature_b)`, named scalar, effect-shaped real array, or
+plate-member vector-of-arrays model values that describe nonlinear changes in its conditional centre. The chart fits
+their coefficients as well as a linear term in the shared coordinates. Features may read shared parameters, data and
+other cells' effects, but not their own cell's. A cell whose effects a feature reads is then charted before the cell
+that reads it: the chart comes in levels ([`FewChartFamily`](@ref)), and cells whose features read each other in a
+cycle are refused. Structural dependency validation includes reads whose derivative is zero at the validation point.
+Features and their first-order pullback are evaluated from the model graph. Products or other nonlinear combinations
+must be named explicitly. Coefficients and feature slots are local to the declaring cell.
 
 A cell that is not coupled declares features where its effects each have their own data but the model's value that
 the data inform adds other cells' effects to it. Correlated effects declared by their own term are the case: with an
@@ -291,10 +294,136 @@ function _query_values(query, single::Bool, x)
     v = Base.invokelatest(query, x)
     single ? (v,) : v
 end
+
+_endpoint_count(v::Real) = 1
+_endpoint_count(v::AbstractArray{<:Real}) = length(v)
+_endpoint_count(v::AbstractVector{<:AbstractArray{<:Real}}) = sum(length, v; init = 0)
+
+_endpoint_kind(::Real) = :scalar
+_endpoint_kind(::AbstractVector{<:Real}) = :vector
+_endpoint_kind(::AbstractArray{<:Real}) = :array
+_endpoint_kind(::AbstractVector{<:AbstractArray{<:Real}}) = :plate
+_endpoint_kind(_) = nothing
+
+# Per-member dimensions of a plate-scoped latent (`built.layout.cell_latents`), or `nothing` for non-plate cells
+# (and older ReactiveKernelsPPL builds without `cell_latents`).
+function _cell_member_dims(built, plan, owned::AbstractVector{Int}, u0)
+    layout = built.layout
+    hasproperty(layout, :cell_latents) || return nothing
+    isempty(layout.cell_latents) && return nothing
+    isempty(owned) && return nothing
+    first_i, n = first(owned), length(owned)
+    owned == first_i:(first_i + n - 1) || return nothing
+    entry = nothing
+    for e in layout.entries
+        if e.offset == first_i && e.size == n
+            entry = e
+            break
+        end
+    end
+    entry === nothing && return nothing
+    haskey(layout.cell_latents, entry.name) || return nothing
+    dims_port = last(layout.cell_latents[entry.name])
+    haskey(built.spec.ports, dims_port) || return nothing
+    q = ReactiveKernelsPPL.prepare_query(built, plan, (dims_port,))
+    Base.invokelatest(q, u0)
+end
+
+# Validate a cell endpoint (location, log scale, or explicit centre feature/candidate) and return its kind:
+# `:scalar`, `:vector`, `:array`, or `:plate`.
+function _validate_cell_endpoint(v, name::Symbol, site::Symbol, n::Int, member_dims = nothing)
+    v isa Real && return :scalar
+    if v isa AbstractArray{<:Real}
+        length(v) == n || throw(ArgumentError(
+            "the model value `$name` has $(length(v)) entries, but cell `$site` has $n effects"))
+        return v isa AbstractVector ? :vector : :array
+    end
+    if v isa AbstractVector{<:AbstractArray{<:Real}}
+        total = _endpoint_count(v)
+        total == n || throw(ArgumentError(
+            "the model value `$name` has $total entries across $(length(v)) members, " *
+            "but cell `$site` has $n effects"))
+        if member_dims !== nothing
+            length(v) == length(member_dims) &&
+                all(((m, dims),) -> size(m) == dims || (m isa AbstractVector && length(m) == prod(dims)),
+                    zip(v, member_dims)) ||
+                throw(ArgumentError(
+                    "the model value `$name` has member shapes $(size.(v)), " *
+                    "which do not match cell `$site`'s member shapes $(collect(member_dims))"))
+        end
+        return _endpoint_kind(v)
+    end
+    throw(ArgumentError(
+        "the model value `$name` has unsupported type $(typeof(v)) for cell `$site`; " *
+        "expected a real number, a real array, or a vector of real arrays"))
+end
+
+_zero_endpoint(v::Real) = zero(v)
+_zero_endpoint(v::AbstractArray{<:Real}) = zero(v)
+function _zero_endpoint(v::AbstractVector{<:AbstractArray{<:Real}})
+    isempty(v) && return similar(v)
+    [zero(m) for m in v]
+end
+
+_add_endpoint(a::Real, b::Real) = a + b
+_add_endpoint(a::AbstractArray{<:Real}, b::AbstractArray{<:Real}) = a + b
+function _add_endpoint(a::AbstractVector{<:AbstractArray{<:Real}}, b::AbstractVector{<:AbstractArray{<:Real}})
+    isempty(a) && return similar(a)
+    [x + y for (x, y) in zip(a, b)]
+end
+
+_div_endpoint(a::Real, b::Real) = a / b
+_div_endpoint(a::AbstractArray{<:Real}, b::AbstractArray{<:Real}) = a ./ b
+function _div_endpoint(a::AbstractVector{<:AbstractArray{<:Real}}, b::AbstractVector{<:AbstractArray{<:Real}})
+    isempty(a) && return similar(a)
+    [x ./ y for (x, y) in zip(a, b)]
+end
+
 _spread!(dest, block, v::Real) = (dest[block] .= v)
-_spread!(dest, block, v::AbstractArray) = (dest[block] .= vec(v))
+_spread!(dest, block, v::AbstractArray{<:Real}) = (dest[block] .= vec(v))
+function _spread!(dest, block, v::AbstractVector{<:AbstractArray{<:Real}})
+    pos = first(block) - 1
+    for entry in v
+        n = length(entry)
+        dest[(pos + 1):(pos + n)] .= vec(entry)
+        pos += n
+    end
+    pos == last(block) || throw(DimensionMismatch(
+        "plate endpoint supplied $(pos - first(block) + 1) entries for $(length(block)) effects"))
+    dest
+end
+
 _gather(c, block, v::Real) = sum(view(c, block))
-_gather(c, block, v::AbstractArray) = reshape(c[block], size(v))
+_gather(c, block, v::AbstractArray{<:Real}) = reshape(c[block], size(v))
+function _gather(c, block, v::AbstractVector{<:AbstractArray{<:Real}})
+    isempty(v) && return similar(v)
+    pos = first(block) - 1
+    out = [begin
+        n = length(entry)
+        slice = reshape(c[(pos + 1):(pos + n)], size(entry))
+        pos += n
+        slice
+    end for entry in v]
+    pos == last(block) || throw(DimensionMismatch(
+        "plate endpoint expects $(pos - first(block) + 1) entries for $(length(block)) effects"))
+    out
+end
+
+_spread_centre!(dest, block, k, v::Real, logged::Bool) =
+    (dest[block, k] .= (logged ? log(v) : v))
+_spread_centre!(dest, block, k, v::AbstractArray{<:Real}, logged::Bool) =
+    (dest[block, k] .= (logged ? log.(vec(v)) : vec(v)))
+function _spread_centre!(dest, block, k, v::AbstractVector{<:AbstractArray{<:Real}}, logged::Bool)
+    pos = first(block) - 1
+    for entry in v
+        n = length(entry)
+        dest[(pos + 1):(pos + n), k] .= (logged ? log.(vec(entry)) : vec(entry))
+        pos += n
+    end
+    pos == last(block) || throw(DimensionMismatch(
+        "plate centre feature supplied $(pos - first(block) + 1) entries for $(length(block)) effects"))
+    dest
+end
 
 function _apply_query_pullback!(out, prepared, seed, x)
     out .= ReactiveKernelsPPL.ad_pullback(prepared, seed, x)
@@ -320,12 +449,12 @@ function (p::PreparedQueryPrior)(mu, ls, x)::Float64
 end
 
 function _query_seeds(exemplar, blocks, locations, log_scales, noise, single::Bool, cmu, cls, clambda)
-    acc = Any[zero(v) for v in exemplar]
-    noise === nothing || (acc[noise] = acc[noise] + clambda)
+    acc = Any[_zero_endpoint(v) for v in exemplar]
+    noise === nothing || (acc[noise] = _add_endpoint(acc[noise], clambda))
     for (b, block) in enumerate(blocks)
         l, s = locations[b], log_scales[b]
-        l isa Int && (acc[l] = acc[l] + _gather(cmu, block, exemplar[l]))
-        s isa Int && (acc[s] = acc[s] + _gather(cls, block, exemplar[s]))
+        l isa Int && (acc[l] = _add_endpoint(acc[l], _gather(cmu, block, exemplar[l])))
+        s isa Int && (acc[s] = _add_endpoint(acc[s], _gather(cls, block, exemplar[s])))
     end
     single ? only(acc) : Tuple(acc)
 end
@@ -467,12 +596,24 @@ function centre_layout(built, plan, cells, blocks, effects, requested, available
     end
     q = R.prepare_query(built, plan, Tuple(wanted))
     exemplar = _query_values(q, length(wanted) == 1, u0)
-    for (fs, req, n, sl) in zip(features, requested, lengths, slots), (k, at, _) in sl
-        centre_value_fits(exemplar[at], n) && continue
-        # Slots after a cell's declared features hold the values its pool chose.
-        req === :model && k > length(fs) || throw(ArgumentError(
-            "centre feature or candidate `$(wanted[at])` must be scalar or a vector with $n entries"))
-        push!(unfit, wanted[at])
+    sites = collect(keys(cells))
+    for (c, (fs, req, n, sl)) in enumerate(zip(features, requested, lengths, slots))
+        member_dims = nothing
+        dims_loaded = false
+        for (k, at, _) in sl
+            v = exemplar[at]
+            # Slots after a cell's declared features hold the values its automatic pool chose.
+            if req === :model && k > length(fs)
+                centre_value_fits(v, n) && continue
+                push!(unfit, wanted[at])
+                continue
+            end
+            if v isa AbstractVector{<:AbstractArray{<:Real}} && !dims_loaded
+                member_dims = _cell_member_dims(built, plan, effects[blocks[c]], u0)
+                dims_loaded = true
+            end
+            _validate_cell_endpoint(v, wanted[at], sites[c], n, member_dims)
+        end
     end
     (; layout, slots, wanted, u0, query = q, exemplar), unfit
 end
@@ -487,20 +628,16 @@ function (p::PreparedCentreValues)(out, x)
     fill!(out, 0.0)
     vals = _query_values(p.query, p.single, x)
     for (block, sl) in zip(p.blocks, p.slots), (k, at, logged) in sl
-        if logged
-            out[block, k] .= log.(vals[at])
-        else
-            out[block, k] .= vals[at]
-        end
+        _spread_centre!(out, block, k, vals[at], logged)
     end
     nothing
 end
 
 function _centre_seeds(exemplar, blocks, slots, single::Bool, c, vals)
-    acc = Any[zero(v) for v in exemplar]
+    acc = Any[_zero_endpoint(v) for v in exemplar]
     for (block, sl) in zip(blocks, slots), (k, at, logged) in sl
-        cot = exemplar[at] isa Real ? sum(view(c, block, k)) : c[block, k]
-        acc[at] = acc[at] + (logged ? cot ./ vals[at] : cot)
+        cot = _gather(view(c, :, k), block, exemplar[at])
+        acc[at] = _add_endpoint(acc[at], logged ? _div_endpoint(cot, vals[at]) : cot)
     end
     single ? only(acc) : Tuple(acc)
 end
@@ -549,23 +686,73 @@ function Target(built, plan; cells::Union{Nothing,NamedTuple}, noise_log_scale::
     end
     effects, form, coupled = Int[], Float64[], Bool[]
     blocks = UnitRange{Int}[]               # each cell's effects, as positions in `effects`
+    sites = Symbol[]
+    owned_per_cell = Vector{Int}[]
     locations, log_scales = Endpoint[], Endpoint[]
     for (site, cell) in pairs(cells)
         for key in (:location, :log_scale, :target)
             haskey(cell, key) || throw(ArgumentError("cell $site needs `$key`"))
         end
+        target_val = Float64(cell.target)
+        (target_val == 0.0 || target_val == 1.0) || throw(ArgumentError(
+            "a cell's target is 1.0 (the model writes the effect centered) or 0.0 (noncentered)"))
+        is_coupled = cell_coupled(site, cell)
         owned = collect(Int, R.factor_coordinates(R.select_factors(catalogue; kind = :prior, site)))
         isempty(owned) && throw(ArgumentError("cell $site: the model has no prior statement for a parameter of that name"))
         push!(blocks, length(effects) .+ (1:length(owned)))
+        push!(sites, site)
+        push!(owned_per_cell, owned)
         append!(effects, owned)
-        append!(form, fill(Float64(cell.target), length(owned)))
-        append!(coupled, fill(cell_coupled(site, cell), length(owned)))
+        append!(form, fill(target_val, length(owned)))
+        append!(coupled, fill(is_coupled, length(owned)))
         push!(locations, port(cell.location))
         push!(log_scales, port(cell.log_scale))
     end
+    allunique(effects) && all(in(1:d), effects) ||
+        throw(ArgumentError("the effects' positions must be distinct and lie in 1:$d"))
     noise = noise_log_scale === nothing ? nothing : port(noise_log_scale)
     J = length(effects)
     u0 = zeros(d)
+
+    # Validate queried endpoints and structural effect reads before any gradient compilation.
+    selection = Tuple(wanted)               # a selection of one name gives its value, not a tuple of one
+    single = length(wanted) == 1
+    query = nothing
+    exemplar = ()
+    if !isempty(wanted)
+        query = R.prepare_query(built, plan, selection)
+        exemplar = _query_values(query, single, u0)
+        for (b, block) in enumerate(blocks)
+            member_dims = nothing
+            dims_loaded = false
+            for e in (locations[b], log_scales[b])
+                e isa Int || continue
+                v = exemplar[e]
+                if v isa AbstractVector{<:AbstractArray{<:Real}} && !dims_loaded
+                    member_dims = _cell_member_dims(built, plan, owned_per_cell[b], u0)
+                    dims_loaded = true
+                end
+                _validate_cell_endpoint(v, wanted[e], sites[b], length(block), member_dims)
+            end
+        end
+        if noise !== nothing && !(exemplar[noise] isa Real)
+            nv = exemplar[noise]
+            desc = nv isa AbstractArray{<:Real} ? "has $(length(nv)) entries" :
+                   nv isa AbstractVector{<:AbstractArray{<:Real}} ?
+                       "has $(_endpoint_count(nv)) entries across $(length(nv)) members" :
+                   "has type $(typeof(nv))"
+            throw(ArgumentError("`noise_log_scale` must name a scalar model value; `$noise_log_scale` $desc"))
+        end
+        fp = ReactiveKernels.partition_footprint(query, u0).unconstrained
+        if fp !== :whole
+            effect_set = Set(effects)
+            reads = [names[i] for i in fp if i in effect_set]
+            isempty(reads) || throw(ArgumentError(
+                "a cell's location or log scale, or the noise scale, reads an effect ($(join(first(reads, 3), ", "))); " *
+                "effects whose prior depends on other effects are not supported"))
+        end
+    end
+
     centres = target_centres(built, plan, cells, blocks, effects, backend, progress)
 
     replicate = () -> Target(built, plan; cells, noise_log_scale, backend)
@@ -578,18 +765,6 @@ function Target(built, plan; cells::Union{Nothing,NamedTuple}, noise_log_scale::
         return Target(names, effects, form, density, prior, pullback; replicate, coupled, centres)
     end
 
-    selection = Tuple(wanted)               # a selection of one name gives its value, not a tuple of one
-    single = length(wanted) == 1
-    query = R.prepare_query(built, plan, selection)
-    exemplar = _query_values(query, single, u0)
-    for (b, block) in enumerate(blocks), e in (locations[b], log_scales[b])
-        e isa Int || continue
-        v = exemplar[e]
-        v isa Real || length(v) == length(block) || throw(ArgumentError(
-            "the model value `$(wanted[e])` has $(length(v)) entries, but its cell has $(length(block)) effects"))
-    end
-    noise === nothing || exemplar[noise] isa Real ||
-        throw(ArgumentError("`noise_log_scale` must name a scalar model value; `$noise_log_scale` has $(length(exemplar[noise])) entries"))
     prior = PreparedQueryPrior(query, single, blocks, locations, log_scales, noise)
     prepared = R.prepare_query_ad(R.prepare_ad_pullback, built, plan, selection, backend,
                                   _query_seeds(exemplar, blocks, locations, log_scales, noise, single, zeros(J), zeros(J), 0.0), u0;

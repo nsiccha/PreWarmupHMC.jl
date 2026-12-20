@@ -2273,6 +2273,196 @@ end
                 @test !isempty(ReactiveKernels.cpp_entry(mcol.density.spec; types = (; x = Vector{Float64}, data = typeof(mcol.data)), name = :col_dens).source)
                 @test_throws ArgumentError P_ONLINE.online_rkppl_data(mr5, pcol)
                 @test P_ONLINE.online_entry_inputs(mcol, settings).step.shared == mcol.shared
+
+                # Multi-dimensional and ragged plate-member endpoints in online_rkppl_model:
+                # top-level Matrix, ragged Vector{Vector}, ragged Vector{Matrix}, explicit plate centre_features,
+                # runtime data re-binding across member counts/sizes, byte-identical C++ emission, and refusals.
+                @eval ReactiveKernels.@traceable function _test_online_vec_lin(a, w, b)
+                    out = zeros(length(w))
+                    for k in 1:length(w)
+                        out[k] = a * w[k] + b[k]
+                    end
+                    out
+                end
+                @eval ReactiveKernels.@traceable function _test_online_mat_lin(a, W, B)
+                    a .* W .+ B
+                end
+                @eval ReactiveKernels.@traceable function _test_online_mat_transpose(M)
+                    nr, nc = size(M, 1), size(M, 2)
+                    out = zeros(nc, nr)
+                    for c in 1:nc
+                        for r in 1:nr
+                            out[c, r] = M[r, c]
+                        end
+                    end
+                    out
+                end
+                Base.invokelatest() do
+                    as_plan(b) = b isa ReactiveKernelsPPL.StructuralPlan ? b : bind_data(b)
+                    function check_rkppl_parity(mod, t)
+                        d_, J_ = length(t.names), length(t.effects)
+                        u = collect(range(-0.3, 0.4; length = d_))
+                        cmu, cls = collect(range(-0.8, 1.1; length = J_)), collect(range(0.2, 1.3; length = J_))
+                        mu_w, ls_w = zeros(J_), zeros(J_)
+                        lam_w = t.prior(mu_w, ls_w, u)
+                        pb_w = zeros(d_)
+                        t.pullback(pb_w, u, cmu, cls, 0.0)
+                        p_pr = ReactiveKernels.prepare(mod.prior.spec; have = (:q, :data), want = (:mu, :ls, :lambda),
+                                                       exemplars = (u, mod.data))
+                        p_pb = ReactiveKernels.prepare(mod.pullback.spec; have = (:q, :cmu, :cls, :clambda, :data), want = :out,
+                                                       exemplars = (u, cmu, cls, 0.0, mod.data))
+                        mu_m, ls_m, lam_m = Base.invokelatest(p_pr, u, mod.data)
+                        pb_m = Base.invokelatest(p_pb, u, cmu, cls, 0.0, mod.data)
+                        @test mu_m ≈ mu_w && ls_m ≈ ls_w && lam_m == lam_w && pb_m ≈ pb_w
+                        N = 2
+                        X = reduce(vcat, [permutedims(u .+ 0.1 * b) for b in 1:N])
+                        CMU = reduce(vcat, [permutedims(cmu .* b) for b in 1:N])
+                        CLS = reduce(vcat, [permutedims(cls .* b) for b in 1:N])
+                        CL = zeros(N)
+                        p_prr = ReactiveKernels.prepare(mod.prior_rows.spec; have = (:X, :data), want = (:MU, :LS, :LAMBDA),
+                                                        exemplars = (X, mod.data))
+                        p_pbr = ReactiveKernels.prepare(mod.pullback_rows.spec; have = (:X, :CMU, :CLS, :CL, :data), want = :OUT,
+                                                        exemplars = (X, CMU, CLS, CL, mod.data))
+                        MU_r, LS_r, LAM_r = Base.invokelatest(p_prr, X, mod.data)
+                        OUT_r = Base.invokelatest(p_pbr, X, CMU, CLS, CL, mod.data)
+                        for b in 1:N
+                            m_b, l_b, g_b = zeros(J_), zeros(J_), zeros(d_)
+                            t.prior(m_b, l_b, X[b, :])
+                            t.pullback(g_b, X[b, :], CMU[b, :], CLS[b, :], CL[b])
+                            @test MU_r[b, :] ≈ m_b && LS_r[b, :] ≈ l_b && LAM_r[b] == 0.0 && OUT_r[b, :] ≈ g_b
+                        end
+                    end
+
+                    # Top-level 2D Matrix cell endpoints
+                    top_m = @rkppl begin
+                        mu ~ Normal(0.0, 1.0)
+                        sigma ~ Exponential(1.0)
+                        loc_m = _test_online_mat_lin(mu, Wloc, Bloc)
+                        ls_m = _test_online_mat_lin(log(sigma), Wls, Bls)
+                        z[1:r, 1:c] .~ Normal(0.0, 1.0)
+                        eta = loc_m + exp.(ls_m) .* z
+                        y ~ Normal(sum(eta), 0.5)
+                    end
+                    ptm = as_plan(top_m(; r = 2, c = 3,
+                                        Wloc = [0.2 0.7 1.1; -0.3 0.5 0.9], Bloc = [0.1 0.2 0.3; 0.4 0.5 0.6],
+                                        Wls  = [0.4 0.6 0.8; 0.3 0.9 1.2],  Bls  = [-0.1 0.0 0.1; 0.2 -0.2 0.05]) | (; y = 0.1))
+                    btm = build_kernel(ptm)
+                    cells_tm = (; z = (; location = :loc_m, log_scale = :ls_m, target = 0.0))
+                    check_rkppl_parity(P_ONLINE.online_rkppl_model(btm, ptm; cells = cells_tm),
+                                       P_ONLINE.Target(btm, ptm; cells = cells_tm))
+
+                    # Ragged Vector{Vector{Float64}} + explicit plate centre_features + re-binding across member counts
+                    plate_v = @rkppl begin
+                        @plate for i in 1:length(ks)
+                            mu[i] ~ Normal(0.0, 1.0)
+                            sigma[i] ~ Exponential(1.0)
+                            loc_vec[i] = _test_online_vec_lin(mu[i], wloc[i], bloc[i])
+                            ls_vec[i] = _test_online_vec_lin(log(sigma[i]), wls[i], bls[i])
+                            feat_vec[i] = _test_online_vec_lin(mu[i] * mu[i], wloc[i], bls[i])
+                            bad_swap[i] = fill(log(sigma[i]), ks[length(ks) - i + 1])
+                            bad_len[i] = fill(log(sigma[i]), ks[i] + 1)
+                            z[i][1:ks[i]] .~ Normal(0.0, 1.0)
+                            eta[i] = loc_vec[i] + exp.(ls_vec[i]) .* z[i]
+                            y[i] ~ Normal(sum(eta[i]), 0.5)
+                        end
+                    end
+                    mk_pv(ks) = (; ks,
+                        wloc = [[0.5 + 0.2 * j + 0.2 * i for j in 1:k] for (i, k) in enumerate(ks)],
+                        bloc = [[0.1 * j - 0.05 * i for j in 1:k] for (i, k) in enumerate(ks)],
+                        wls  = [[0.8 + 0.1 * j + 0.1 * i for j in 1:k] for (i, k) in enumerate(ks)],
+                        bls  = [[-0.2 + 0.07 * j + 0.03 * i for j in 1:k] for (i, k) in enumerate(ks)])
+                    ppv1 = as_plan(plate_v(; mk_pv([3, 4])...) | (; y = [0.2, -0.3]))
+                    ppv2 = as_plan(plate_v(; mk_pv([2, 5, 3])...) | (; y = [0.2, -0.3, 0.4]))
+                    bpv1, bpv2 = build_kernel(ppv1), build_kernel(ppv2)
+                    cells_pv = (; z = (; location = :loc_vec, log_scale = :ls_vec, target = 0.0,
+                                         coupled = true, centre_candidates = :none, centre_features = (:feat_vec,)))
+                    mpv1 = P_ONLINE.online_rkppl_model(bpv1, ppv1; cells = cells_pv)
+                    mpv2 = P_ONLINE.online_rkppl_model(bpv2, ppv2; cells = cells_pv)
+                    tpv1 = P_ONLINE.Target(bpv1, ppv1; cells = cells_pv)
+                    tpv2 = P_ONLINE.Target(bpv2, ppv2; cells = cells_pv)
+                    check_rkppl_parity(mpv1, tpv1)
+                    check_rkppl_parity(mpv2, tpv2)
+                    # Runtime data re-bind from ks=[3,4] to ks=[2,5,3]
+                    dpv2 = P_ONLINE.online_rkppl_data(mpv1, ppv2)
+                    @test dpv2 == mpv2.data
+                    inpv2 = P_ONLINE.online_entry_inputs(mpv1, settings; data = dpv2)
+                    @test inpv2.step.effects == tpv2.effects && inpv2.step.shared == tpv2.shared && inpv2.step.form == tpv2.form
+                    u2 = collect(range(-0.25, 0.35; length = length(tpv2.names)))
+                    p_pr_rebind = ReactiveKernels.prepare(mpv1.prior.spec; have = (:q, :data), want = (:mu, :ls, :lambda),
+                                                          exemplars = (u2, dpv2))
+                    mu2_m, ls2_m, _ = Base.invokelatest(p_pr_rebind, u2, dpv2)
+                    mu2_t, ls2_t = zeros(10), zeros(10)
+                    tpv2.prior(mu2_t, ls2_t, u2)
+                    @test mu2_m ≈ mu2_t && ls2_m ≈ ls2_t
+                    # Plate centre_features parity on both datasets
+                    for (m, t) in ((mpv1, tpv1), (mpv2, tpv2))
+                        d_, J_ = length(t.names), length(t.effects)
+                        u = collect(range(-0.2, 0.3; length = d_))
+                        C = reshape(collect(range(-0.5, 0.9; length = J_)), J_, 1)
+                        Fw, pw = zeros(J_, 1), zeros(d_)
+                        t.centres.values!(Fw, u)
+                        t.centres.pullback!(pw, u, C)
+                        pf = ReactiveKernels.prepare(m.features.spec; have = (:q, :data), want = :features, exemplars = (u, m.data))
+                        pp = ReactiveKernels.prepare(m.feature_pullback.spec; have = (:q, :C, :data), want = :out, exemplars = (u, C, m.data))
+                        @test Base.invokelatest(pf, u, m.data) ≈ Fw
+                        @test Base.invokelatest(pp, u, C, m.data) ≈ pw
+                    end
+                    # Byte-identical C++ emission across ks=[3,4] and ks=[2,5,3]
+                    for (role, t1, t2) in (
+                        (:prior, (; q = Vector{Float64}, data = typeof(mpv1.data)), (; q = Vector{Float64}, data = typeof(mpv2.data))),
+                        (:pullback, (; q = Vector{Float64}, cmu = Vector{Float64}, cls = Vector{Float64}, clambda = Float64, data = typeof(mpv1.data)),
+                                    (; q = Vector{Float64}, cmu = Vector{Float64}, cls = Vector{Float64}, clambda = Float64, data = typeof(mpv2.data))),
+                        (:features, (; q = Vector{Float64}, data = typeof(mpv1.data)), (; q = Vector{Float64}, data = typeof(mpv2.data))),
+                        (:feature_pullback, (; q = Vector{Float64}, C = Matrix{Float64}, data = typeof(mpv1.data)),
+                                            (; q = Vector{Float64}, C = Matrix{Float64}, data = typeof(mpv2.data))),
+                    )
+                        @test ReactiveKernels.cpp_entry(getproperty(mpv1, role).spec; types = t1, name = role).source ==
+                              ReactiveKernels.cpp_entry(getproperty(mpv2, role).spec; types = t2, name = role).source
+                    end
+                    Epv1 = P_ONLINE.online_entries(mpv1; chains = 4, settings, prepare = false)
+                    Epv2 = P_ONLINE.online_entries(mpv2; chains = 4, settings, prepare = false)
+                    @test string(ReactiveKernelMethods.cpp_source(Epv1.entry_inputs; bindings = Epv1.entry_inputs_bindings)) ==
+                          string(ReactiveKernelMethods.cpp_source(Epv2.entry_inputs; bindings = Epv2.entry_inputs_bindings))
+                    @test_throws ArgumentError P_ONLINE.online_rkppl_model(bpv1, ppv1;
+                        cells = (; z = (; location = :loc_vec, log_scale = :bad_len, target = 0.0)))
+                    @test_throws ArgumentError P_ONLINE.online_rkppl_model(bpv1, ppv1;
+                        cells = (; z = (; location = :loc_vec, log_scale = :bad_swap, target = 0.0)))
+
+                    # Ragged Vector{Matrix{Float64}} + byte-identical C++ + transpose refusal
+                    plate_m = @rkppl begin
+                        @plate for i in 1:length(rs)
+                            mu[i] ~ Normal(0.0, 1.0)
+                            sigma[i] ~ Exponential(1.0)
+                            loc_mat[i] = _test_online_mat_lin(mu[i], Wloc[i], Bloc[i])
+                            ls_mat[i] = _test_online_mat_lin(log(sigma[i]), Wls[i], Bls[i])
+                            bad_transp[i] = _test_online_mat_transpose(ls_mat[i])
+                            z[i][1:rs[i], 1:cs[i]] .~ Normal(0.0, 1.0)
+                            eta[i] = loc_mat[i] + exp.(ls_mat[i]) .* z[i]
+                            y[i] ~ Normal(sum(eta[i]), 0.5)
+                        end
+                    end
+                    mk_pm(rs, cs) = (; rs, cs,
+                        Wloc = [reshape([0.3 + 0.17 * j + 0.2 * i for j in 1:(r * c)], r, c) for (i, (r, c)) in enumerate(zip(rs, cs))],
+                        Bloc = [reshape([0.05 * j - 0.1 * i for j in 1:(r * c)], r, c) for (i, (r, c)) in enumerate(zip(rs, cs))],
+                        Wls  = [reshape([0.5 + 0.11 * j + 0.1 * i for j in 1:(r * c)], r, c) for (i, (r, c)) in enumerate(zip(rs, cs))],
+                        Bls  = [reshape([-0.15 + 0.04 * j + 0.02 * i for j in 1:(r * c)], r, c) for (i, (r, c)) in enumerate(zip(rs, cs))])
+                    ppm1 = as_plan(plate_m(; mk_pm([3, 2], [2, 3])...) | (; y = [0.2, -0.3]))
+                    ppm2 = as_plan(plate_m(; mk_pm([2, 3, 1], [1, 2, 2])...) | (; y = [0.2, -0.3, 0.1]))
+                    bpm1, bpm2 = build_kernel(ppm1), build_kernel(ppm2)
+                    cells_pm = (; z = (; location = :loc_mat, log_scale = :ls_mat, target = 0.0))
+                    mpm1 = P_ONLINE.online_rkppl_model(bpm1, ppm1; cells = cells_pm)
+                    mpm2 = P_ONLINE.online_rkppl_model(bpm2, ppm2; cells = cells_pm)
+                    check_rkppl_parity(mpm1, P_ONLINE.Target(bpm1, ppm1; cells = cells_pm))
+                    check_rkppl_parity(mpm2, P_ONLINE.Target(bpm2, ppm2; cells = cells_pm))
+                    @test ReactiveKernels.cpp_entry(mpm1.prior.spec; types = (; q = Vector{Float64}, data = typeof(mpm1.data)), name = :prior).source ==
+                          ReactiveKernels.cpp_entry(mpm2.prior.spec; types = (; q = Vector{Float64}, data = typeof(mpm2.data)), name = :prior).source
+                    @test ReactiveKernels.cpp_entry(mpm1.pullback.spec;
+                              types = (; q = Vector{Float64}, cmu = Vector{Float64}, cls = Vector{Float64}, clambda = Float64, data = typeof(mpm1.data)), name = :pullback).source ==
+                          ReactiveKernels.cpp_entry(mpm2.pullback.spec;
+                              types = (; q = Vector{Float64}, cmu = Vector{Float64}, cls = Vector{Float64}, clambda = Float64, data = typeof(mpm2.data)), name = :pullback).source
+                    @test_throws ArgumentError P_ONLINE.online_rkppl_model(bpm1, ppm1;
+                        cells = (; z = (; location = :loc_mat, log_scale = :bad_transp, target = 0.0)))
+                end
             end
         end
     end

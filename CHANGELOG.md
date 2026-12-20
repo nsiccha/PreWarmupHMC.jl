@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.1.53
+
+- **Cell endpoints and explicit `centre_features` accept multi-dimensional arrays and plate-member vectors of arrays
+  in `Target` and `online_rkppl_model`.** A cell's `location`, `log_scale`, or declared `centre_features` may now be
+  a scalar, a real array with the cell's effect count (read in Julia's column-major order), or a vector of real arrays
+  (one per plate member, concatenated in member order and column-major within each member, including uniform or ragged
+  members such as `Vector{Vector{Float64}}` and `Vector{Matrix{Float64}}`).
+  - Previously, `Target` checked `length(v) == length(block)`, which counted plate members rather than packed entries
+    and rejected plate-scoped cells (and could misclassify a single-entry-per-member plate); `online_rkppl_model` also
+    rejected multi-dimensional arrays and plate-member arrays.
+  - When the layout exposes per-member dimensions (`built.layout.cell_latents`), plate-member endpoints are checked
+    against the cell's member count and each member's shape (admitting a per-member 1D vector of matching length,
+    while refusing swapped member lengths or transposed member matrices).
+  - Closed `online_rkppl_model` kernels flatten and contract plate-member endpoints via linear-indexed `@traceable`
+    helpers (`_online_rkppl_flatten_plate`, `_online_rkppl_dot_plate`), emitting cleanly and matching native values
+    and gradients across Julia, Enzyme AD, portable C++ (byte-identical across changing member counts and ragged
+    sizes), and JAX (`jax.jit` and `jax.value_and_grad`).
+- **`Target` validates cell specifications, endpoint shapes, `noise_log_scale`, and structural effect reads before
+  compiling the model's gradient.** Invalid cells or endpoint shapes now fail immediately after a lightweight forward
+  query instead of after minutes of Enzyme compilation.
+
 ## 0.1.52
 
 - **A cell that is not coupled may declare `centre_features`.** Correlated subject effects declared by their own

@@ -15,6 +15,40 @@ end
     zeros(size(X, 1), size(X, 2))
 end
 
+@traceable function _online_rkppl_plate_length(v)
+    n = 0
+    for m in 1:length(v)
+        n = n + length(v[m])
+    end
+    n
+end
+
+@traceable function _online_rkppl_flatten_plate(v, n)
+    out = zeros(n)
+    pos = 0
+    for m in 1:length(v)
+        elem = v[m]
+        for k in 1:length(elem)
+            pos = pos + 1
+            out[pos] = elem[k]
+        end
+    end
+    out
+end
+
+@traceable function _online_rkppl_dot_plate(c, offset, v)
+    h = 0.0
+    pos = offset
+    for m in 1:length(v)
+        elem = v[m]
+        for k in 1:length(elem)
+            pos = pos + 1
+            h = h + c[pos] * elem[k]
+        end
+    end
+    h
+end
+
 function PreWarmupHMC.online_rkppl_data(plan)
     ReactiveKernelsPPL.entry_data(plan)
 end
@@ -96,19 +130,31 @@ function _rkppl_length_expr(pieces, arg_map::Dict{Symbol,Symbol})
     _rkppl_sum_expr(terms)
 end
 
-function _rkppl_cell_len_expr(rec, is_scalar::Dict{Symbol,Bool}, arg_map::Dict{Symbol,Symbol})
+function _rkppl_cell_len_expr(rec, ep_kind::Dict{Symbol,Symbol}, arg_map::Dict{Symbol,Symbol})
     if all(p -> p isa Int, rec.pieces)
-        vec_ep = (rec.loc isa Symbol && !is_scalar[rec.loc]) ? rec.loc :
-                 (rec.ls isa Symbol && !is_scalar[rec.ls]) ? rec.ls : nothing
-        vec_ep !== nothing && return :(length($(arg_map[vec_ep])))
+        ep = (rec.loc isa Symbol && ep_kind[rec.loc] !== :scalar) ? rec.loc :
+             (rec.ls isa Symbol && ep_kind[rec.ls] !== :scalar) ? rec.ls : nothing
+        if ep !== nothing
+            return ep_kind[ep] === :plate ?
+                :(_online_rkppl_plate_length($(arg_map[ep]))) :
+                :(length($(arg_map[ep])))
+        end
     end
     _rkppl_length_expr(rec.pieces, arg_map)
 end
 
-function _rkppl_endpoint_expr(ep, is_scalar::Dict{Symbol,Bool}, arg_map::Dict{Symbol,Symbol}, idx_sym::Symbol)
+function _rkppl_bind_flat!(body, local_sym::Symbol, arg::Symbol, kind::Symbol, lsym, idx_sym::Symbol)
+    kind === :scalar && return arg
+    kind === :vector && return :($arg[$idx_sym])
+    flat_ex = kind === :array ? :(vec($arg)) : :(_online_rkppl_flatten_plate($arg, $lsym))
+    push!(body, :($local_sym = $flat_ex))
+    :($local_sym[$idx_sym])
+end
+
+function _rkppl_endpoint_bind!(body, local_sym::Symbol, ep, ep_kind::Dict{Symbol,Symbol},
+                               arg_map::Dict{Symbol,Symbol}, lsym, idx_sym::Symbol)
     ep isa Float64 && return ep
-    sym = arg_map[ep]
-    is_scalar[ep] ? sym : :($sym[$idx_sym])
+    _rkppl_bind_flat!(body, local_sym, arg_map[ep], ep_kind[ep], lsym, idx_sym)
 end
 
 # The runs `(lo, hi)` that hold a cell's coordinates `owned` in the model's runtime layout, in their order, each end an
@@ -265,34 +311,32 @@ function PreWarmupHMC.online_rkppl_model(built::NamedTuple, plan; cells::Union{N
     noise_ep = noise_log_scale === nothing ? nothing : record_wanted(noise_log_scale)
 
     # Validate shapes of queried endpoints once via forward query (zero Enzyme compilation).
-    is_scalar = Dict{Symbol,Bool}()
+    ep_kind = Dict{Symbol,Symbol}()
     if !isempty(wanted)
+        u0 = zeros(d)
         selection = Tuple(wanted)
         query = R.prepare_query(built, bp, selection)
-        raw_ex = Base.invokelatest(query, zeros(d))
+        raw_ex = Base.invokelatest(query, u0)
         exemplars = length(wanted) == 1 ? (raw_ex,) : raw_ex
         ex_map = Dict{Symbol,Any}(w => ex for (w, ex) in zip(wanted, exemplars))
         for rec in cell_records
+            member_dims = nothing
+            dims_loaded = false
             for ep in (rec.loc, rec.ls)
                 ep isa Symbol || continue
                 v = ex_map[ep]
-                if v isa Real
-                    is_scalar[ep] = true
-                elseif v isa AbstractVector
-                    length(v) == rec.count || throw(ArgumentError(
-                        "the model value `$ep` has $(length(v)) entries, but cell $(rec.site) has $(rec.count) effects"))
-                    is_scalar[ep] = false
-                else
-                    throw(ArgumentError(
-                        "`online_rkppl_model` supports scalar or 1D vector cell endpoints; `$ep` has type $(typeof(v))"))
+                if v isa AbstractVector{<:AbstractArray{<:Real}} && !dims_loaded
+                    member_dims = PreWarmupHMC._cell_member_dims(built, bp, rec.owned, u0)
+                    dims_loaded = true
                 end
+                ep_kind[ep] = PreWarmupHMC._validate_cell_endpoint(v, ep, rec.site, rec.count, member_dims)
             end
         end
         if noise_ep !== nothing
             v = ex_map[noise_ep]
             v isa Real || throw(ArgumentError(
                 "`noise_log_scale` must name a scalar model value; `$noise_ep` has type $(typeof(v))"))
-            is_scalar[noise_ep] = true
+            ep_kind[noise_ep] = :scalar
         end
     end
 
@@ -338,7 +382,7 @@ function PreWarmupHMC.online_rkppl_model(built::NamedTuple, plan; cells::Union{N
     pack_body = Any[]
     len_syms = [Symbol(:_len_, idx) for idx in eachindex(cell_records)]
     for (idx, rec) in enumerate(cell_records)
-        push!(pack_body, :($(len_syms[idx]) = $(_rkppl_cell_len_expr(rec, is_scalar, arg_map))))
+        push!(pack_body, :($(len_syms[idx]) = $(_rkppl_cell_len_expr(rec, ep_kind, arg_map))))
     end
     total_J_ex = _rkppl_sum_expr(len_syms)
     push!(pack_body, :(J = $total_J_ex))
@@ -347,8 +391,9 @@ function PreWarmupHMC.online_rkppl_model(built::NamedTuple, plan; cells::Union{N
     push!(pack_body, :(offset = 0))
     for (idx, rec) in enumerate(cell_records)
         lsym = len_syms[idx]
-        loc_ex = _rkppl_endpoint_expr(rec.loc, is_scalar, arg_map, :k)
-        ls_ex = _rkppl_endpoint_expr(rec.ls, is_scalar, arg_map, :k)
+        loc_ex = _rkppl_endpoint_bind!(pack_body, Symbol(:_loc_, idx), rec.loc, ep_kind, arg_map, lsym, :k)
+        ls_ex = rec.ls === rec.loc ? loc_ex :
+            _rkppl_endpoint_bind!(pack_body, Symbol(:_ls_, idx), rec.ls, ep_kind, arg_map, lsym, :k)
         push!(pack_body, :(for k in 1:$lsym
             mu[offset + k] = $loc_ex
             ls[offset + k] = $ls_ex
@@ -447,13 +492,17 @@ function PreWarmupHMC.online_rkppl_model(built::NamedTuple, plan; cells::Union{N
         inner_body = Any[noise_ep === nothing ? :(h = 0.0) : :(h = clambda * $(arg_map[noise_ep])), :(offset = 0)]
         for (idx, rec) in enumerate(cell_records)
             lsym = len_syms[idx]
-            push!(inner_body, :($lsym = $(_rkppl_cell_len_expr(rec, is_scalar, arg_map))))
+            push!(inner_body, :($lsym = $(_rkppl_cell_len_expr(rec, ep_kind, arg_map))))
             terms = Any[]
-            if rec.loc isa Symbol
-                push!(terms, :(cmu[offset + k] * $(_rkppl_endpoint_expr(rec.loc, is_scalar, arg_map, :k))))
-            end
-            if rec.ls isa Symbol
-                push!(terms, :(cls[offset + k] * $(_rkppl_endpoint_expr(rec.ls, is_scalar, arg_map, :k))))
+            for (cot_sym, ep, local_sym) in ((:cmu, rec.loc, Symbol(:_loc_, idx)), (:cls, rec.ls, Symbol(:_ls_, idx)))
+                ep isa Symbol || continue
+                kind = ep_kind[ep]
+                if kind === :plate
+                    push!(inner_body, :(h = h + _online_rkppl_dot_plate($cot_sym, offset, $(arg_map[ep]))))
+                else
+                    val_ex = _rkppl_bind_flat!(inner_body, local_sym, arg_map[ep], kind, lsym, :k)
+                    push!(terms, :($cot_sym[offset + k] * $val_ex))
+                end
             end
             if !isempty(terms)
                 term_sum = _rkppl_sum_expr(terms)
@@ -558,7 +607,8 @@ function _rkppl_centres(built, bp, cells, records, effects, size_ports, has_data
         for (i, rec) in enumerate(records)
             for (k, at, logged) in slots[i]
                 arg = args[names[at]]
-                val = exemplar[at] isa Real ? arg : :($arg[j])
+                kind = PreWarmupHMC._endpoint_kind(exemplar[at])
+                val = _rkppl_bind_flat!(body, Symbol(:_cf_, i, :_, k), arg, kind, lens[i], :j)
                 logged && (val = :(log($val)))
                 push!(body, :(for j in 1:$(lens[i])
                     F[offset + j, $k] = $val

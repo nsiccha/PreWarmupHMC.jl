@@ -90,7 +90,10 @@ target = Target(built, plan; cells)
 ```
 
 `target = 1.0` says that the program writes the effect itself (centred), `0.0` that it writes
-`(effect - location) / scale` (non-centred). A cell with `coupled = true` says that the data hold its effects only in
+`(effect - location) / scale` (non-centred). A location, log scale, or declared `centre_features` entry may be a
+scalar, a real array with the cell's effect count (read column-major), or a plate-member vector of real arrays
+(uniform or ragged, concatenated in member order and column-major within each member). `Target` checks cell
+specifications, endpoint shapes, and structural effect reads before compiling the model's gradient. A cell with `coupled = true` says that the data hold its effects only in
 combination; the warm-up's chart then has shared directions for it. A model whose observation noise is a parameter
 names the model value that is the logarithm of the noise scale: `Target(built, plan; cells, noise_log_scale =
 :sigma_ls)`. A model whose parameters are all shared, such as a pooled regression, takes `cells = (;)` (or `nothing`, as
