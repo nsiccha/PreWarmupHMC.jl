@@ -482,6 +482,18 @@ end
             @test_skip "ReactiveKernelMethods is not in this environment"
         else
             @eval using ReactiveKernelMethods
+            @testset "pool clocks and strict log-step limits" begin
+                ext = Base.get_extension(P_ONLINE, :PreWarmupHMCReactiveKernelMethodsExt)
+                limit = log(1.1)
+                checks = ext.online_pool_checks
+                @test checks(0, 0, 0, 0, NaN, 1, NaN, limit) == (false, false, false, false, false)
+                @test checks(6, 3, 5, 3, limit, 2, limit / 2, limit) == (true, false, false, true, false)
+                @test all(checks(6, 3, 6, 3, prevfloat(limit), 2, prevfloat(limit / 2), limit))
+                # Restarting the step estimate leaves the metric clock alone.
+                @test ext.online_chain_lag(9, 4, 8, 6) == (false, true)
+                @test ext.online_chain_lag(10, 4, 8, 6) == (false, false)
+                @test ext.online_chain_lag(10, 6, 8, 6) == (true, false)
+            end
             @testset "kept divergence reports" begin
                 ext = Base.get_extension(P_ONLINE, :PreWarmupHMCReactiveKernelMethodsExt)
                 # Two chains contribute three divergences. The last slot is padding left by a previous batch.

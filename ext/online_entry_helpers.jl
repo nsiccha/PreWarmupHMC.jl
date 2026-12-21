@@ -968,14 +968,18 @@ end
 # the pool settled, a warming chain in the bulk (`arrived`) that was pooled in the round the pool settled
 # (`settled_pooled`), or whose own step size is at least a quarter of the shared one, ends its warm-up, as the pooled
 # step size's method ends them in a round (`online_pooled_point`). The chains still warming.
+@traceable function online_barrier_step(pooled, own_step, shared, reach)
+    (pooled > 0.5) | (log(own_step) + shared <= reach)
+end
+
 @traceable function online_barrier_end(warming, settled_pooled, own_step, log_step, arrived, pool_settled, growth)
     C = length(warming)
     reach = 2.0 * log(growth)
     shared = 2.0 * log(exp(log_step))
     out = fill(0.0, C)
     for c in 1:C
-        joins = log(own_step[c]) + shared <= reach
-        ends = pool_settled & (warming[c] > 0.5) & (arrived[c] > 0.5) & ((settled_pooled[c] > 0.5) | joins)
+        eligible = online_barrier_step(settled_pooled[c], own_step[c], shared, reach)
+        ends = pool_settled & (warming[c] > 0.5) & (arrived[c] > 0.5) & eligible
         out[c] = ifelse(ends, 0.0, warming[c])
     end
     out
@@ -1246,6 +1250,14 @@ end
     end
     out
 end
+
+# F outside the chart lacks its volume. Check membership before admitting new chains at the barrier.
+@traceable function online_barrier_bulk(F, PF, in_chart, bulk_band)
+    chart_F = online_lowest_outside(F, in_chart)
+    arrived = online_arrived(chart_F, PF, online_bools(length(F), false), bulk_band)
+    online_members_arrived(arrived, in_chart)
+end
+
 # The carried step sizes, which are for the chart: NaN, so searched, for a chain that starts outside it.
 @traceable function online_carried_steps(log_step, in_chart)
     out = copy(log_step)

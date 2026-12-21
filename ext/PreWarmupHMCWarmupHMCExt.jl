@@ -384,10 +384,10 @@ mutable struct Saves
     last::UInt64
 end
 
-function save!(v::Saves, run, began, s, X, div, steps, checks, validation; evidence = nothing)
+function save!(v::Saves, run, began, s, X, div, steps, checks, validation, warmup_members; evidence = nothing)
     elapsed = v.before + (time_ns() - began) / 1e9
     atomic_serialize(joinpath(v.plan.dir, CHECKPOINT),
-                     merge(run, (; state = s, window = size(s.WX, 1), X, div, steps, checks, validation, evidence,
+                     merge(run, (; state = s, window = size(s.WX, 1), X, div, steps, checks, validation, warmup_members, evidence,
                                    finished = evidence !== nothing, elapsed)))
     v.count += 1
     v.last = time_ns()
@@ -418,20 +418,125 @@ function first_stage_updates(node)
     end
 end
 
+# A batch checks the pool and ends warm-ups *before* admitting new chart members. Keep that mask
+# across batches without reports, a forced last look and a resume. A join can replace F and own_step
+# only for a nonmember, excluded from both the median and the bulk. Older saves lack this mask.
+function warmup_members_after(members, before, s)
+    if before !== nothing && (s.pool_settled || sum(s.completed) > before.reports)
+        return before.members
+    end
+    members
+end
+
+# Read the same tests as online_pooled_point. Positive weight can outlast participation in a round.
+# A step movement changes the doubling reference. Only a pool restart resets the step report count.
+function pool_status(ext, s, limit)
+    contributors = count(>(0), s.own_reports)
+    metric, step, steady, enough, precise = ext.online_pool_checks(
+        s.pool_count, s.metric_since, s.step_count, s.step_since, s.pool_change, contributors, s.pool_error, limit)
+    clock(n, since, met) = (; reports = Int(n), required = since > 0 ? Int(2 * since) : nothing, met)
+    (; metric = clock(s.pool_count, s.metric_since, metric), step = clock(s.step_count, s.step_since, step),
+       change = s.pool_change, steady, contributors, enough, limit,
+       twice_error = enough ? 2 * s.pool_error : nothing, precise = enough ? precise : nothing)
+end
+
+function warmup_reason(s, c, stage, members, metric_lag, step_lag, in_bulk, step_ok)
+    s.warming[c] > 0.5 || return :ready
+    stage === :learning && return :learning
+    s.in_chart[c] || return :outside_chart
+    stage === :waiting_for_reports && return :waiting_for_reports
+    members === nothing && return :unknown
+    members[c] || return :joined
+    if stage === :pooling
+        return metric_lag === true || step_lag === true ? :lagging : :pooling
+    end
+    in_bulk || return :outside_bulk
+    step_ok ? :eligible : :step_too_small
+end
+
+function warmup_status(ext, run, s, members)
+    settings = run.settings
+    status = run.source === :draws ? :draws : s.learned_at == 0 ? :learning : s.learned ? :evidence : :cap
+    learning = (; status, transitions = Int(s.transitions), cap = settings.cap)
+    stage = status === :learning ? :learning : !any(>(0.5), s.warming) ? :complete :
+            s.pool_settled ? :settled : any(>(0), s.completed) ? :pooling : :waiting_for_reports
+    pool = stage === :pooling ? pool_status(ext, s, log(settings.tolerance)) : nothing
+    reach = 2 * log(PreWarmupHMC.POOLED_STEP_GROWTH)
+    participants = if stage === :pooling && members !== nothing
+        log_own = log.(s.own_step)
+        mask = Float64.(members)
+        ext.online_participants(log_own, mask, ext.online_lane_median(log_own, mask), reach)
+    end
+    bulk = if stage === :settled && members !== nothing
+        band = ext.online_sized(size(s.R, 1), settings.bulk)[2]
+        ext.online_barrier_bulk(s.F, s.PF, members, band)
+    end
+    chains = ntuple(length(s.warming)) do c
+        warming = s.warming[c] > 0.5
+        participating = participants === nothing ? nothing : participants[c] > 0.5
+        metric_lag, step_lag = participating === true ?
+            ext.online_chain_lag(s.completed[c], s.own_metric_since[c], s.own_step_since[c], s.own_start[c]) :
+            (nothing, nothing)
+        tested = bulk !== nothing && members[c] && (warming || s.ended_round[c] == s.rounds)
+        in_bulk = tested ? bulk[c] > 0.5 : nothing
+        step_ok = tested ? ext.online_barrier_step(s.settled_pooled[c], s.own_step[c],
+                                                  2 * log(exp(s.pool_log_step)), reach) : nothing
+        reason = warmup_reason(s, c, stage, members, metric_lag, step_lag, in_bulk, step_ok)
+        (; reason, completed = Int(s.completed[c]), participating, metric_lag, step_lag, in_bulk, step_ok)
+    end
+    (; learning, stage, pool, chains)
+end
+
+function learning_text(l)
+    l.status === :draws && return "chart from saved draws"
+    label = l.status === :learning ? "learning" : l.status === :cap ? "cap reached" : "learned on evidence"
+    "$label at $(l.transitions) of $(l.cap) transitions"
+end
+
+function warming_text(w)
+    n = count(c -> c.reason !== :ready, w.chains)
+    parts = ["$n of $(length(w.chains)) chains"]
+    w.stage === :complete && return only(parts)
+    w.stage === :waiting_for_reports && push!(parts, "waiting for first report")
+    w.stage === :settled && push!(parts, "shared step settled")
+    if w.pool !== nothing
+        p = w.pool
+        for (name, clock) in (("step", p.step), ("metric", p.metric))
+            goal = something(clock.required, "pending")
+            push!(parts, "$name $(clock.reports)/$goal reports" * (clock.met ? " met" : " needed"))
+        end
+        short(x) = round(x; sigdigits = 4)
+        check(name, value, met) = "$name $(short(value)) " * (met ? "passes" : "fails")
+        push!(parts, "$(p.contributors) contributing chains", "limit $(short(p.limit))",
+              check("step change", p.change, p.steady),
+              p.enough ? check("twice standard error", p.twice_error, p.precise) : "need two contributors")
+    end
+    for (reason, label) in ((:lagging, "need transitions"), (:outside_chart, "outside chart"),
+                            (:joined, "new to chart"), (:outside_bulk, "outside bulk"),
+                            (:step_too_small, "step too small"), (:eligible, "eligible"),
+                            (:unknown, "membership unavailable"))
+        indices = findall(c -> c.reason === reason, w.chains)
+        isempty(indices) || push!(parts, "$label $(join(indices, ", "))")
+    end
+    join(parts, " · ")
+end
+
+function show_warmup!(node, w)
+    update_progress!(node, nothing; learning = learning_text(w.learning), warming = warming_text(w))
+end
+
 # online_look_row is new only on a check. Read the cut (always present then), not a diagnostic that may be NaN.
 # The final step can carry a check too. Its counted set is the look's, even before the run has finished.
 function report_step!(p, learning, s, r)
     row = r.look_row
     if learning
-        p.node === nothing || update_progress!(p.node, nothing; learning = "$(Int(s.transitions)) transitions")
         s.phase == 3 && phase!(p, :stream, "Sampling")
         return
     end
     p.node === nothing && isnan(row[1]) && return
     warming = count(>(0.5), s.warming)
     if p.node !== nothing
-        update_progress!(p.node, nothing; stream = "round $(Int(s.rounds)), $(Int(sum(s.kept))) draws kept",
-                         warming = "$warming of $(length(s.warming)) chains")
+        update_progress!(p.node, nothing; stream = "round $(Int(s.rounds)), $(Int(sum(s.kept))) draws kept")
     end
     isnan(row[1]) && return
     look = (; cut = Int(row[1]), n_counted = Int(row[2]), n_warming = warming,
@@ -541,20 +646,28 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
     saves = plan === nothing ? nothing : Saves(plan, saved === nothing ? 0.0 : saved.elapsed, 0, time_ns())
     validation = saved === nothing ? NO_VALIDATION : get(saved, :validation, NO_VALIDATION)
     evidence = saved === nothing ? nothing : get(saved, :evidence, nothing)
+    warmup_members = saved === nothing ? nothing : get(saved, :warmup_members, nothing)
     if saves !== nothing && saved === nothing
         foreach(f -> f == CHECKPOINT || rm(joinpath(plan.dir, f)), plan.discard)
-        save!(saves, run, began, s, X, div, steps, checks, validation)
+        save!(saves, run, began, s, X, div, steps, checks, validation, warmup_members)
     end
     if !finished
         stepping = chain_steps(ext, E, targets, groups)
+        p.node === nothing || show_warmup!(p.node, warmup_status(ext, run, s, warmup_members))
         s.phase < 2 ? phase!(p, :learning, "Learning the chart") : phase!(p, :stream, "Sampling")
         unsaved = false
         while true
             stop = stop_requested !== nothing && stop_requested() === true
             # The state this call ends is the one a resume continues, so it is saved before the call.
-            stop && unsaved && save!(saves, run, began, s, X, div, steps, checks, validation)
+            stop && unsaved && save!(saves, run, began, s, X, div, steps, checks, validation, warmup_members)
             learning = s.phase < 2
+            before = !stop && !learning && any(>(0.5), s.warming) ?
+                     (; members = copy(s.in_chart), reports = sum(s.completed)) : nothing
             s, r = step_chains(stepping, run.seeds.warmup, s; stop)
+            warmup_members = warmup_members_after(warmup_members, before, s)
+            if p.node !== nothing && (learning || before !== nothing)
+                show_warmup!(p.node, warmup_status(ext, run, s, warmup_members))
+            end
             if p.node !== nothing || p.observer !== nothing
                 report_step!(p, learning, s, r)
             end
@@ -586,18 +699,21 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
                 unsaved = true
                 # at the end of learning, and every `checkpoint_interval` seconds
                 if learning && s.phase >= 2 || interval_due(saves)
-                    save!(saves, run, began, s, X, div, steps, checks, validation)
+                    save!(saves, run, began, s, X, div, steps, checks, validation, warmup_members)
                     unsaved = false
                 end
             end
         end
         # A run that ended on its evidence (or failed) is saved finished, so that a resume returns its outcome; one
         # the host stopped keeps the save before its last call, from which a resume goes on.
-        saves === nothing || s.stopped || save!(saves, run, began, s, X, div, steps, checks, validation; evidence)
+        saves === nothing || s.stopped ||
+            save!(saves, run, began, s, X, div, steps, checks, validation, warmup_members; evidence)
     elseif evidence === nothing
         evidence = chart_evidence(ext, X, s.kept, s.kstride, settings)
     end
-    chart_outcome(p, ext, t, run, s, X, div, steps, checks, validation, evidence; min_completed,
+    warmup = warmup_status(ext, run, s, warmup_members)
+    finished && p.node !== nothing && show_warmup!(p.node, warmup)
+    chart_outcome(p, ext, t, run, s, X, div, steps, checks, validation, evidence; min_completed, warmup,
                   warn_divergent_fraction, began, saves, resumed = saved !== nothing, targets, groups, memory)
 end
 
@@ -671,7 +787,7 @@ end
 # log densities, gradients and ESS evaluated here, and the completion WarmupHMC's quorum sampler reports. Throws
 # `WarmupHMC.CompletionQuorumError` with that outcome when the quorum is not met.
 function chart_outcome(p, ext, t::Target, run, s, X, div, steps, checks, validation, evidence;
-                       min_completed, warn_divergent_fraction, began, saves, resumed, targets, groups, memory)
+                       min_completed, warmup, warn_divergent_fraction, began, saves, resumed, targets, groups, memory)
     phase!(p, :results, "Preparing results")
     n, d = length(X), length(t.names)
     stage = run.stage
@@ -767,7 +883,7 @@ function chart_outcome(p, ext, t::Target, run, s, X, div, steps, checks, validat
         # the chains stepped at once on Julia's threads, a group each (one group: all chains in one call); the draws are
         # the same for every grouping
         groups = [collect(g) for g in groups],
-        selection_warning, checks,
+        selection_warning, checks, warmup,
         # the run's saves with `checkpoint_dir` (`nothing` without): where, how many this call wrote, whether it
         # resumed a saved run, and the seconds that run had taken up to the save it resumed from
         checkpoint = saves === nothing ? nothing :

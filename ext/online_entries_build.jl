@@ -492,7 +492,7 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol, rank, nu
         tree_hints(d, k_metric, D)...,
         # chains outside the chart
         sitting = bC, sits_c = false, was_in = bC, joined = bC, jfc = fc, into_one = frame(1), member = zeros(C),
-        chart_F = zeros(C), new_own = 0.0, join_round = 0,
+        new_own = 0.0, join_round = 0,
         # stream_start!, stream!, step!
         N = 0, bad_step = bC, buf = 0, kept_F = zeros(B), kept_G = zeros(d, B),
         pool = (zeros(C), 0.0, zeros(C), 0.0), first_round = 0, yielded = false, next_batch = 0,
@@ -500,7 +500,7 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol, rank, nu
         ended_acc = zeros(C), in_bulk_now = zeros(C),
         pooled = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, zeros(C), zeros(C), zeros(C), zeros(C), zeros(C), zeros(C),
                   zeros(C), 0.0, false, zeros(C), 0.0, 0.0, false, zeros(C)),
-        nobody_arrived = zeros(C), was_settled = false, nobody_done = bC, before = zeros(C), after_round = 0,
+        nobody_arrived = zeros(C), was_settled = false, before = zeros(C), after_round = 0,
         got = 0, new_kept_X = v, new_kept_F = 0.0, new_kept_G = v, new_kept_acc = 0.0, new_kept_steps = 0,
         new_kept_div = false, new_kept = 0, kd_add = (zeros(Int, C), 0), new_step = 0.0, warm_over = false, at_batch = false,
         one_X = zeros(1, d), one_GX = zeros(1, d), one_LP = zeros(1), kstamp = 0.0,

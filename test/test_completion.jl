@@ -184,6 +184,7 @@ end
             @test c.ess_bulk >= c.settings.ess && c.ess_tail >= c.settings.ess && c.rhat < c.settings.rhat
             # the chart is the one fitted from the draws, held by the starts and never re-learned
             @test c.chart.source === :draws && c.chart.learned
+            @test c.warmup.learning.status === :draws && c.warmup.learning.transitions == 0
             @test c.chart.draws.n_draws == c.chart.draws.used == size(D, 2)
             @test c.chart.control == c.chart.draws.control && c.chart.control[1] != 0
             @test length(c.chart.draws.numbers) == 7
@@ -410,7 +411,7 @@ end
                 @test ra.stepsize == rb.stepsize && ra.n_divergent_samples == rb.n_divergent_samples
                 @test ra.sampling_evaluation_counter == rb.sampling_evaluation_counter
             end
-            for k in (:stop_reason, :cut, :checks, :ess_bulk, :ess_tail, :rhat, :rhat_all, :n_samples, :n_divergent_samples,
+            for k in (:stop_reason, :cut, :checks, :warmup, :ess_bulk, :ess_tail, :rhat, :rhat_all, :n_samples, :n_divergent_samples,
                       :kstride, :stored_cut, :stored_cut_all, :cut_all, :criteria, :evidence_met, :validation,
                       :lockstep_gradient_calls, :initialization_gradient_calls, :online_lockstep_gradient_calls,
                       :result_gradient_calls, :sampling_gradient_calls, :retained_sampling_gradient_calls,
@@ -421,9 +422,9 @@ end
             @test ca.chart.source === cb.chart.source && isequal(ca.chart.draws, cb.chart.draws)
         end
         # An observer and a stop request that stop a run at the call after its `k`-th fresh check.
-        function stopping_after_checks(k)
+        function stopping_after_checks(k; phases = Symbol[])
             looks = Ref(0)
-            (; on_progress = event -> (event.look === nothing || (looks[] += 1); nothing),
+            (; on_progress = event -> (event.look === nothing ? push!(phases, event.phase) : (looks[] += 1)),
              stop_requested = () -> looks[] >= k)
         end
         lists_checkpoint(dir) = readdir(dir) == ["cp_latest.jls"]
@@ -544,6 +545,9 @@ end
             e = refusal(() -> complete(fresh(), t8; adaptation = :chart, init = pool8, checkpoint_dir = dir,
                                        stop_requested = () -> true))
             @test e isa WarmupHMC.CompletionQuorumError && e.outcome.completion.stop_reason === :stopped
+            early = e.outcome.completion.warmup
+            @test early.stage === early.learning.status === :learning && early.learning.transitions == 0
+            @test early.pool === nothing && all(ch -> ch.participating === nothing, early.chains)
             # A resume must refuse a smaller budget before rebuilding the
             # entries, preserving the original state and all RNGs.
             mem = e.outcome.completion.chart.memory
@@ -575,22 +579,19 @@ end
             N, L = polls[], stream_at[]
             @test 0 < L && N - L >= 3 && outp.completion.checkpoint.saves == N + 1
 
-            # Stopped a third of the way into the stream, resumed and stopped after another third, then resumed to
-            # the end. The first call's saves are the start, the end of learning and the state its stopping call
-            # ended; the second's only the last of these.
-            a = (N - L) ÷ 3
-            stop_at(k) = (c = Ref(0); () -> (c[] += 1) > k)
+            # Interrupt twice, each time just after an unsuccessful routine check. A stop between checks
+            # can pass on a new prefix and finish the run. Here the forced look reads the same draws.
             dir2 = mktempdir()
             e1 = refusal(() -> complete(fresh(), t8; adaptation = :chart, init = pool8, checkpoint_dir = dir2,
-                                        stop_requested = stop_at(L + a)))
+                                        stopping_after_checks(1)...))
             @test e1 isa WarmupHMC.CompletionQuorumError && e1.outcome.completion.stop_reason === :stopped
             @test e1.outcome.completion.checkpoint.saves == 3
             phases = Symbol[]
             e2 = refusal(() -> complete(fresh(900), t8; adaptation = :chart, checkpoint_dir = dir2, resume = true,
-                                        stop_requested = stop_at(a),
-                                        on_progress = event -> event.look === nothing && push!(phases, event.phase)))
+                                        stopping_after_checks(1; phases)...))
             @test e2 isa WarmupHMC.CompletionQuorumError && e2.outcome.completion.stop_reason === :stopped
             @test e2.outcome.completion.checkpoint.resumed && e2.outcome.completion.checkpoint.saves == 1
+            @test 0 < e1.outcome.completion.cut < e2.outcome.completion.cut < ref.completion.cut
             @test phases == [:building_entries, :starting, :stream, :results]
             out2 = complete(fresh(900), t8; adaptation = :chart, checkpoint_dir = dir2, resume = true)
             same_run(out2, ref)
@@ -748,6 +749,58 @@ end
             # without `adaptation = :chart` the call is WarmupHMC's own, which alone knows this keyword's history
             e = refusal(() -> complete(rngs, t8; grace_seconds = 1))
             @test e isa ArgumentError && occursin("`grace_seconds` was removed", e.msg)
+        end
+
+        @testset "latest warm-up report before and after a chart join" begin
+            driver = Base.get_extension(PreWarmupHMC, :PreWarmupHMCWarmupHMCExt)
+            ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
+            run = (; source = :cold_fallback, settings = (; cap = 40, bulk = 10.0, tolerance = 1.1))
+            # Chain four joined after the tests. Its new density and step must not enter either test.
+            members = [true, true, true, false]
+            state = (; learned_at = 40, learned = false, transitions = 40, rounds = 64, in_chart = trues(4),
+                     pool_settled = false, warming = ones(4), pool_count = 20., metric_since = 2.,
+                     step_count = 7., step_since = 4., pool_change = 0.02, pool_error = 0.1,
+                     own_reports = [2., 1., 0., 0.], own_step = [1., 1., 100., 1.],
+                     completed = [1., 8., 1., 1.], own_start = zeros(4),
+                     own_metric_since = ones(4), own_step_since = ones(4))
+            snapshot(s, m = members) = driver.warmup_status(ext, run, s, m)
+            before = (; members, reports = 10)
+            @test driver.warmup_members_after(nothing, before, state) == members
+            @test driver.warmup_members_after(members, (; members = trues(4), reports = 11), state) == members
+            @test driver.warmup_members_after(members, nothing, state) == members
+            empty_report = snapshot(merge(state, (; completed = zeros(4))), nothing)
+            @test empty_report.stage === :waiting_for_reports && empty_report.pool === nothing
+            w = snapshot(state)
+            @test w.learning.status === :cap && w.stage === :pooling
+            @test w.pool.metric.met && w.pool.step == (; reports = 7, required = 8, met = false)
+            @test w.pool.steady && w.pool.enough && !w.pool.precise && w.pool.twice_error == 0.2
+            @test w.chains isa Tuple && map(c -> c.reason, w.chains) == (:lagging, :pooling, :pooling, :joined)
+            @test w.chains[1].step_lag && w.chains[1].metric_lag
+            @test w.chains[3].participating === false && w.chains[3].step_lag === nothing
+            @test all(ch -> ch.in_bulk === ch.step_ok === nothing, w.chains)
+            one = snapshot(merge(state, (; own_reports = [2., 0., 0., 0.], pool_error = NaN)))
+            @test !one.pool.enough && one.pool.twice_error === one.pool.precise === nothing
+            @test snapshot(state, nothing).chains[1].reason === :unknown  # old checkpoint
+            settled = merge(state, (; pool_settled = true, warming = [0., 1., 1., 1.],
+                R = zeros(2, 4), F = [0., -100., 0., 1e9], PF = zeros(4), pool_log_step = 0.,
+                settled_pooled = [1., 1., 0., 0.], ended_round = [64, 0, 0, 0]))
+            b = snapshot(settled)
+            @test b.stage === :settled && b.pool === nothing
+            @test map(c -> c.reason, b.chains) == (:ready, :outside_bulk, :step_too_small, :joined)
+            @test b.chains[2].step_ok && !b.chains[2].in_bulk && !b.chains[3].step_ok && b.chains[3].in_bulk
+            @test b.chains[4].step_ok === b.chains[4].in_bulk === nothing
+            done = snapshot(merge(settled, (; warming = zeros(4))))
+            @test done.stage === :complete && all(ch -> ch.reason === :ready, done.chains)
+            root = Treebars.initialize_progress!(:state)
+            driver.show_warmup!(root, w)
+            labels = length(root.children)
+            @test occursin("step 7/8", Treebars.render_text(root))
+            driver.show_warmup!(root, b)
+            @test occursin("outside bulk 2", Treebars.render_text(root))
+            @test !occursin("step 7/8", Treebars.render_text(root))
+            driver.show_warmup!(root, done)
+            @test length(root.children) == labels && !occursin("outside bulk", Treebars.render_text(root))
+            Treebars.finalize_progress!(root)
         end
 
         @testset "a fresh check with an undefined R-hat, then steps without checks" begin

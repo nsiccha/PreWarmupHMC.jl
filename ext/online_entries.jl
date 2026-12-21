@@ -1183,10 +1183,7 @@ end)
 const ROUTINE_BARRIER = :(barrier!(b) = begin
     C = length(seeds)
     if (online_sum(warming) > 0.0) & pool_settled
-        nobody_done = online_bools(C, false)
-        # `F` of a chain outside the chart lacks the chart's volume, and such a chain keeps no draws: it stays in warm-up
-        chart_F = online_lowest_outside(F, in_chart)
-        in_bulk_now = online_members_arrived(online_arrived(chart_F, PF, nobody_done, bulk_band), in_chart)
+        in_bulk_now = online_barrier_bulk(F, PF, in_chart, bulk_band)
         before = online_copy(warming)
         warming = online_barrier_end(warming, settled_pooled, own_step, pool_log_step, in_bulk_now, pool_settled,
                                      growth)

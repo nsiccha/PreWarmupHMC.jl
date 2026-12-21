@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.57
+
+- Chart completion exposes `completion.warmup`, including on a stopped run's quorum error.
+  Treebars shows the latest chart learning, shared step and per-chain waits before any
+  draws. Checkpoints retain membership at the last test. Sampling rules, save frequency
+  and `on_progress` events are unchanged.
+
 ## 0.1.56
 
 - Chart completion now checks bulk and tail ESS and both R-hat tests on the complete draw prefixes before

@@ -442,6 +442,48 @@ The sampler ignores observer return values and propagates observer errors. Keep 
 early stop, use `stop_requested = () -> ...`, polled before each online step after setup. A Treebars interrupt
 can feed that predicate explicitly. The windowed sampler's `callback` doesn't apply here.
 
+### Why are chains still warming?
+
+If a fit stops before its first draw, check `err.outcome.completion.warmup` on the
+`WarmupHMC.CompletionQuorumError`. A returned fit has the same field on `outcome.completion`.
+Treebars updates this snapshot in place, even when `completion.checks.n` is zero. Warm-up
+updates do not trigger `on_progress` or change the meaning of its `look`.
+
+```julia
+w = err.outcome.completion.warmup
+@show w.learning w.stage
+if w.stage === :pooling
+    @show w.pool.step w.pool.change w.pool.twice_error w.pool.limit
+end
+for (i, chain) in pairs(w.chains)
+    chain.reason === :ready || @show i chain
+end
+```
+
+- `learning.status` is `:learning`, `:evidence` (learned), `:cap` (frozen at the limit) or
+  `:draws` (learning skipped). Compare `transitions` with `cap`. The stage advances from
+  `:learning` to `:waiting_for_reports` until a warming trajectory ends.
+- During `:pooling`, inspect both `pool.metric` and `pool.step`. Each gives `reports`,
+  `required` and `met`. For example, 32 step reports with 46 required means the step last
+  moved at report 23. Another movement can raise the goal. A restart resets the step
+  count, while the metric count continues. A missing goal means there is no reference yet.
+- `steady` checks the log step change against `limit = log(settings.tolerance)`.
+  `enough` requires at least two chains with positive weight (`contributors`). Then
+  `precise` checks twice the standard error against the same strict limit.
+  `chains[i].participating` says whether chain `i` took part in the latest pool test.
+  Among participants, `metric_lag` or `step_lag` explains a warm-up reason of `:lagging`.
+  `completed` counts warm-up transitions. A chain can retain weight after leaving the pool.
+- At `:settled`, the shared step is fixed. Each remaining chain needs chart membership,
+  arrival in the high-density region (`in_bulk`) and eligibility for the shared step
+  (`step_ok`). Read `reason` for `:outside_chart`, `:outside_bulk` or `:step_too_small`.
+  A chain that joined after the test (`:joined`) must wait for another batch.
+  At `:complete` every chain has ended warm-up. Draw diagnostics and quorum still apply.
+
+The immutable snapshot keeps only the latest state. `pool` is `nothing` outside `:pooling`
+and an inapplicable or unevaluated test gives `nothing`. Checkpoints remember membership
+at the test. Resuming a compatible older save can show `:unknown` until the next test.
+The existing omission reasons on `completion.chains` are unchanged.
+
 ## Emitted code
 
 The entries are ReactiveKernelMethods methods, so their sources come from ReactiveKernelMethods: with the model's
