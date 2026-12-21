@@ -5,6 +5,7 @@
 # dataset values or runtime cell lengths into emitted C++/WebAssembly.
 
 import ReactiveKernelsPPL
+using PreWarmupHMC: centre_column_positions
 using ADTypes: AutoEnzyme
 
 @traceable function online_zero_pullback(q)
@@ -59,6 +60,13 @@ function PreWarmupHMC.online_rkppl_data(model_or_built::NamedTuple, plan)
         want_keys = keys(model_or_built.data)
         keys(d) == want_keys || throw(ArgumentError(
             "`plan` has runtime data fields $(keys(d)), which differ from the model's $(want_keys)"))
+    end
+    if hasproperty(model_or_built, :centre_columns)
+        layout = ReactiveKernelsPPL.assign_layout(plan)
+        metadata = PreWarmupHMC.centre_metadata(layout)
+        for column in model_or_built.centre_columns
+            PreWarmupHMC.centre_column_rows(layout, metadata, column.site, column.width, column.plate)
+        end
     end
     d
 end
@@ -338,7 +346,10 @@ function PreWarmupHMC.online_rkppl_model(built::NamedTuple, plan; cells::Union{N
                 "`noise_log_scale` must name a scalar model value; `$noise_ep` has type $(typeof(v))"))
             ep_kind[noise_ep] = :scalar
         end
+        PreWarmupHMC._check_prior_reads(query, u0, effects, names)
     end
+    site_blocks = accumulate((r, rec) -> last(r) .+ (1:rec.count), cell_records; init = 0:0)
+    centre_plan = PreWarmupHMC.centre_layout(built, bp, cells, site_blocks, effects)
 
     # 1. Closed runtime-data density kernel via AD over RKPPL's public `entry_kernel`.
     # The kernel calls the ADValueAndGradientKernel const by its bare name (ReactiveKernels >= 0.1.587).
@@ -561,8 +572,11 @@ function PreWarmupHMC.online_rkppl_model(built::NamedTuple, plan; cells::Union{N
     pullback_rows = PureKernel(getfield(@__MODULE__, pb_rows_k_sym);
                                have = (:X, :CMU, :CLS, :CL, :data), want = :OUT)
 
-    centres = _rkppl_centres(built, bp, cells, cell_records, effects, size_ports, has_data, rec_name, backend)
-    (; density, prior, pullback, prior_rows, pullback_rows, centres...,
+    centres = _rkppl_centres(built, bp, centre_plan, cell_records, size_ports, has_data, rec_name, backend)
+    columns = [(; site = cell_records[g.index].site, g.width, plate = g.port !== nothing)
+               for g in centre_plan.groups if g.column == 1]
+    checks = isempty(columns) ? (;) : (; centre_columns = columns)
+    (; density, prior, pullback, prior_rows, pullback_rows, centres..., checks...,
        data, data_names = raw_names, derived_names,
        names, effects, shared, form, coupled, layout = layout_kernel)
 end
@@ -577,16 +591,56 @@ end
     out
 end
 
+@traceable function _rkppl_column_rows(dims)
+    rows = fill(0, length(dims))
+    for m in 1:length(dims)
+        rows[m] = dims[m][1]
+    end
+    rows
+end
+
+# Generate the same runtime indices for feature scatter, candidate ownership
+# and level positions. The prior and the density still use the unsplit sites.
+function _rkppl_centre_indices(records, groups, args)
+    body = Any[]
+    lengths = [Symbol(:_length_, i) for i in eachindex(records)]
+    offsets = [Symbol(:_offset_, i) for i in eachindex(records)]
+    for (i, rec) in enumerate(records)
+        push!(body, :($(lengths[i]) = $(_rkppl_length_expr(rec.pieces, args))),
+              :($(offsets[i]) = $(i == 1 ? 0 : :($(offsets[i-1]) + $(lengths[i-1])))))
+    end
+    lens, indices = Any[], Expr[]
+    for (c, g) in enumerate(groups)
+        offset, n = offsets[g.index], lengths[g.index]
+        if g.column == 0
+            push!(lens, n)
+            push!(indices, :($offset + j))
+        else
+            rows = Symbol(:_rows_, g.index)
+            if g.column == 1
+                source = g.port === nothing ? :(fill(div($n, $(g.width)), 1)) :
+                         :(_rkppl_column_rows($(args[g.port])))
+                push!(body, :($rows = $source))
+            end
+            idx = Symbol(:_positions_, c)
+            push!(body, :($idx = centre_column_positions($offset, $rows, $(g.width), $(g.column))))
+            push!(lens, :(length($idx)))
+            push!(indices, :($idx[j]))
+        end
+    end
+    (; body, lens, indices, total = _rkppl_sum_expr(lengths))
+end
+
 # The model graph supplies the basis and its derivative. Slots are reused
 # between cells, with zero padding, rather than forming an all-cell basis: the declared features first (slot k a
 # cell's k-th), then one slot for each centre candidate any cell names (Target's layout, target_centres).
-function _rkppl_centres(built, bp, cells, records, effects, size_ports, has_data, rec_name, backend)
+function _rkppl_centres(built, bp, centre_plan, records, size_ports, has_data, rec_name, backend)
     R = ReactiveKernelsPPL
-    blocks = accumulate((r, rec) -> last(r) .+ (1:rec.count), records; init = 0:0)
-    (; layout, slots, wanted, exemplar) = PreWarmupHMC.centre_layout(built, bp, cells, blocks, effects)
+    (; layout, slots, wanted, exemplar, groups, blocks) = centre_plan
+    ports = unique([size_ports; Symbol[g.port for g in groups if g.port !== nothing]])
     (; width, declared, counts) = layout
     pool, names = layout.candidates, wanted
-    wants = Tuple(unique([names; size_ports]))
+    wants = Tuple(unique([names; ports]))
     arg_syms = [Symbol(:_f_, i) for i in eachindex(wants)]
     args = Dict(w => a for (w, a) in zip(wants, arg_syms))
     levels = layout.levels
@@ -596,25 +650,20 @@ function _rkppl_centres(built, bp, cells, records, effects, size_ports, has_data
             features = zeros(0, 0)
         end))
     else
-        # Cell lengths come from runtime layout ports, just as in the prior.
-        lens = [Symbol(:_length_, i) for i in eachindex(records)]
-        body = Any[]
-        for (i, rec) in enumerate(records)
-            push!(body, :($(lens[i]) = $(_rkppl_length_expr(rec.pieces, args))))
-        end
-        total = _rkppl_sum_expr(lens)
-        push!(body, :(F = zeros($total, $width)), :(offset = 0))
-        for (i, rec) in enumerate(records)
+        index = _rkppl_centre_indices(records, groups, args)
+        (; lens, indices, total) = index
+        body = copy(index.body)
+        push!(body, :(F = zeros($total, $width)))
+        for i in eachindex(groups)
             for (k, at, logged) in slots[i]
                 arg = args[names[at]]
                 kind = PreWarmupHMC._endpoint_kind(exemplar[at])
                 val = _rkppl_bind_flat!(body, Symbol(:_cf_, i, :_, k), arg, kind, lens[i], :j)
                 logged && (val = :(log($val)))
                 push!(body, :(for j in 1:$(lens[i])
-                    F[offset + j, $k] = $val
+                    F[$(indices[i]), $k] = $val
                 end))
             end
-            push!(body, :(offset = offset + $(lens[i])))
         end
         push!(body, :F)
         Core.eval(@__MODULE__, :(ReactiveKernels.@traceable function $pack_name($(arg_syms...))
@@ -632,19 +681,15 @@ function _rkppl_centres(built, bp, cells, records, effects, size_ports, has_data
         if !isempty(pool)
             # Each effect's cell (its position among the cells) where the cell names candidates, else 0, from the cells'
             # lengths under the data (read at the first row, as every row has the same).
-            cells_body = Any[]
-            for (i, rec) in enumerate(records)
-                push!(cells_body, :($(lens[i]) = $(_rkppl_length_expr(rec.pieces, args))))
-            end
-            push!(cells_body, :(out = zeros($total)), :(offset = 0))
-            for (i, rec) in enumerate(records)
+            cells_body = copy(index.body)
+            push!(cells_body, :(out = zeros($total)))
+            for i in eachindex(groups)
                 length(slots[i]) > counts[i] && push!(cells_body, :(for j in 1:$(lens[i])
-                    out[offset + j] = $(Float64(i))
+                    out[$(indices[i])] = $(Float64(i))
                 end))
-                push!(cells_body, :(offset = offset + $(lens[i])))
             end
-            push!(cells_body, :(counts = zeros($(length(records)))))
-            for (i, rec) in enumerate(records)
+            push!(cells_body, :(counts = zeros($(length(groups)))))
+            for i in eachindex(groups)
                 push!(cells_body, :(counts[$i] = $(counts[i])))
             end
             push!(cells_body, :((out, counts)))
@@ -735,7 +780,7 @@ function _rkppl_centres(built, bp, cells, records, effects, size_ports, has_data
        feature_rows = PureKernel(getfield(@__MODULE__, rows_name); have = (:X, :data), want = :out),
        feature_pullback_rows = PureKernel(getfield(@__MODULE__, pb_rows_name); have = (:X, :C, :data), want = :out))
     maximum(levels; init = 1) == 1 && return chart
-    kernel, fn = _rkppl_chart_levels(built, bp, records, levels, size_ports, has_data, rec_name)
+    kernel, fn = _rkppl_chart_levels(built, bp, records, groups, levels, ports, has_data, rec_name)
     got = Base.invokelatest(fn, R.entry_data(bp))
     expected = Tuple(PreWarmupHMC.centre_level_positions(levels, blocks))
     got == expected || error("online_rkppl_model: the chart's levels it derived from ReactiveKernelsPPL's layout give " *
@@ -746,10 +791,10 @@ end
 # The positions of each level's effects among the effects (`centre_levels`, src/target.jl), under the runtime data: a
 # pure kernel `data -> levels`, a tuple with one vector a level, and its @traceable function. The cells' lengths come
 # from the layout's runtime ports, as in the prior and the features.
-function _rkppl_chart_levels(built, bp, records, levels, size_ports, has_data, rec_name)
+function _rkppl_chart_levels(built, bp, records, groups, levels, ports, has_data, rec_name)
     R = ReactiveKernelsPPL
     L = maximum(levels)
-    ports = Tuple(size_ports)
+    ports = Tuple(ports)
     args = Dict(w => Symbol(:_s_, i) for (i, w) in enumerate(ports))
     body = Any[]
     if !isempty(ports)
@@ -762,12 +807,9 @@ function _rkppl_chart_levels(built, bp, records, levels, size_ports, has_data, r
         lhs = length(ports) == 1 ? args[only(ports)] : Expr(:tuple, (args[w] for w in ports)...)
         push!(body, :($lhs = $call))
     end
-    lens = [Symbol(:_length_, i) for i in eachindex(records)]
-    offsets = [Symbol(:_offset_, i) for i in eachindex(records)]
-    for (i, rec) in enumerate(records)
-        push!(body, :($(lens[i]) = $(_rkppl_length_expr(rec.pieces, args))),
-              :($(offsets[i]) = $(i == 1 ? 0 : :($(offsets[i-1]) + $(lens[i-1])))))
-    end
+    index = _rkppl_centre_indices(records, groups, args)
+    append!(body, index.body)
+    (; lens, indices) = index
     outs = [Symbol(:_level_, l) for l in 1:L]
     for (l, members) in enumerate(PreWarmupHMC.centre_level_members(levels))
         n = _rkppl_sum_expr(lens[members])
@@ -775,7 +817,7 @@ function _rkppl_chart_levels(built, bp, records, levels, size_ports, has_data, r
         for i in members
             push!(body, :(for j in 1:$(lens[i])
                 k = k + 1
-                $(outs[l])[k] = $(offsets[i]) + j
+                $(outs[l])[k] = $(indices[i])
             end))
         end
     end

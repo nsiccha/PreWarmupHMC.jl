@@ -403,11 +403,11 @@ version = "1.0.7"
 
 [[deps.Enzyme]]
 deps = ["CEnum", "EnzymeCore", "Enzyme_jll", "GPUCompiler", "InteractiveUtils", "LLVM", "Libdl", "LinearAlgebra", "ObjectFile", "PrecompileTools", "Preferences", "Printf", "Random", "ScopedValues", "SparseArrays", "TOML"]
-git-tree-sha1 = "6c122962ed6590a0e40e45f52b34d3522db06af7"
-repo-rev = "0e8cd7b8a8715356187c1fe13138c8fce29083fd"
+git-tree-sha1 = "ab8467ab6d73a1ecde8f1b854cb4854a42f10b44"
+repo-rev = "96b0c15d272cdd2bdda3781b57e2df3e721f11d2"
 repo-url = "https://github.com/nsiccha/Enzyme.jl.git"
 uuid = "7da242da-08ed-463a-9acd-ee780be4f1d9"
-version = "0.13.222"
+version = "0.13.223"
 
     [deps.Enzyme.extensions]
     EnzymeBFloat16sExt = "BFloat16s"
@@ -434,7 +434,7 @@ version = "0.13.222"
 
 [[deps.EnzymeCore]]
 git-tree-sha1 = "158398c705c0ebe872cfaf341d9c5da5d87ff545"
-repo-rev = "0e8cd7b8a8715356187c1fe13138c8fce29083fd"
+repo-rev = "96b0c15d272cdd2bdda3781b57e2df3e721f11d2"
 repo-subdir = "lib/EnzymeCore"
 repo-url = "https://github.com/nsiccha/Enzyme.jl.git"
 uuid = "f151be2c-9106-41f4-ab19-57ee4f262869"
@@ -447,9 +447,9 @@ weakdeps = ["Adapt", "ChainRulesCore"]
 
 [[deps.Enzyme_jll]]
 deps = ["Artifacts", "JLLWrappers", "LazyArtifacts", "Libdl", "TOML"]
-git-tree-sha1 = "833b01908c7acae6173718b7ba0fde722b5069f2"
+git-tree-sha1 = "d58b0df60bc4e38358c8564c5109ff24b804304b"
 uuid = "7cc45869-7501-5eee-bdea-0790c847d4ef"
-version = "0.0.311+0"
+version = "0.0.312+0"
 
 [[deps.ExprTools]]
 git-tree-sha1 = "d2e49e7efd29719d6f28b891b0e0e159daa9d2b4"
@@ -1047,7 +1047,7 @@ version = "0.2.4"
 deps = ["ADTypes", "DifferentiationInterface", "Enzyme", "LineSearches", "LinearAlgebra", "PrecompileTools", "Preferences", "ReactiveKernels", "ReactiveKernelsPPL", "Serialization", "Statistics"]
 path = "../.."
 uuid = "43c545f7-d0b4-41fe-bd80-6887ff200c43"
-version = "0.1.54"
+version = "0.1.58"
 weakdeps = ["ReactiveKernelMethods", "Treebars", "WarmupHMC"]
 
     [deps.PreWarmupHMC.extensions]
@@ -1167,11 +1167,11 @@ version = "0.1.76"
 
 [[deps.ReactiveKernels]]
 deps = ["DiffRules", "DifferentiationInterface", "EnzymeCore", "InteractiveUtils", "InverseFunctions", "LinearAlgebra", "LogExpFunctions", "OutputSignatures", "PrecompileTools", "Preferences", "Profile", "Random", "Random123", "RuntimeGeneratedFunctions", "SHA", "SLEEFPirates", "Treebars"]
-git-tree-sha1 = "8d40c9a681e605d773235aac2755a0d4f5000389"
-repo-rev = "9c1e7b0d333150a57cfffd54f84b981a286266fc"
+git-tree-sha1 = "20381a63b3e62ad5212bd4ef84c9f675adcdd099"
+repo-rev = "38c56c4e1ed18ec18fd3a0399470525bb18c6ada"
 repo-url = "https://github.com/nsiccha/ReactiveKernels.jl.git"
 uuid = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
-version = "0.2.188"
+version = "0.2.195"
 
     [deps.ReactiveKernels.extensions]
     ReactiveKernelsAbstractFFTsExt = "AbstractFFTs"
@@ -1204,7 +1204,7 @@ version = "0.2.188"
 [[deps.ReactiveKernelsDistributionKernels]]
 deps = ["LinearAlgebra", "LogExpFunctions", "ReactiveKernels", "SpecialFunctions"]
 git-tree-sha1 = "82565053c959f1e784fff9f72ff9b31c90cbeb41"
-repo-rev = "9c1e7b0d333150a57cfffd54f84b981a286266fc"
+repo-rev = "38c56c4e1ed18ec18fd3a0399470525bb18c6ada"
 repo-subdir = "packages/ReactiveKernelsDistributionKernels"
 repo-url = "https://github.com/nsiccha/ReactiveKernels.jl.git"
 uuid = "4b169cd9-fc12-43fd-ba39-43e54ed8db7a"

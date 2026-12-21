@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.58
+
+- `Target` and `online_rkppl_model` accept `columns` on a matrix cell. A column's centre features
+  can read earlier columns without splitting the prior or changing coordinate names or packing.
+  Plate members may have different row counts. The online builder now checks prior reads like `Target`.
+  Native centre features and their pullbacks reuse query buffers. These changes require
+  ReactiveKernels 0.2.195 or later for ragged column reads and pullbacks.
+
 ## 0.1.57
 
 - Chart completion exposes `completion.warmup`, including on a stopped run's quorum error.

@@ -166,6 +166,27 @@ cross3 = tau3 .* (C[3, 1] .* z1 .+ C[3, 2] .* z2)     # in the model
 The chart is then the per-effect Gaussian in levels (`FewChartFamily(0)`, no directions), at target acceptance 0.8.
 `bench/correlated_effects.jl` measures it against the same cells without features.
 
+For a single matrix prior with groups in rows and terms in columns, use one entry per column.
+For example, name the second term's cross term `cross2 = (tau[2] * C[2, 1]) .* z[:, 1]` in the model.
+Both `Target` and `online_rkppl_model` then take
+
+```julia
+matrix_cells = (z = (location = 0.0, log_scale = :ls, target = 0.0,
+                     columns = ((;), (centre_features = (:cross2,),))),)
+```
+
+The empty entry leaves the first column without declared features. The second column uses the first
+column's mapped effects. Each feature can be a scalar or supply one value per row. In a plate, each
+member must have the declared number of columns. Its row count may vary. Supply a vector of row
+vectors in member order or their concatenation. Use `online_rkppl_data(model, plan)` to check the
+width when changing bindings. The matrix keeps its one prior, names and packed order. Location and
+log scale still apply to the whole matrix and may read only data and shared parameters. Declare
+features at the site or in `columns`. The same dependency checks apply to columns.
+
+For repeated native pullbacks of ragged column features, the Enzyme build in `bench/env`
+reuses the references saved for the reverse pass. Older builds without the
+`tracked_tape_pool` repair can allocate on every pullback even when the row sizes stay fixed.
+
 Both explicit tuples establish the order. The automatic pool can also put uncoupled cells that declare no features
 first when a candidate reads their effects. It skips unresolved reads and never uses effects of the same or a later level.
 The candidate tuple adds no logs. To keep the linear centre, set `centre_candidates = :none` and omit

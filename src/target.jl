@@ -40,6 +40,16 @@ cycle are refused. Structural dependency validation includes reads whose derivat
 Features and their first-order pullback are evaluated from the model graph. Products or other nonlinear combinations
 must be named explicitly. Coefficients and feature slots are local to the declaring cell.
 
+For a matrix with groups in rows and terms in columns, use one named tuple per column in place of
+site-wide features. For example, with `cross2 = a .* z[:, 1]` in the model, use
+
+    cells = (z = (location = 0.0, log_scale = :ls, target = 0.0,
+                  columns = ((;), (centre_features = (:cross2,),))),)
+
+Each column is a separate cell for chart ordering and feature slots. A feature supplies a scalar or one
+value per row. Plate members can have different row counts and must share the declared width. Their
+column values concatenate in member order. The prior, target and packing still apply to the entire site.
+
 A cell that is not coupled declares features where its effects each have their own data but the model's value that
 the data inform adds other cells' effects to it. Correlated effects declared by their own term are the case: with an
 LKJ Cholesky factor `C`, effect `k` enters the model as `mu_k + tau_k * (C[k, k] * z_k + sum(C[k, i] * z_i for i < k))`,
@@ -195,10 +205,10 @@ end
 # The cells whose effects a cell's centre features read (`owners`: a coordinate's cell), from the model graph's
 # structural reads (`partition_footprint`): these include both arms of a branch and reads whose derivative vanishes at
 # the exemplar, which a numerical gradient probe would miss. `:whole` where the graph does not say which coordinates.
-function centre_feature_reads(built, plan, features::Tuple, owners::AbstractDict)
+function centre_feature_reads(built, plan, features::Tuple, owners::AbstractDict, u0)
     isempty(features) && return Int[]
     q = ReactiveKernelsPPL.prepare_query(built, plan, features)
-    fp = ReactiveKernels.partition_footprint(q, zeros(built.layout.total)).unconstrained
+    fp = ReactiveKernels.partition_footprint(q, u0).unconstrained
     fp === :whole && return :whole
     sort!(unique(Int[owners[i] for i in fp if haskey(owners, i)]))
 end
@@ -307,7 +317,7 @@ _endpoint_kind(_) = nothing
 
 # Per-member dimensions of a plate-scoped latent (`built.layout.cell_latents`), or `nothing` for non-plate cells
 # (and older ReactiveKernelsPPL builds without `cell_latents`).
-function _cell_member_dims(built, plan, owned::AbstractVector{Int}, u0)
+function _cell_member_port(built, owned::AbstractVector{Int})
     layout = built.layout
     hasproperty(layout, :cell_latents) || return nothing
     isempty(layout.cell_latents) && return nothing
@@ -325,6 +335,12 @@ function _cell_member_dims(built, plan, owned::AbstractVector{Int}, u0)
     haskey(layout.cell_latents, entry.name) || return nothing
     dims_port = last(layout.cell_latents[entry.name])
     haskey(built.spec.ports, dims_port) || return nothing
+    dims_port
+end
+
+function _cell_member_dims(built, plan, owned, u0)
+    dims_port = _cell_member_port(built, owned)
+    dims_port === nothing && return nothing
     q = ReactiveKernelsPPL.prepare_query(built, plan, (dims_port,))
     Base.invokelatest(q, u0)
 end
@@ -372,13 +388,6 @@ function _add_endpoint(a::AbstractVector{<:AbstractArray{<:Real}}, b::AbstractVe
     [x + y for (x, y) in zip(a, b)]
 end
 
-_div_endpoint(a::Real, b::Real) = a / b
-_div_endpoint(a::AbstractArray{<:Real}, b::AbstractArray{<:Real}) = a ./ b
-function _div_endpoint(a::AbstractVector{<:AbstractArray{<:Real}}, b::AbstractVector{<:AbstractArray{<:Real}})
-    isempty(a) && return similar(a)
-    [x ./ y for (x, y) in zip(a, b)]
-end
-
 _spread!(dest, block, v::Real) = (dest[block] .= v)
 _spread!(dest, block, v::AbstractArray{<:Real}) = (dest[block] .= vec(v))
 function _spread!(dest, block, v::AbstractVector{<:AbstractArray{<:Real}})
@@ -411,17 +420,20 @@ end
 
 _spread_centre!(dest, block, k, v::Real, logged::Bool) =
     (dest[block, k] .= (logged ? log(v) : v))
-_spread_centre!(dest, block, k, v::AbstractArray{<:Real}, logged::Bool) =
-    (dest[block, k] .= (logged ? log.(vec(v)) : vec(v)))
-function _spread_centre!(dest, block, k, v::AbstractVector{<:AbstractArray{<:Real}}, logged::Bool)
-    pos = first(block) - 1
-    for entry in v
-        n = length(entry)
-        dest[(pos + 1):(pos + n), k] .= (logged ? log.(vec(entry)) : vec(entry))
-        pos += n
+function _spread_centre!(dest, block, k, v::AbstractArray{<:Real}, logged::Bool)
+    for (i, j) in enumerate(block)
+        dest[j, k] = logged ? log(v[i]) : v[i]
     end
-    pos == last(block) || throw(DimensionMismatch(
-        "plate centre feature supplied $(pos - first(block) + 1) entries for $(length(block)) effects"))
+    dest
+end
+function _spread_centre!(dest, block, k, v::AbstractVector{<:AbstractArray{<:Real}}, logged::Bool)
+    pos = 0
+    for entry in v, val in entry
+        pos += 1
+        dest[block[pos], k] = logged ? log(val) : val
+    end
+    pos == length(block) || throw(DimensionMismatch(
+        "plate centre feature supplied $pos entries for $(length(block)) effects"))
     dest
 end
 
@@ -500,6 +512,77 @@ end
 # A centre column is a number or a real vector with one entry per effect of the cell.
 centre_value_fits(v, n) = v isa Real || (v isa AbstractVector{<:Real} && length(v) == n)
 
+# The chart may split a prior site into columns. A ragged plate packs each
+# matrix in column-major order before the next member, so one column can own
+# several disjoint runs. Use this same map in the closed runtime-data kernels.
+ReactiveKernels.@traceable function centre_column_positions(offset, rows, width, column)
+    positions = fill(0, sum(rows))
+    j = 0
+    base = offset
+    for m in 1:length(rows)
+        n = rows[m]
+        for r in 1:n
+            j = j + 1
+            positions[j] = base + (column - 1) * n + r
+        end
+        base = base + n * width
+    end
+    positions
+end
+
+const CentreBlock = Union{UnitRange{Int},Vector{Int}}
+
+# Read shapes from the bound layout, including on a new online binding.
+# The packed length alone cannot distinguish a different column count.
+function centre_column_rows(layout, metadata, site, width, plate)
+    path = get(layout.name_paths, site, (site,))
+    param = get(metadata, path, nothing)
+    param === nothing && throw(ArgumentError("cell $site: missing matrix parameter"))
+    plate == (param.element_shapes !== nothing) || throw(ArgumentError(
+        "cell $site: expected $(plate ? "a plate of matrices" : "one matrix")"))
+    shapes = plate ? param.element_shapes : (param.shape,)
+    all(d -> length(d) == 2 && d[2] == width, shapes) || throw(ArgumentError(
+        "cell $site: expected matrices with $width columns, got $(collect(shapes))"))
+    rows = Int[first(d) for d in shapes]
+    sum(rows) * width == param.ncoordinates || throw(ArgumentError(
+        "cell $site: `columns` requires one packed coordinate per matrix entry"))
+    rows
+end
+
+centre_metadata(layout) = Dict(m.path => m for m in ReactiveKernelsPPL.parameter_metadata(layout))
+
+function centre_groups(built, cells, site_blocks, effects)
+    groups = NamedTuple[]
+    metadata = nothing
+    for (i, ((site, cell), block)) in enumerate(zip(pairs(cells), site_blocks))
+        if !haskey(cell, :columns)
+            push!(groups, (; site, cell, block, index = i, column = 0, width = 1, port = nothing, dims = nothing))
+            continue
+        end
+        columns = cell.columns
+        columns isa Tuple && !isempty(columns) || throw(ArgumentError(
+            "cell $site: `columns` needs a tuple with one named tuple per matrix column"))
+        isempty(cell_centre_features(site, cell)) || throw(ArgumentError(
+            "cell $site: declare `centre_features` either for the site or in `columns`"))
+        width = length(columns)
+        port = _cell_member_port(built, effects[block])
+        metadata === nothing && (metadata = centre_metadata(built.layout))
+        rows = centre_column_rows(built.layout, metadata, site, width, port !== nothing)
+        dims = port === nothing ? nothing : [(n,) for n in rows]
+        sum(rows) * width == length(block) || throw(ArgumentError(
+            "cell $site: `columns` requires one packed coordinate per matrix entry"))
+        common = Base.structdiff(cell, (; columns))
+        for (column, spec) in enumerate(columns)
+            spec isa NamedTuple && all(==(:centre_features), keys(spec)) || throw(ArgumentError(
+                "cell $site column $column: expected (;) or a named tuple with `centre_features`"))
+            positions = centre_column_positions(first(block) - 1, rows, width, column)
+            push!(groups, (; site = Symbol(site, "[:,", column, "]"), cell = merge(common, spec),
+                            block = positions, index = i, column, width, port, dims))
+        end
+    end
+    groups
+end
+
 # A single layout for the native target and the closed model. Query an
 # authored value once, even if several cells or its logarithm also use it.
 # The automatic pool keeps only values that evaluate to a number or to a real
@@ -509,27 +592,39 @@ centre_value_fits(v, n) = v isa Real || (v isa AbstractVector{<:Real} && length(
 # left out, and the layout is built again without it. Named features and
 # candidates that do not fit are refused.
 function centre_layout(built, plan, cells, blocks, effects)
-    requested = [cell_centre_candidates(site, cell) for (site, cell) in pairs(cells)]
+    u0 = zeros(built.layout.total)
+    groups = centre_groups(built, cells, blocks, effects)
+    requested = [cell_centre_candidates(g.site, g.cell) for g in groups]
     available = :model in requested ? ReactiveKernelsPPL.authored_values(built, plan) : ()
     while true
-        result, unfit = centre_layout(built, plan, cells, blocks, effects, requested, available)
+        result, unfit = centre_layout(built, plan, groups, effects, requested, available, u0)
         isempty(unfit) && return result
         available = filter(v -> !(v.name in unfit), available)
     end
 end
 
-function centre_layout(built, plan, cells, blocks, effects, requested, available)
+function centre_layout(built, plan, groups, effects, requested, available, u0)
+    blocks = CentreBlock[g.block for g in groups]
+    sites = Symbol[g.site for g in groups]
     lengths = length.(blocks)
     R = ReactiveKernelsPPL
-    features = [cell_centre_features(site, cell) for (site, cell) in pairs(cells)]
+    features = [cell_centre_features(g.site, g.cell) for g in groups]
     owners = Dict(effects[j] => c for (c, block) in enumerate(blocks) for j in block)
     explicit = [req === :model ? fs : (fs..., req...) for (fs, req) in zip(features, requested)]
-    reads = [centre_feature_reads(built, plan, fs, owners) for fs in explicit]
+    # A query may serve several columns. Reuse its structural footprint,
+    # leaving each group its own list for automatic dependencies below.
+    dependencies = Dict{Tuple,Union{Symbol,Vector{Int}}}()
+    reads = map(explicit) do fs
+        deps = get!(dependencies, fs) do
+            centre_feature_reads(built, plan, fs, owners, u0)
+        end
+        deps === :whole ? :whole : copy(deps)
+    end
     # Only uncoupled cells without declared features are guaranteed to have no
     # incoming dependencies. A value reading just these effects may establish an
     # earlier level without breaking an explicit order or choosing an arbitrary
     # order among peers.
-    rooted = [!cell_coupled(site, cell) && isempty(fs) for ((site, cell), fs) in zip(pairs(cells), features)]
+    rooted = [!cell_coupled(g.site, g.cell) && isempty(fs) for (g, fs) in zip(groups, features)]
     roots = Dict{Tuple,BitSet}()
     for v in available
         v.reads === :whole && continue
@@ -544,7 +639,7 @@ function centre_layout(built, plan, cells, blocks, effects, requested, available
             haskey(roots, shape) && union!(reads[c], roots[shape])
         end
     end
-    levels = centre_levels(collect(keys(cells)), explicit, reads)
+    levels = centre_levels(sites, explicit, reads)
     last_read = [v.reads === :whole ? typemax(Int) :
                  maximum((levels[owners[i]] for i in v.reads if haskey(owners, i)); init = 0) for v in available]
     counts = Float64[length(fs) for fs in features]
@@ -566,8 +661,8 @@ function centre_layout(built, plan, cells, blocks, effects, requested, available
         end
     end
     slots = Vector{CentreSlot}[]
-    cell_of = Float64[]
-    for (fs, req, n, level) in zip(features, requested, lengths, levels)
+    cell_of = zeros(length(effects))
+    for (c, (fs, req, n, level)) in enumerate(zip(features, requested, lengths, levels))
         sl = CentreSlot[(k, query(f), false) for (k, f) in enumerate(fs)]
         if req === :model
             fixed = Set(fs)
@@ -583,23 +678,21 @@ function centre_layout(built, plan, cells, blocks, effects, requested, available
             end
         end
         push!(slots, sl)
-        append!(cell_of, fill(length(sl) > length(fs) ? Float64(length(slots)) : 0.0, n))
+        length(sl) > length(fs) && (cell_of[blocks[c]] .= c)
     end
     allunique(pool) || throw(ArgumentError("an authored name conflicts with a generated log candidate"))
     width = declared + length(pool)
     layout = (; width, declared, maximum = maximum(length, slots; init = 0), candidates = Tuple(pool),
-              cells = cell_of, sites = Tuple(keys(cells)), counts, levels)
-    u0 = zeros(built.layout.total)
+              cells = cell_of, sites = Tuple(sites), counts, levels)
     unfit = Set{Symbol}()
     if width == 0
-        return (; layout, slots, wanted, u0, query = nothing, exemplar = ()), unfit
+        return (; layout, groups, blocks, slots, wanted, u0, query = nothing, exemplar = ()), unfit
     end
     q = R.prepare_query(built, plan, Tuple(wanted))
     exemplar = _query_values(q, length(wanted) == 1, u0)
-    sites = collect(keys(cells))
     for (c, (fs, req, n, sl)) in enumerate(zip(features, requested, lengths, slots))
-        member_dims = nothing
-        dims_loaded = false
+        member_dims = groups[c].dims
+        dims_loaded = groups[c].column != 0
         for (k, at, _) in sl
             v = exemplar[at]
             # Slots after a cell's declared features hold the values its automatic pool chose.
@@ -615,58 +708,126 @@ function centre_layout(built, plan, cells, blocks, effects, requested, available
             _validate_cell_endpoint(v, wanted[at], sites[c], n, member_dims)
         end
     end
-    (; layout, slots, wanted, u0, query = q, exemplar), unfit
+    (; layout, groups, blocks, slots, wanted, u0, query = q, exemplar), unfit
 end
 
 struct PreparedCentreValues <: Function
     query::Any
     single::Bool
-    blocks::Vector{UnitRange{Int}}
+    blocks::Vector{CentreBlock}
     slots::Vector{Vector{CentreSlot}}
 end
 function (p::PreparedCentreValues)(out, x)
+    Base.invokelatest(_centre_values!, out, x, p.blocks, p.slots, p.query, Val(p.single))
+end
+
+# Consume the query's borrowed values in the same call, before any reuse.
+function _centre_values!(out, x, blocks, slots, query, ::Val{single}) where single
     fill!(out, 0.0)
-    vals = _query_values(p.query, p.single, x)
-    for (block, sl) in zip(p.blocks, p.slots), (k, at, logged) in sl
+    result = query(x)
+    vals = single ? (result,) : result
+    for (block, sl) in zip(blocks, slots), (k, at, logged) in sl
         _spread_centre!(out, block, k, vals[at], logged)
     end
     nothing
 end
 
-function _centre_seeds(exemplar, blocks, slots, single::Bool, c, vals)
-    acc = Any[_zero_endpoint(v) for v in exemplar]
-    for (block, sl) in zip(blocks, slots), (k, at, logged) in sl
-        cot = _gather(view(c, :, k), block, exemplar[at])
-        acc[at] = _add_endpoint(acc[at], logged ? _div_endpoint(cot, vals[at]) : cot)
+# One buffer per queried value, shared by all columns using that value.
+# Clear it once per pullback and accumulate from packed positions directly.
+_centre_buffer(v::Real) = Ref(zero(v))
+_centre_buffer(v) = _zero_endpoint(v)
+_clear_centre!(v::Ref) = (v[] = zero(v[]))
+_clear_centre!(v::AbstractArray{<:Real}) = fill!(v, 0)
+_clear_centre!(v::AbstractVector{<:AbstractArray}) = foreach(_clear_centre!, v)
+_centre_seed(v::Ref) = v[]
+_centre_seed(v) = v
+
+function _gather_centre!(dest::Ref, c, block, k, v, logged)
+    s = zero(eltype(c))
+    for j in block
+        s += c[j, k]
     end
-    single ? only(acc) : Tuple(acc)
+    dest[] += logged ? s / v : s
+end
+
+function _gather_centre!(dest::AbstractArray{<:Real}, c, block, k, v, logged)
+    for (i, j) in enumerate(block)
+        dest[i] += logged ? c[j, k] / v[i] : c[j, k]
+    end
+end
+
+function _gather_centre!(dest::AbstractVector{<:AbstractArray}, c, block, k, v, logged)
+    pos = 0
+    for m in eachindex(dest)
+        for i in eachindex(dest[m])
+            pos += 1
+            g = c[block[pos], k]
+            dest[m][i] += logged ? g / v[m][i] : g
+        end
+    end
+end
+
+function _centre_seeds!(buffers, blocks, slots, single::Bool, c, vals)
+    foreach(_clear_centre!, buffers)
+    for (block, sl) in zip(blocks, slots), (k, at, logged) in sl
+        _gather_centre!(buffers[at], c, block, k, vals[at], logged)
+    end
+    single ? _centre_seed(only(buffers)) : map(_centre_seed, buffers)
 end
 
 struct PreparedCentrePullback <: Function
     prepared::Any
     exemplar::Any
+    buffers::Any
     values!::PreparedCentreValues
     logs::Bool
 end
 function (p::PreparedCentrePullback)(out, x, c)
     v = p.values!
-    vals = p.logs ? _query_values(v.query, v.single, x) : p.exemplar
-    seed = _centre_seeds(p.exemplar, v.blocks, v.slots, v.single, c, vals)
-    _apply_query_pullback!(out, p.prepared, seed, x)
+    Base.invokelatest(_centre_pullback!, out, x, c, v.blocks, v.slots, p.prepared, p.buffers,
+                      p.logs ? v.query : nothing, p.exemplar, Val(v.single))
 end
 
-function target_centres(built, plan, cells, blocks, effects, backend, progress = nothing)
-    R = ReactiveKernelsPPL
-    (; layout, slots, wanted, u0, query, exemplar) = centre_layout(built, plan, cells, blocks, effects)
+function _centre_pullback!(out, x, c, blocks, slots, prepared, buffers, query, exemplar,
+                           ::Val{single}) where single
+    vals = if query === nothing
+        exemplar
+    else
+        result = query(x)
+        single ? (result,) : result
+    end
+    seed = _centre_seeds!(buffers, blocks, slots, single, c, vals)
+    ReactiveKernels.ad_value_and_pullback!(prepared, out, seed, x)
+    nothing
+end
+
+function target_centres(built, plan, cells, site_blocks, effects, backend, progress = nothing)
+    (; layout, blocks, slots, wanted, u0, query, exemplar) = centre_layout(built, plan, cells, site_blocks, effects)
     layout.width == 0 && return nothing
     single = length(wanted) == 1
-    values! = PreparedCentreValues(query, single, blocks, slots)
-    seed = _centre_seeds(exemplar, blocks, slots, single, zeros(length(effects), layout.width), exemplar)
-    pb = R.prepare_query_ad(R.prepare_ad_pullback, built, plan, Tuple(wanted), backend, seed, u0; progress)
-    pullback! = PreparedCentrePullback(pb, exemplar, values!, any(sl -> any(last, sl), slots))
+    buffered = Base.invokelatest(ReactiveKernels.prepare_nonallocating, query, u0)
+    values! = PreparedCentreValues(buffered, single, blocks, slots)
+    buffers = map(_centre_buffer, exemplar)
+    seed = single ? _centre_seed(only(buffers)) : map(_centre_seed, buffers)
+    # Differentiate the same buffered query. Preparing the selection again
+    # from the plan would build a second, allocating kernel.
+    pb = Base.invokelatest(ReactiveKernels.prepare_ad_pullback, buffered, backend, seed, u0;
+                           active = :unconstrained, progress)
+    pullback! = PreparedCentrePullback(pb, exemplar, buffers, values!, any(sl -> any(last, sl), slots))
     # Keep the number of cells and candidate names out of the native Target type.
     (; layout..., candidates = collect(Symbol, layout.candidates), sites = collect(Symbol, layout.sites),
        levels = centre_level_positions(layout.levels, blocks), values!, pullback!)
+end
+
+function _check_prior_reads(query, u0, effects, names)
+    fp = ReactiveKernels.partition_footprint(query, u0).unconstrained
+    if fp !== :whole
+        effect_set = Set(effects)
+        reads = [names[i] for i in fp if i in effect_set]
+        isempty(reads) || throw(ArgumentError(
+            "a cell's location or log scale, or the noise scale, reads an effect ($(join(first(reads, 3), ", "))); " *
+            "effects whose prior depends on other effects are not supported"))
+    end
 end
 
 function Target(built, plan; cells::Union{Nothing,NamedTuple}, noise_log_scale::Union{Nothing,Symbol} = nothing,
@@ -743,14 +904,7 @@ function Target(built, plan; cells::Union{Nothing,NamedTuple}, noise_log_scale::
                    "has type $(typeof(nv))"
             throw(ArgumentError("`noise_log_scale` must name a scalar model value; `$noise_log_scale` $desc"))
         end
-        fp = ReactiveKernels.partition_footprint(query, u0).unconstrained
-        if fp !== :whole
-            effect_set = Set(effects)
-            reads = [names[i] for i in fp if i in effect_set]
-            isempty(reads) || throw(ArgumentError(
-                "a cell's location or log scale, or the noise scale, reads an effect ($(join(first(reads, 3), ", "))); " *
-                "effects whose prior depends on other effects are not supported"))
-        end
+        _check_prior_reads(query, u0, effects, names)
     end
 
     centres = target_centres(built, plan, cells, blocks, effects, backend, progress)

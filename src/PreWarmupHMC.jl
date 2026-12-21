@@ -650,7 +650,7 @@ function online_entry_inputs end
     online_rkppl_model(built, plan; cells, noise_log_scale = nothing, backend = AutoEnzyme()) -> NamedTuple
 
 Build a closed runtime-data model record directly from a `ReactiveKernelsPPL` `(built, plan)` pair
-and cell specification `cells` (as [`Target`](@ref)'s, including `coupled`, `centre_features` and `centre_candidates`), suitable for
+and cell specification `cells` (as [`Target`](@ref)'s, including `coupled`, `centre_features`, `columns` and `centre_candidates`), suitable for
 [`online_closed_bindings`](@ref) and [`online_entries`](@ref). `coupled` says, per effect, whether its cell is coupled;
 it picks the entries' default chart family ([`default_family`](@ref)). A model without effects takes `cells = (;)` (or `nothing`).
 
@@ -681,7 +681,8 @@ function online_rkppl_model end
     online_rkppl_data(model, plan) -> NamedTuple
 
 Extract the runtime `data` record for a bound `ReactiveKernelsPPL` `plan` in the exact field order expected by
-[`online_rkppl_model`](@ref) (and verify field-name agreement when `model` is passed).
+[`online_rkppl_model`](@ref). Passing `model` checks the field names and any declared matrix widths.
+Row counts and plate lengths may change. Callers supplying raw records directly must preserve those widths.
 """
 function online_rkppl_data end
 
