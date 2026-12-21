@@ -852,6 +852,74 @@ end
     @test PreWarmupHMC.centre_width(Target(built, plan; cells = (; z = merge(cell, (; coupled = false))))) == 0
 end
 
+# An unbounded limit and its logarithm are both available to the automatic
+# pool. Only the quadratic term should enter the fitted centre.
+const BOUNDED_CENTRE_MODEL = @rkppl begin
+    alpha ~ Normal(0, 1)
+    z[axes(y, 1)] .~ Normal.(0, 1)
+    bound = upper + noise
+    bend = alpha * alpha
+    y .~ Normal.(exp(alpha) .* z .+ bend, noise)
+end
+
+@testset "unused nonfinite centre candidates" begin
+    pw = PreWarmupHMC
+    ext = Base.get_extension(pw, :PreWarmupHMCReactiveKernelMethodsExt)
+    # Inactivity is per effect, even for a slot that another effect uses.
+    F = [Inf 3.0; 4.0 NaN]
+    weights = [0.0 2.0; 1.0 -0.0]
+    @test ext.few_feature_location([1.0, 2.0], weights, F) == [7.0, 6.0]
+    @test ext.online_feature_inner(F, weights) == 10.0
+    weights[1, 1] = eps()
+    @test isinf(ext.few_feature_location(zeros(2), weights, F)[1])
+    @test isinf(ext.online_feature_inner(F, weights))
+
+    binding = BOUNDED_CENTRE_MODEL(; upper = Inf, noise = 0.4) | (; y = [0.2, -0.5, 0.3])
+    plan = binding isa ReactiveKernelsPPL.StructuralPlan ? binding : bind_data(binding)
+    built = build_kernel(plan)
+    cell = (; location = 0.0, log_scale = :alpha, target = 0.0, coupled = true)
+    cells = (; z = cell)
+    t = Target(built, plan; cells)
+    names = pw.centre_candidate_names(t)
+    @test all(in(names), (:bound, Symbol("log(bound)"), :bend))
+    n = 128
+    d = length(t.names)
+    # The closed pullback differentiates the inner product with these seeds.
+    # At alpha = 1/2 each copy of alpha^2 contributes one.
+    model = pw.online_rkppl_model(built, plan; cells)
+    @test pw.centre_candidate_names(model) == names
+    seeds = zeros(length(t.effects), length(names))
+    seeds[:, only(findall(==(:bend), names))] .= 1.0
+    pb = Base.invokelatest(model.feature_pullback.prepared, fill(0.5, d), seeds, model.data)
+    @test only(pb[t.shared]) == length(t.effects) && iszero(pb[t.effects])
+
+    D = 0.5randn(Xoshiro(205), d, 2n)
+    G = similar(D)
+    for i in axes(D, 2)
+        g = zeros(d)
+        t.density(g, D[:, i])
+        G[:, i] .= g
+    end
+    @test all(isfinite, G)
+    function score(target)
+        E = pw.online_entries(target; chains = 4, rows = n)
+        fit = pw.draws_chart(E, D[:, 1:n], G[:, 1:n]; metric = :diagonal)
+        @test pw.centre_picks(target, fit.control) == (; z = (:bend,))
+        @test fit.used == n && fit.control[1] == 1 && all(isfinite, fit.control)
+        @test fit.metric_usable == d
+        held = pw.frame_draws(E, fit, D[:, n+1:end], G[:, n+1:end])
+        @test held.holds && all(isfinite, held.loss)
+        (; fit, held)
+    end
+    auto = score(t)
+    named_cell = merge(cell, (; centre_candidates = (:bend,)))
+    named = score(Target(built, plan; cells = (; z = named_cell)))
+    @test auto.fit.inverse_mass ≈ named.fit.inverse_mass
+    @test auto.held.R ≈ named.held.R
+    @test auto.held.G ≈ named.held.G
+    @test auto.held.loss ≈ named.held.loss
+end
+
 @testset "the automatic pool leaves out values that fit no centre column" begin
     noise = 0.4
     y = [0.2, -0.5, 0.3]

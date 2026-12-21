@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.59
+
+- Few-direction charts ignore centre features with zero coefficients, including unselected
+  infinite bounds and their logarithms. These values could otherwise make the shared Gaussian
+  and the fitted metric unusable. Rebuild emitted entries to pick up the fix.
+
 ## 0.1.58
 
 - `Target` and `online_rkppl_model` accept `columns` on a matrix cell. A column's centre features

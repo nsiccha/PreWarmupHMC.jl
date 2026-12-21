@@ -369,7 +369,7 @@ end
     out = copy(e)
     for k in 1:size(D, 2)
         for j in 1:length(e)
-            out[j] = out[j] + D[j, k] * F[j, k]
+            out[j] = out[j] + online_feature_term(D[j, k], F[j, k])
         end
     end
     out

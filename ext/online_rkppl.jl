@@ -581,11 +581,15 @@ function PreWarmupHMC.online_rkppl_model(built::NamedTuple, plan; cells::Union{N
        names, effects, shared, form, coupled, layout = layout_kernel)
 end
 
+# Unselected candidates still occupy slots in F. A zero coefficient (or
+# pullback seed) must contribute zero even for an infinite model bound.
+@traceable online_feature_term(weight, value) = weight == 0.0 ? 0.0 : weight * value
+
 @traceable function online_feature_inner(F, C)
     out = 0.0
     for k in 1:size(F, 2)
         for j in 1:size(F, 1)
-            out = out + F[j, k] * C[j, k]
+            out = out + online_feature_term(C[j, k], F[j, k])
         end
     end
     out
