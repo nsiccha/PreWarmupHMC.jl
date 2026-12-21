@@ -920,6 +920,87 @@ end
     @test auto.held.loss ≈ named.held.loss
 end
 
+# A count and a per-effect index are integer model values that read only data.
+# The automatic pool keeps them, and the chart's cotangent never enters them.
+const COUNT_CENTRE_MODEL = @rkppl begin
+    alpha ~ Normal(0, 1)
+    z[axes(y, 1)] .~ Normal.(0, 1)
+    count = length(y)
+    rank = week .+ 1
+    bend = alpha * alpha
+    y .~ Normal.(exp(alpha) .* z .+ bend, noise)
+end
+
+@testset "integer centre candidates take no cotangent" begin
+    pw = PreWarmupHMC
+    binding = COUNT_CENTRE_MODEL(; noise = 0.4, week = [0, 1, 2]) | (; y = [0.2, -0.5, 0.3])
+    plan = binding isa ReactiveKernelsPPL.StructuralPlan ? binding : bind_data(binding)
+    built = build_kernel(plan)
+    cell = (; location = 0.0, log_scale = :alpha, target = 0.0, coupled = true)
+    cells = (; z = cell)
+    t = Target(built, plan; cells)
+    names = pw.centre_candidate_names(t)
+    @test all(in(names), (:count, :rank, :bend))
+    at(k) = only(findall(==(k), names))
+    integer = [k for k in eachindex(names) if names[k] in (:count, :rank, Symbol("log(count)"), Symbol("log(rank)"))]
+    J, d = length(t.effects), length(t.names)
+    x = fill(0.5, d)
+    values = zeros(J, length(names))
+    t.centres.values!(values, x)
+    @test values[:, at(:count)] == fill(3.0, J)
+    @test values[:, at(:rank)] == [1.0, 2.0, 3.0]
+    # At alpha = 1/2 each unit seed on alpha^2 contributes one.
+    cot = zeros(J, length(names))
+    cot[:, at(:bend)] .= 1.0
+    g = zeros(d)
+    t.centres.pullback!(g, x, cot)
+    @test only(g[t.shared]) ≈ J && iszero(g[t.effects])
+    # A selected integer slot carries a fractional weight, a row without a finite draw a NaN.
+    for w in (0.5, NaN)
+        seeded = copy(cot)
+        seeded[:, integer] .= w
+        gw = zeros(d)
+        t.centres.pullback!(gw, x, seeded)
+        @test gw == g
+    end
+    # A NaN on a real slot spoils only its own call.
+    spoiled = copy(cot)
+    spoiled[1, at(:bend)] = NaN
+    gs = zeros(d)
+    t.centres.pullback!(gs, x, spoiled)
+    @test isnan(only(gs[t.shared]))
+    gs .= 0.0
+    t.centres.pullback!(gs, x, cot)
+    @test gs == g
+    model = pw.online_rkppl_model(built, plan; cells)
+    @test pw.centre_candidate_names(model) == names
+    seeded = copy(cot)
+    seeded[:, integer] .= 0.5
+    @test Base.invokelatest(model.feature_pullback.prepared, x, seeded, model.data) ≈ g
+
+    # Learn a chart and map draws whose first gradient is not finite.
+    n = 128
+    D = 0.5randn(Xoshiro(311), d, 2n)
+    G = similar(D)
+    for i in axes(D, 2)
+        gi = zeros(d)
+        t.density(gi, D[:, i])
+        G[:, i] .= gi
+    end
+    E = pw.online_entries(t; chains = 4, rows = n)
+    fit = pw.draws_chart(E, D[:, 1:n], G[:, 1:n]; metric = :diagonal)
+    @test pw.centre_picks(t, fit.control) == (; z = (:bend,))
+    @test fit.used == n && fit.control[1] == 1 && all(isfinite, fit.control)
+    held = pw.frame_draws(E, fit, D[:, n+1:end], G[:, n+1:end])
+    @test held.holds && all(isfinite, held.G)
+    GN = G[:, n+1:end]
+    GN[:, 1] .= NaN
+    rejected = pw.frame_draws(E, fit, D[:, n+1:end], GN)
+    @test rejected.R == held.R
+    @test !any(isfinite, rejected.G[:, 1])
+    @test rejected.G[:, 2:end] == held.G[:, 2:end]
+end
+
 @testset "the automatic pool leaves out values that fit no centre column" begin
     noise = 0.4
     y = [0.2, -0.5, 0.3]

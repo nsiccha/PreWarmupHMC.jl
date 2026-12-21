@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.62
+
+- Integer model values in a centre pool, such as a count or an index read from data, no longer stop
+  chart learning with `InexactError`. Their columns take no cotangent, so a fractional weight or the
+  NaN of an empty window row leaves them alone. Such rows still map to nonfinite values, and other
+  rows are unchanged.
+
 ## 0.1.61
 
 - Chart completion reports where the run's wall-clock time went. `completion.time` gives the calls and seconds for

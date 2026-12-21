@@ -795,6 +795,14 @@ function _gather_centre!(dest::AbstractVector{<:AbstractArray}, c, block, k, v, 
     end
 end
 
+# An integer model value, such as a count, has no derivative in the coordinates.
+# Its seed stays the zero the pullback was prepared with, whatever the chart's
+# cotangent: a fractional weight, or the NaN of a row without a finite draw
+# (such as an empty window row), would not fit in it.
+_gather_centre!(::Ref{<:Integer}, c, block, k, v, logged) = nothing
+_gather_centre!(::AbstractArray{<:Integer}, c, block, k, v, logged) = nothing
+_gather_centre!(::AbstractVector{<:AbstractArray{<:Integer}}, c, block, k, v, logged) = nothing
+
 function _centre_seeds!(buffers, blocks, slots, single::Bool, c, vals)
     foreach(_clear_centre!, buffers)
     for (block, sl) in zip(blocks, slots), (k, at, logged) in sl
