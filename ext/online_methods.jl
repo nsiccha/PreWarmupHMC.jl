@@ -2081,6 +2081,73 @@ function (b::NativeChartLevels{L})(data) where {L}
     map(copy, b.levels)::NTuple{L,Vector{Int}}
 end
 
+# The single-point model bindings in place, for ReactiveKernelMethods' Julia emitter (`NativeBinding`'s `into!`): the
+# prepared method hands its own storage for the result, so a warmed call allocates nothing for it. Each fills its arrays
+# from zeros, as the allocating forms start from fresh zeros. A scalar crosses the call into the model, which Julia
+# dispatches at run time, through `box` (a scalar passed or returned through such a call is boxed); `prepare_into`
+# gives each prepared method its own. The interpreter keeps calling the allocating forms (`native_into`).
+struct NativeInto{B} <: Function
+    binding::B
+    box::Base.RefValue{Float64}
+end
+# Fixed arities: the arguments of a Vararg method called at run time are boxed in a tuple.
+@noinline function _native_density!(box::Base.RefValue{Float64}, f::F, g, x) where {F}
+    box[] = Float64(f(g, x))
+    nothing
+end
+@noinline function _native_prior!(box::Base.RefValue{Float64}, f::F, mu, ls, q) where {F}
+    box[] = Float64(f(mu, ls, q))
+    nothing
+end
+@noinline function _native_fill!(f::F, dest, q) where {F}
+    f(dest, q)
+    nothing
+end
+@noinline function _native_fill!(f::F, dest, q, c) where {F}
+    f(dest, q, c)
+    nothing
+end
+@noinline function _native_pullback!(f::F, out, q, cmu, cls, box::Base.RefValue{Float64}) where {F}
+    f(out, q, cmu, cls, box[])
+    nothing
+end
+function (f::NativeInto{NativeDensity})(dest, x, data)
+    g = dest[2]
+    fill!(g, 0.0)
+    _native_density!(f.box, f.binding.density, g, x)
+    (f.box[], g)
+end
+function (f::NativeInto{NativePrior})(dest, q, data)
+    mu, ls = dest[1], dest[2]
+    fill!(mu, 0.0)
+    fill!(ls, 0.0)
+    _native_prior!(f.box, f.binding.prior, mu, ls, q)
+    (mu, ls, f.box[])
+end
+function (f::NativeInto{NativePullback})(dest, q, cmu, cls, clambda, data)
+    fill!(dest, 0.0)
+    f.box[] = clambda
+    _native_pullback!(f.binding.pullback, dest, q, cmu, cls, f.box)
+    dest
+end
+function (f::NativeInto{NativeFeatures})(dest, q, data)
+    fill!(dest, 0.0)
+    f.binding.F == 0 || _native_fill!(f.binding.values!, dest, q)
+    dest
+end
+function (f::NativeInto{NativeFeaturePullback})(dest, q, c, data)
+    fill!(dest, 0.0)
+    f.binding.F == 0 || _native_fill!(f.binding.pullback!, dest, q, c)
+    dest
+end
+
+# A binding named `name` of a method, in place where it is one of the model's single-point functions above; any other
+# (an RK kernel, a model's own kernel) as it is.
+const NativePointBinding = Union{NativeDensity,NativePrior,NativePullback,NativeFeatures,NativeFeaturePullback}
+native_into(name::Symbol, b::NativePointBinding) =
+    BlackBoxKernel(name; native = NativeBinding(b; prepare_into = (_...) -> NativeInto(b, Ref(0.0))))
+native_into(name::Symbol, b) = b
+
 # The model's functions a method binds, for a `Target`: one point, and every row of a window at once.
 function online_bindings(@nospecialize(t::Target))
     J, d = length(t.effects), dimension(t)

@@ -18,6 +18,7 @@ include("toy.jl")
     if Base.find_package("ReactiveKernelMethods") !== nothing
         include("test_refit_groups.jl")
         include("test_chart_memory.jl")
+        include("test_frame_callback.jl")
         include("test_saved_metric.jl")
         include("test_centre_features.jl")
         include("test_matrix_columns.jl")

@@ -26,10 +26,15 @@ struct NativeJointTarget <: Function
 end
 (j::NativeJointTarget)(q, control)::Tuple{Float64,Vector{Float64}} = j.frame(control, q)[1:2]
 
+# The gradient site's callable (`bind_julia_oracle`): the frame density's value, its gradient written into `gradient`.
+# The few chart's frame writes it there itself and keeps nothing else (`few_frame_gradient!`, few_family.jl); another
+# frame hands back its outputs, and the gradient is copied from them.
 struct NativeFrameOracle <: Function
     frame::Any
 end
 function (o::NativeFrameOracle)(gradient, q, ctrl)::Float64
+    call = o.frame isa NativeFrameFunction ? o.frame.call : o.frame
+    call isa FewFrameState && return few_frame_gradient!(call, gradient, q, ctrl)
     v = o.frame(ctrl, q)
     gradient .= v[2]
     Float64(v[1])

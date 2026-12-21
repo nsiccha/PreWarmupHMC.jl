@@ -668,6 +668,15 @@ function PreWarmupHMC.centre_picks(t::Target, control::AbstractVector)
     (; (sites[c] => Tuple(names[k] for k in picked[c]) for c in offered)...)
 end
 
+# The chart a frame state last evaluated in: `chart` unpacked from the numbers in `control` (empty before the first).
+mutable struct FewChartCache
+    control::Vector{Float64}
+    chart::FewChart
+end
+
+# The few chart's frame density for one target, prepared on first use. Its calls come one at a time, as its prepared
+# method's do (each worker, chain group or coordinator builds its own: `segment_online_nuts`, `group_worker`), so the
+# chart it keeps unpacked (`few_frame_chart!`) and the value it hands back (`value`) need no lock.
 struct FewFrameState
     target::Any
     J::Int
@@ -678,9 +687,17 @@ struct FewFrameState
     K::Int
     prepared::Base.RefValue{Any}
     guard::ReentrantLock
+    cache::FewChartCache
+    value::Base.RefValue{Float64}
 end
 
+# Prepared once; later calls read it without the lock. Preparing is a function of its own: a variable the `do` block
+# reassigns would be boxed at every call.
 function _few_frame_prepared(s::FewFrameState)
+    p = s.prepared[]
+    p === nothing ? _few_frame_prepare!(s) : p
+end
+function _few_frame_prepare!(s::FewFrameState)
     lock(s.guard) do
         p = s.prepared[]
         if p === nothing
@@ -691,20 +708,71 @@ function _few_frame_prepared(s::FewFrameState)
     end
 end
 
+# The same numbers, bit for bit: a control changed in place keeps its identity, so only its values tell.
+function _same_numbers(a::AbstractVector, b::AbstractVector)
+    length(a) == length(b) || return false
+    @inbounds for (i, j) in zip(eachindex(a), eachindex(b))
+        reinterpret(UInt64, Float64(a[i])) == reinterpret(UInt64, Float64(b[j])) || return false
+    end
+    true
+end
+
+# The chart of `control`, unpacked once for its numbers: a new chart, or new numbers in the same vector, unpack again.
+function few_frame_chart!(s::FewFrameState, control::AbstractVector)
+    c = s.cache
+    if !_same_numbers(c.control, control)
+        c.chart = few_chart_of(control, s.J, s.K, s.p)
+        resize!(c.control, length(control))
+        copyto!(c.control, control)
+    end
+    c.chart
+end
+
+# The frame density and its gradient at `r`, the gradient written into `gradient` and nothing else kept: what a NUTS
+# leaf and the step-size search ask for (`NativeFrameOracle`). No output leaves the prepared method's own buffers but the
+# gradient, which `gradient` receives as a copy.
+function few_frame_gradient!(s::FewFrameState, gradient::AbstractVector, r::AbstractVector, control::AbstractVector)
+    if control[1] == 0
+        fill!(gradient, 0.0)
+        _model_density!(s.value, s.target, gradient, r)
+    else
+        few_frame_chart!(s, control)
+        _few_frame_gradient!(s.value, _few_frame_prepared(s), s.cache, gradient, r)
+    end
+    s.value[]
+end
+# Function barriers below a model's or a preparation's erased type. Each returns `nothing`, its value in `box`: a scalar
+# returned through a call Julia dispatches at run time is boxed.
+@noinline function _model_density!(box::Base.RefValue{Float64}, t::T, g, r) where {T}
+    box[] = Float64(t.density(g, r))
+    nothing
+end
+@noinline function _few_frame_gradient!(box::Base.RefValue{Float64}, prepared::P, cache::FewChartCache, gradient,
+                                        r) where {P}
+    c = cache.chart
+    out = transition!(prepared; r, dl = c.dl, UF = c.UF, e = c.e, B = c.B, DF = c.DF, cm = c.m, cL = c.Lp, data = (;))
+    copyto!(gradient, out.g)
+    box[] = Float64(out.f)
+    nothing
+end
+
+# Every output, each array the caller's own.
 function (s::FewFrameState)(control, r)
     if control[1] == 0
         g = zeros(s.d)
         lp = Float64(s.target.density(g, r))
         return lp, g, collect(Float64, r), lp, copy(g)
     end
-    out = few_frame_values(_few_frame_prepared(s), few_chart_of(control, s.J, s.K, s.p), r, (;))
+    out = few_frame_values(_few_frame_prepared(s), few_frame_chart!(s, control), r, (;))
     out.f, out.g, out.x, out.lp, out.gx
 end
 
 function online_frame_function(@nospecialize(t::Target), family::FewChartFamily)
     J, p, d, Kb = length(t.effects), length(t.shared), dimension(t), few_family_directions(t, family)
     K = few_family_width(t, family)
-    NativeFrameFunction(FewFrameState(t, J, p, d, Kb, family.centre_slots, K, Ref{Any}(nothing), ReentrantLock()))
+    empty = FewChart(zeros(0), zeros(0, 0), zeros(0), zeros(0, 0), zeros(0), zeros(0, 0), zeros(0, 0))
+    NativeFrameFunction(FewFrameState(t, J, p, d, Kb, family.centre_slots, K, Ref{Any}(nothing), ReentrantLock(),
+                                      FewChartCache(Float64[], empty), Ref(0.0)))
 end
 
 struct FewChartMaps

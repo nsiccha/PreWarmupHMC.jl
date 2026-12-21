@@ -1888,10 +1888,12 @@ function few_frame_method(q, data, chart = few_method_chart(q))
     (; J, p, d, K, L, nf, b, effects, shared, form) = q
     kernel = L == 1 && !q.compact ? few_frame_point : few_level_kernels(L, q.compact).frame
     hints = L == 1 && !q.compact ? few_frame_hints(J, K, p, d, nf) : few_level_frame_hints(L, J, K, p, d, nf)
+    # the model's single-point functions in place: the frame runs at every leapfrog step
     compile_state_transition(kernel, online_evaluate!,
         (; r = zeros(d), chart..., effects, shared, form, data);
-        bindings = (; prior = b.prior, density = b.density, pullback = b.pullback,
-                      features = b.features, feature_pullback = b.feature_pullback),
+        bindings = (; prior = native_into(:prior, b.prior), density = native_into(:density, b.density),
+                      pullback = native_into(:pullback, b.pullback), features = native_into(:features, b.features),
+                      feature_pullback = native_into(:feature_pullback, b.feature_pullback)),
         hints, outputs = FEW_FRAME_OUTPUTS)
 end
 

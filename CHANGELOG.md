@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.63
+
+- The few chart's gradient call during sampling (each NUTS leapfrog step and the step-size search) writes the
+  gradient into the sampler's own buffer and keeps no other output. A chart is unpacked once for its numbers, not at
+  every call; new numbers, also in the same vector, are unpacked at the next call. A `Target`'s Julia density, prior
+  and pullback fill the frame method's own storage. With the model, sizes and chart unchanged, a warmed call with the
+  chart off allocates nothing, and with the chart on nothing beyond the frame kernel's own prepared transition (at
+  3,990 coordinates 1.43 MB a call, from 4.05 MB): ReactiveKernels' nonallocating preparation still runs the chart's
+  tuple-valued and nesting helpers natively. The owning `frame(control, r)` still returns arrays the caller keeps.
+
 ## 0.1.62
 
 - Integer model values in a centre pool, such as a count or an index read from data, no longer stop
