@@ -85,7 +85,11 @@ no matrix of every effect against every other is formed. From frame to model a p
 
 A cell's `centre_candidates` take feature slots after the declared features, one a candidate. At each refit the chart
 picks, per cell, the candidates its centre reads, at most `centre_slots` slots a cell with the declared ones counted
-first ([`Target`](@ref)); the other candidates' coefficients are 0. A new pick is runtime data in the control, so it
+first ([`Target`](@ref)). The search compares all candidates in blocks of eight. For pools with more than 16 total
+slots including declarations, the control stores the retained slopes and their original slot indices, padded with
+zeros. Smaller charts store slopes in model order with zeros for unused candidates. With more than 16 candidates,
+`centre_slots` must be at most 16 to bound the validation basis. Every declared term remains even above this limit.
+A new pick is runtime data in the control, so it
 needs no new compilation. The first refit needs `2 (1 + F + K)` training rows for K directions per level. F is the
 largest number of slots a cell can read, capped at `centre_slots` unless more features are declared. The fit
 regularizes shared slopes until it has two additional rows per shared value. A candidate needs enough rows
@@ -122,8 +126,21 @@ end
 FewChartFamily(directions::Integer, centre_width::Integer, levels::Integer = 1) =
     FewChartFamily(Int(directions), Int(centre_width), Int(levels), 8, Int(centre_width))
 centre_read(t, slots) = max(centre_declared(t), min(centre_maximum(t), slots))
+# Small pools already fit in two blocks. For larger pools the second
+# half of each row carries model slot IDs alongside the fitted slopes.
+const CENTRE_BASIS_LIMIT = 16  # two scoring blocks
+compact_centres(t) = centre_width(t) > CENTRE_BASIS_LIMIT && centre_width(t) > centre_declared(t)
+function control_width(t, slots)
+    # The two folds retain a basis for up to min(slots, candidates)
+    # winners. Never let a custom cap turn it into a copy of a wide pool.
+    width, declared = centre_width(t), centre_declared(t)
+    min(slots, width - declared) <= CENTRE_BASIS_LIMIT || throw(ArgumentError(
+        "centre_slots = $slots would reserve more than $CENTRE_BASIS_LIMIT candidate columns per effect. " *
+        "Use centre_slots <= $CENTRE_BASIS_LIMIT. All candidates still compete and all declared terms are retained."))
+    compact_centres(t) ? 2 * min(width, max(declared, slots)) : width
+end
 function configured_family(t, family::FewChartFamily)
-    FewChartFamily(family.directions, centre_width(t), centre_level_count(t), family.centre_slots,
+    FewChartFamily(family.directions, control_width(t, family.centre_slots), centre_level_count(t), family.centre_slots,
                    centre_read(t, family.centre_slots))
 end
 # Only the few-directions chart picks candidates. An explicit choice of

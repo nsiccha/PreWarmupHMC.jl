@@ -1,0 +1,273 @@
+# A large candidate pool is read one point at a time. Neither the window
+# nor the reverse pass needs a rows × effects × pool array. The control's
+# second half indexes the original query, including the declared terms.
+@traceable function few_stream_start(Z, T, KL, counts, declared, slots, W)
+    J = size(Z, 2)
+    h = min(W, max(declared, slots))
+    cap = min(slots, W - declared)
+    (zeros(J), zeros(J, KL), zeros(J), zeros(J, size(T, 2)), zeros(0), zeros(J, 2 * h), zeros(length(counts) * cap))
+end
+
+@traceable function few_stream_values(F, DF)
+    J = size(DF, 1)
+    h = div(size(DF, 2), 2)
+    out = zeros(J, 2 * h)
+    for k in 1:h
+        for j in 1:J
+            v = DF[j, h + k]
+            if (v >= 1.0) & (v <= size(F, 2))
+                out[j, k] = F[j, Int(v)]
+            end
+        end
+    end
+    out
+end
+
+@traceable function few_stream_seeds(C, DF, W)
+    J = size(DF, 1)
+    h = div(size(DF, 2), 2)
+    out = zeros(J, W)
+    for k in 1:h
+        for j in 1:J
+            v = DF[j, h + k]
+            if (v >= 1.0) & (v <= W)
+                out[j, Int(v)] = C[j, k]
+            end
+        end
+    end
+    out
+end
+
+# IDs in model order with trailing zero padding. Validate them before
+# accepting a chart, including integer range and the slopes of empty slots.
+@traceable function few_stream_valid(control, J, p, F, L, W)
+    valid = few_control_valid_levels(control, J, p, F, L)
+    h = div(F, 2)
+    start = length(control) - few_factor_length(p) - p - J * F
+    if valid
+        for j in 1:J
+            previous = 0.0
+            for k in 1:h
+                i = start + (k - 1) * J + j
+                v = control[i + h * J]
+                if v == 0.0
+                    valid = valid & (control[i] == 0.0)
+                    previous = 1.0 * W
+                else
+                    valid = valid & (v > previous) & (v <= W) & (v == floor(v))
+                    previous = v
+                end
+            end
+        end
+    end
+    valid
+end
+
+# Map each level back to the full control. A padded column with no
+# observations must not acquire a slope from roundoff in the solve.
+@traceable function few_stream_put(acc, fit, ids, F, picks, idx, offset)
+    n = length(idx)
+    h = div(size(acc[6], 2), 2)
+    DF = zeros(n, 2 * h)
+    for k in 1:size(ids, 2)
+        for j in 1:n
+            used = false
+            for b in 1:size(F, 1)
+                used = used | (F[b, (k - 1) * n + j] != 0.0)
+            end
+            DF[j, k] = ifelse(used, fit[6][j, k], 0.0)
+            DF[j, h + k] = ids[j, k]
+        end
+    end
+    out = few_level_put(acc, (fit[1], fit[2], fit[3], fit[4], fit[5], DF), idx, offset, zeros(0, 0))
+    (out[1], out[2], out[3], out[4], out[5], out[6], acc[7] .+ picks)
+end
+
+# For a native method these calls reference ordinary Julia functions.
+# Closed entries substitute the model's point kernels at graph construction.
+function few_stream_definitions(names, features, pullback, width)
+    (; panel, pick, gather, fit, point, rows, back, reverse_rows) = names
+    (
+    :(function $panel(X, idx, offset, width, data)
+        n = length(idx)
+        out = zeros(size(X, 1), 8 * n)
+        for b in 1:size(X, 1)
+            F = $features(few_row(X, b), data)
+            for k in 1:width
+                for j in 1:n
+                    out[b, (k - 1) * n + j] = F[idx[j], offset + k]
+                end
+            end
+        end
+        out
+    end),
+    few_pick_definition(pick, panel),
+    :(function $gather(X, idx, ids, data)
+        n = length(idx)
+        h = size(ids, 2)
+        out = zeros(size(X, 1), n * h)
+        if h > 0
+            for b in 1:size(X, 1)
+                F = $features(few_row(X, b), data)
+                for k in 1:h
+                    for j in 1:n
+                        slot = Int(ids[j, k])
+                        if slot > 0
+                            out[b, (k - 1) * n + j] = F[idx[j], slot]
+                        end
+                    end
+                end
+            end
+        end
+        out
+    end),
+    :(function $fit(acc, X, Z0, G0, S0, T, w, Kb, idx, offset, chains, cells, counts, declared, slots, W, ridge, omega, data)
+        n = length(idx)
+        K = min(Kb, n)
+        Z = few_level_columns(Z0, idx)
+        G = few_level_columns(G0, idx)
+        S = few_level_columns(S0, idx)
+        local_cells = zeros(n)
+        ids = zeros(n, declared)
+        for j in 1:n
+            local_cells[j] = cells[idx[j]]
+            for k in 1:declared
+                ids[j, k] = 1.0 * k
+            end
+        end
+        Fd = $gather(X, idx, ids, data)
+        base = few_effects_fit_features(Z, G, S, T, Fd, w, omega, K, ridge)
+        Yc = few_centre_target(Z, G, S, base[1], base[2])
+        P = W - declared
+        picks = $pick(T, Fd, Yc, S, base[1], base[2], w, chains, local_cells, counts, declared, slots, P, X, idx, data)
+        picked = false
+        for i in 1:length(picks)
+            picked = picked | (picks[i] > 0.0)
+        end
+        if picked
+            act = few_active_slots(local_cells, counts, declared, W, picks, min(slots, P))
+            selected = few_gather_features(zeros(0, 0), act, div(size(acc[6], 2), 2))[2]
+            F = $gather(X, idx, selected, data)
+            final = few_effects_fit_features(Z, G, S, T, F, w, omega, K, ridge)
+            result = few_stream_put(acc, final, selected, F, picks, idx, offset)
+        else
+            result = few_stream_put(acc, base, ids, Fd, picks, idx, offset)
+        end
+        result
+    end),
+    :(function $point(q, DF, data)
+        if size(DF, 2) == 0
+            values = zeros(0, 0)
+        else
+            values = few_stream_values($features(q, data), DF)
+        end
+        values
+    end),
+    :(function $rows(X, DF, data)
+        J = size(DF, 1)
+        out = zeros(size(X, 1), J * size(DF, 2))
+        for b in 1:size(X, 1)
+            F = $point(few_row(X, b), DF, data)
+            for k in 1:size(DF, 2)
+                for j in 1:J
+                    out[b, (k - 1) * J + j] = F[j, k]
+                end
+            end
+        end
+        out
+    end),
+    :(function $back(q, C, DF, data)
+        if size(DF, 2) == 0
+            gradient = zeros(length(q))
+        else
+            gradient = $pullback(q, few_stream_seeds(C, DF, $width), data)
+        end
+        gradient
+    end),
+    :(function $reverse_rows(X, C, DF, data)
+        out = zeros(size(X, 1), size(X, 2))
+        for b in 1:size(X, 1)
+            g = $back(few_row(X, b), few_feature_row(C, b, size(DF, 1)), DF, data)
+            for i in 1:size(X, 2)
+                out[b, i] = g[i]
+            end
+        end
+        out
+    end))
+end
+
+const STREAM_NAMES = (; panel = :few_native_panel, pick = :few_native_pick, gather = :few_native_gather,
+                        fit = :few_native_fit, point = :few_native_point, rows = :few_native_rows,
+                        back = :few_native_back, reverse_rows = :few_native_reverse_rows)
+few_stream_query(q, d) = d.values(q, d.data)
+few_stream_pullback(q, C, d) = d.pullback(q, C, d.data)
+for definition in few_stream_definitions(STREAM_NAMES, :few_stream_query, :few_stream_pullback, :(data.width))
+    Core.eval(@__MODULE__, definition)
+end
+
+# Filter the scatter plan once per panel. The query borrows its model
+# values for one point, and only the requested slots are broadcast across
+# effects. Custom targets can still fill one complete point in place.
+function few_native_panel(X, idx, offset, width, d::NamedTuple{(:values, :pullback, :data, :width), T}) where
+                         {T<:Tuple{NativeFeatures, Any, Any, Any}}
+    values = d.values
+    read! = values.values!
+    if read! isa PreWarmupHMC.PreparedCentreValues
+        slots = [PreWarmupHMC.CentreSlot[(k - offset, at, logged) for (k, at, logged) in cell
+                                        if offset < k <= offset + width] for cell in read!.slots]
+        subset! = PreWarmupHMC.PreparedCentreValues(read!.query, read!.single, read!.blocks, slots)
+        return few_fill_panel(subset!, X, idx, values.J, 8, 0, width)
+    end
+    few_fill_panel(read!, X, idx, values.J, values.F, offset, width)
+end
+
+function few_fill_panel(read!, X, idx, J, W, offset, width)
+    N, n = size(X, 1), length(idx)
+    out = zeros(N, 8n)
+    buf = zeros(J, W)
+    q = zeros(size(X, 2))
+    for b in 1:N
+        copyto!(q, view(X, b, :))
+        fill!(buf, 0.0)
+        read!(buf, q)
+        for k in 1:width, j in 1:n
+            out[b, (k - 1) * n + j] = buf[idx[j], offset + k]
+        end
+    end
+    out
+end
+
+function few_stream_bindings(b, width)
+    b.features isa PureKernel && return few_closed_stream(b, width)
+    values, pullback = b.features, b.feature_pullback
+    setup(data) = (; values, pullback, data, width)
+    merge(b, (; features = (q, DF, data) -> few_native_point(q, DF, setup(data)),
+                feature_rows = (X, DF, data) -> few_native_rows(X, DF, setup(data)),
+                feature_pullback = (q, C, DF, data) -> few_native_back(q, C, DF, setup(data)),
+                feature_pullback_rows = (X, C, DF, data) -> few_native_reverse_rows(X, C, DF, setup(data)),
+                candidate_fit = (acc, X, Z, G, S, T, w, Kb, idx, offset, chains, cells, counts, declared,
+                                 slots, W, ridge, omega, data) ->
+                    few_native_fit(acc, X, Z, G, S, T, w, Kb, idx, offset, chains, cells, counts,
+                                   declared, slots, W, ridge, omega, setup(data))))
+end
+
+function few_closed_stream(model, width)
+    names = map(gensym, STREAM_NAMES)
+    features, pullback = gensym(:values), gensym(:pullback)
+    Core.eval(@__MODULE__, :(const $features = $(model.features.spec)))
+    Core.eval(@__MODULE__, :(const $pullback = $(model.feature_pullback.spec)))
+    for definition in few_stream_definitions(names, features, pullback, width)
+        Core.eval(@__MODULE__, :(ReactiveKernels.@traceable $definition))
+    end
+    function binding(fn, args...)
+        name = gensym(:stream)
+        spec = few_level_kernel(name, args, Any[:(out = $fn($(args...)))])
+        PureKernel(spec; have = args, want = :out)
+    end
+    merge(model, (; features = binding(names.point, :q, :DF, :data),
+                    feature_rows = binding(names.rows, :X, :DF, :data),
+                    feature_pullback = binding(names.back, :q, :C, :DF, :data),
+                    feature_pullback_rows = binding(names.reverse_rows, :X, :C, :DF, :data),
+                    candidate_fit = binding(names.fit, :acc, :X, :Z, :G, :S, :T, :w, :Kb, :idx, :offset, :chains,
+                                            :cells, :counts, :declared, :slots, :W, :ridge, :omega, :data)))
+end

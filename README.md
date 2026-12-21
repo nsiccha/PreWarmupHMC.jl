@@ -100,8 +100,9 @@ names the model value that is the logarithm of the noise scale: `Target(built, p
 BayesianRegressionModels' `rk_centering_cells` gives for it): its chart is then the Gaussian of those parameters
 alone.
 
-`Target` compiles the model's gradient, which can take minutes for a large model. Pass a Treebars node to see its
-phases: `with_progress(node -> Target(built, plan; cells, progress = node), :state; description = "Model")`.
+`Target` checks the model layout immediately. It prepares gradients on first use, which can take minutes.
+Chart sampling checks its memory budget before this step. To compile immediately and see the phases, use
+`with_progress(node -> Target(built, plan; cells, prepare = true, progress = node), :state; description = "Model")`.
 
 ## The lanes
 
@@ -195,7 +196,12 @@ The candidate tuple adds no logs. To keep the linear centre, set `centre_candida
 At each refit the chart trains on odd chains and scores on even chains, then swaps the groups. For each cell it
 adds the candidate that most reduces held-out centre loss, stopping when none improves it by at least 1%.
 `PreWarmupHMC.FewChartFamily(8; centre_slots = 8)` allows eight slots per cell. Declared terms count first and
-are always retained, even if they exceed the limit.
+are always retained, even if they exceed the limit. The search compares the entire pool in blocks of eight
+before choosing each term. Above 16 offered and declared slots combined, candidate charts keep the original
+slot IDs alongside their fitted slopes. They query the model one point at a time during each block scan.
+A wider pool can take longer to score. With more than 16 candidates, the sampler refuses `centre_slots`
+above 16 so the two validation folds cannot reserve space for the whole pool. The limit leaves all declared
+terms in place.
 
 Both the resumable entries and `online_warmup` with `ending = :evidence` fit chart candidates without the
 newest segment, then compare them on that segment. They check changes in shared positions and gradients,
@@ -289,7 +295,9 @@ include construction, fitting and mapping.
 
 ### Sizing a chart run
 
-Before starting the sampler, check its array estimate for the intended chain count and worker groups.
+The sampler checks its array budget automatically. For a preview before gradient preparation, use
+`PreWarmupHMC.chart_memory(built, plan; cells, chains, groups = Threads.nthreads() > 1)`
+or reuse the target you plan to sample.
 
 ```julia
 chains = 16
@@ -298,6 +306,7 @@ budget = 16 * 2^30  # example sampler allowance in bytes
 estimate = PreWarmupHMC.chart_memory(t; chains, settings, groups = Threads.nthreads() > 1,
                                     memory_limit_bytes = budget)
 @show estimate.fits estimate.rows estimate.estimated_bytes estimate.feasible_rows
+@show estimate.candidate_count estimate.active_width estimate.dominant estimate.minimum_bytes estimate.alternative
 ```
 
 Pass the same `memory_limit_bytes` to `online_entries` or `completion_warmup_mcmc(...; adaptation = :chart)`.
@@ -309,8 +318,8 @@ The sampler checks explicit sizes and saved states without shortening them. It r
 
 Targets with more than 64 coordinates outside cells now default to a compact chart. It uses projected slopes
 and a diagonal plus eight learned directions for the shared Gaussian. The fit still uses every coordinate.
-Regenerate emitted entries and refit older wide controls from saved draws. Resume an incompatible checkpoint
-using the package version that wrote it.
+Regenerate emitted entries and refit older wide controls from saved draws. From 0.1.60, checkpoints use schema 3 and
+verify the centre terms, assignments and dependency levels. Resume older checkpoints using the release that wrote them.
 
 ## With WarmupHMC
 

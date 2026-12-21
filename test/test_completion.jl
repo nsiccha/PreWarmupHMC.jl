@@ -88,6 +88,30 @@ end
             D[:, keep], GD[:, keep]
         end
 
+        @testset "budget and checkpoint identity precede gradient preparation" begin
+            plan0, built0 = toy_model()
+            cell = (; location = :m, log_scale = :x_ls, target = 1.0, coupled = true)
+            cells = (; x = cell)
+            t = Target(built0, plan0; cells)
+            P = PreWarmupHMC
+            opts = (; chains = 4, memory_limit_bytes = 1)
+            @test P.chart_memory(t; opts...) == P.chart_memory(built0, plan0; cells, opts...)
+            @test_throws ArgumentError P.online_entries(t; opts...)
+            err = refusal(() -> complete(Xoshiro.(1:4), t; adaptation = :chart, memory_limit_bytes = 1))
+            @test err isa ArgumentError
+            @test occursin("memory_limit_bytes", sprint(showerror, err))
+            @test t.density.sampler === t.centres.pullback!.prepared === nothing
+            ext = Base.get_extension(P, :PreWarmupHMCWarmupHMCExt)
+            centres = P.centre_identity(t)
+            saved = (; seeds = (; warmup = 1:4), t.names, t.effects, t.form, t.coupled, centres)
+            @test isnothing(ext.resume_checked(saved, t, 4, nothing, nothing))
+            different = merge(centres, (; names = reverse(centres.names)))
+            @test_throws ArgumentError ext.resume_checked(merge(saved, (; centres = different)), t, 4, nothing, nothing)
+            moved = merge(centres, (; cells = zero(centres.cells)))
+            @test_throws ArgumentError ext.resume_checked(merge(saved, (; centres = moved)), t, 4, nothing, nothing)
+            @test t.density.sampler === nothing
+        end
+
         eight_schools = @rkppl begin
             mu ~ Normal(0, 5)
             tau ~ HalfCauchy(5)
@@ -681,7 +705,7 @@ end
                     (t8, (; checkpoint_dir = dir, resume = true, family = PreWarmupHMC.FewChartFamily(2)), "`family` differs"),
                     (shifted, (; checkpoint_dir = dir, resume = true), "another model or other data"),
                     (t8, (; checkpoint_dir = foreign, resume = true), "not written by the chart route"),
-                    (t8, (; checkpoint_dir = older, resume = true), "has checkpoint schema 1; this PreWarmupHMC reads 2"))
+                    (t8, (; checkpoint_dir = older, resume = true), "has checkpoint schema 2; this PreWarmupHMC reads 3"))
                 e = refusal(() -> complete(rngs, target; adaptation = :chart, init = pool8, kw...))
                 @test e isa ArgumentError && occursin(needle, e.msg)
             end

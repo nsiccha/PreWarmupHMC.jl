@@ -286,7 +286,8 @@ end
 const CHECKPOINT = "cp_latest.jls"
 # 2 from 0.1.50: 0.1.48's chart rule added keys to the entries' state (`in_chart`, `uncharted_var`, …), which a
 # schema-1 save (0.1.47) lacks.
-const CHECKPOINT_SCHEMA = 2
+# Schema 3 also binds every saved coefficient to its specific centre source.
+const CHECKPOINT_SCHEMA = 3
 
 checkpoint_files(dir) =
     isdir(dir) ? sort!(filter(f -> startswith(f, "cp_") && endswith(f, ".jls"), readdir(dir))) : String[]
@@ -368,6 +369,12 @@ function resume_checked(saved, t::Target, n, settings, family)
         "`settings` differ from the checkpointed run's; leave them out to resume with the run's own"))
     family === nothing || family == saved.family || throw(ArgumentError(
         "`family` differs from the checkpointed run's; leave it out to resume with the run's own"))
+    saved.centres == PreWarmupHMC.centre_identity(t) || throw(ArgumentError(
+        "the checkpointed run has different centre terms, assignments or levels"))
+    nothing
+end
+
+function resume_probe(saved, t)
     lp = Float64(t.density(zeros(length(saved.probe.x)), saved.probe.x))
     isequal(lp, saved.probe.lp) || isapprox(lp, saved.probe.lp; rtol = 1e-8) || throw(ArgumentError(
         "the target's log density at the checkpoint's probe point is $lp, the checkpointed run's " *
@@ -622,6 +629,8 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
             @info "Shortening the default chart learning window to fit memory" memory
         end
     end
+    PreWarmupHMC.prepare_target!(t, p.node)
+    saved === nothing || resume_probe(saved, t)
     targets = PreWarmupHMC.replicates(t, min(n, threads))
     if saved === nothing
         run, E, s = chart_start(p, ext, rngs, t, n, d; init, draws, settings, family, first_stage,
@@ -718,7 +727,7 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
 end
 
 # What a checkpoint keeps of the run, besides where it stands.
-const RUN_KEYS = (:sampler, :schema, :names, :effects, :form, :coupled, :settings, :family, :seeds, :stage, :source,
+const RUN_KEYS = (:sampler, :schema, :names, :effects, :form, :coupled, :centres, :settings, :family, :seeds, :stage, :source,
                   :fitted, :initialization, :probe)
 
 # A fresh run's start, before which its inputs are checked and after which the entries take over: the first stage, or
@@ -777,7 +786,7 @@ function chart_start(p, ext, rngs, t::Target, n, d; init, draws, settings, famil
               (; gradients = Int(stage.gradients), gradients_by_lane = collect(Int, stage.gradients_by_lane),
                below = stage.below, level = stage.level, timed = stage.timed, status = stage.status)
     run = (; sampler = :chart_route, schema = CHECKPOINT_SCHEMA, names = copy(t.names), effects = copy(t.effects),
-           form = copy(t.form), coupled = copy(t.coupled), settings, family,
+           form = copy(t.form), coupled = copy(t.coupled), centres = PreWarmupHMC.centre_identity(t), settings, family,
            seeds = (; first_stage = first_seeds, warmup = warmup_seeds), stage = numbers, source, fitted,
            initialization, probe = probe ? density_probe(t, carried === nothing ? stage.x : carried.D) : nothing)
     run, E, s

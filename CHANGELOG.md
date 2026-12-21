@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.60
+
+- `Target(built, plan; cells)` validates the layout at construction. Derivatives compile at first
+  use. Pass `prepare = true` to compile immediately. Chart sampling checks its memory budget first.
+- `chart_memory(built, plan; cells, chains, ...)` estimates sampler arrays before gradient preparation.
+  Reports include the centre layout, largest cost, minimum budget and a feasible alternative when available.
+- Large automatic centre searches score eight candidates at a time across the entire pool. Charts
+  carry selected coefficients and model slot IDs. With more than 16 candidates, `centre_slots`
+  above 16 is refused. This preserves all declared terms. Regenerate emitted entries. Checkpoint schema 3
+  verifies centre assignments and ordering. Use the original release to resume an older checkpoint.
+
 ## 0.1.59
 
 - Few-direction charts ignore centre features with zero coefficients, including unselected

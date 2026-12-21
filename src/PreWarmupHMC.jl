@@ -104,11 +104,14 @@ ReactiveKernels are loaded.
 function segment_online_nuts end
 
 """
+    chart_memory(built, plan; cells, noise_log_scale = nothing, chains, ...)
     chart_memory(t::Target; chains, settings = default_settings(t; chains), family = default_family(t),
                  max_depth = settings.max_depth, rows = nothing, groups = false,
                  memory_limit_bytes = nothing, saved_rows = 0, refit_tasks = 1)
 
 Estimate the sampler arrays for [`online_entries`](@ref) without building them. Load ReactiveKernelMethods.
+The model form validates its layout and queries without preparing derivatives. To reuse that work,
+build [`Target`](@ref) with its default `prepare = false` and pass it to both sizing and sampling.
 For chart completion pass the number of RNGs as `chains`, `groups = min(chains, Threads.nthreads()) > 1`
 and, for a saved fit, `saved_rows = size(D, 2)`. The estimate covers the entry buffers, per-chain pins,
 diagnostic store, window, reports, refits and group workspaces. It excludes the model, compilation,
@@ -117,7 +120,11 @@ first-stage work, GC overhead and accumulated result draws. Actual resident memo
 The default budget is half the available memory, also respecting a job allowance when supplied.
 `memory_limit_bytes` sets an explicit sampler budget in bytes. Inspect `fits`, `rows`, `estimated_bytes`
 and `memory_limit_bytes`. The estimate is `fixed_bytes + rows * bytes_per_row`. Its breakdown is
-`chart_bytes`, `store_bytes`, `workspace_bytes`, `window_bytes` and `refit_bytes`.
+`chart_bytes`, `store_bytes`, `workspace_bytes`, `window_bytes` and `refit_bytes`. Read `dominant` for the
+largest component, `candidate_count` for the offered slots, `declared_width` for the largest declared count,
+`active_width` for the most terms read per cell and `levels` for the dependency depth. `minimum_bytes`
+prices `minimum_rows`. On refusal, `alternative` gives a checked new window with its cost if one fits,
+otherwise `nothing`.
 
 With `settings.window == 0` and no `rows`, the resumable entries take the largest feasible window up to
 16,000 pooled draws. `minimum_rows` reserves the family's `min_rows` usable training draws plus a held-out

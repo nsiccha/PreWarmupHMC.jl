@@ -916,10 +916,10 @@ end
 # A candidate's part of effect `j`'s centre in fold `f`: its column residualized on the base and on the cell's picks so
 # far (`fp`, every row: the training rows' residual and the held-out rows' extension), and its coefficient `g` from
 # the training residual (0 for a column without spread left on the training rows).
-@traceable function few_candidate_part(FT, GB, RES, fold, w, f, k, j, n, J, P, cap)
+@traceable function few_candidate_part(FT, GB, RES, fold, w, f, j, n, J, cap)
     N = size(FT, 1)
     fp = zeros(N)
-    col = ((f - 1) * P + (k - 1)) * J + j
+    col = (f - 1) * J + j
     for b in 1:N
         fp[b] = FT[b, col]
     end
@@ -1052,39 +1052,10 @@ end
     (out, ok)
 end
 
-# The feature slots each effect's centre reads (`act`, J x W, 1 where it reads slot k): the declared slots
-# `1:declared` for every effect, and for each cell (`cells[j]`, 0 for an effect whose cell has no candidates) the
-# candidate slots `declared+1:W` it picks, by forward selection on held-out chains, after counting its own declared slots.
-#
-# The rows `T` (shared values), `F` (feature values, N x J W, the effect fastest), `Yc` (the natural term the centre
-# fits, few_centre_target), `S` (the effects' prior scales) and weights `w` are split in two folds by the parity of
-# their chain (`chains`, 0 for no chain): each fold's centre is fitted on the other's rows. A candidate enters a cell
-# when it lowers the cell's held-out miss (few_cell_misses, in the curvature `dl`, `UF` of the declared slots' fit) by at
-# least 1%; the best such enters first, and a cell stops at the first step without one. Every effect is fitted on the
-# intercept, the shared values, the declared slots and its cell's picks: each step adds a column to each effect's
-# fit (Gram-Schmidt on the training rows, the held-out rows' residual following), so a step costs time linear in the
-# candidates, rows and effects, and no candidate is fitted against another. Without two folds that each hold more rows
-# than the base has columns, no candidate enters.
-@traceable function few_centre_pick(T, F, Yc, S, dl, UF, w, chains, cells, counts, declared, slots)
-    N = size(T, 1)
-    p = size(T, 2)
-    J = size(Yc, 2)
-    K = size(UF, 2)
-    W = div(size(F, 2), max(J, 1))
-    P = W - declared
-    cap = min(slots, P)
-    picks = zeros(length(counts) * cap)
-    act = zeros(J, W)
-    for j in 1:J
-        c = Int(cells[j])
-        used = declared
-        if c > 0
-            used = Int(counts[c])
-        end
-        for k in 1:used
-            act[j, k] = 1.0
-        end
-    end
+# Train on one chain parity, score on the other. The bases and the held-out
+# residuals do not depend on how many candidate columns the model offers.
+@traceable function few_pick_folds(w, chains)
+    N = length(w)
     fold = zeros(N)
     n1 = 0
     n2 = 0
@@ -1097,230 +1068,345 @@ end
         n1 = n1 + ifelse(f == 1.0, 1, 0)
         n2 = n2 + ifelse(f == 2.0, 1, 0)
     end
-    q = 1 + p + declared
-    if (cap > 0) & (n1 > q + 1) & (n2 > q + 1)
-        # The curvature of the effects given the shared values, per row (its diagonal, and Woodbury's factor).
-        Dg = zeros(N, J)
-        LW = zeros(N, K * K)
-        for b in 1:N
-            for j in 1:J
-                Dg[b, j] = dl[j] + 1.0 / (S[b, j] * S[b, j])
-            end
-            C = zeros(K, K)
-            for k in 1:K
-                for l in 1:K
-                    t = ifelse(k == l, 1.0, 0.0)
-                    for j in 1:J
-                        t = t + UF[j, k] * UF[j, l] / Dg[b, j]
-                    end
-                    C[k, l] = t
-                end
-            end
-            L = online_cholesky(C)
+    (fold, n1, n2)
+end
+
+@traceable function few_pick_base(T, F, Yc, S, dl, UF, w, fold, cells, counts, declared)
+    N = size(T, 1)
+    p = size(T, 2)
+    J = size(Yc, 2)
+    K = size(UF, 2)
+    # The curvature of the effects given the shared values, per row (its diagonal, and Woodbury's factor).
+    Dg = zeros(N, J)
+    LW = zeros(N, K * K)
+    for b in 1:N
+        for j in 1:J
+            Dg[b, j] = dl[j] + 1.0 / (S[b, j] * S[b, j])
+        end
+        C = zeros(K, K)
+        for k in 1:K
             for l in 1:K
-                for k in 1:K
-                    LW[b, (l - 1) * K + k] = L[k, l]
+                t = ifelse(k == l, 1.0, 0.0)
+                for j in 1:J
+                    t = t + UF[j, k] * UF[j, l] / Dg[b, j]
                 end
+                C[k, l] = t
             end
         end
-        # Per fold, the base every effect's centre has (the intercept and the shared values) as columns orthonormal
-        # under the fold's training weights (Gram-Schmidt; a column with nothing left is zero), each extended to the
-        # held-out rows by the same combination; then per effect its declared slots after them (`GD`). The natural term
-        # and every candidate are then residualized on the effect's base (`RES`, `FT`: the training rows' residual and
-        # the held-out rows' extension). A candidate's column equal to the previous effect's in the same cell, whose
-        # declared columns are equal too (a scalar model value), takes that effect's residual.
-        q0 = 1 + p
-        B0 = zeros(N, 2 * q0)
-        GD = zeros(N, 2 * J * max(declared, 1))
-        RES = zeros(N, 2 * J)
-        FT = zeros(N, 2 * J * P)
-        GB = zeros(N, 2 * J * cap)
-        same = zeros(J)
-        for j in 2:J
-            eq = (cells[j] == cells[j - 1]) & (cells[j] > 0.0)
-            for k in 1:declared
-                for b in 1:N
-                    eq = eq & (F[b, (k - 1) * J + j] == F[b, (k - 1) * J + j - 1])
-                end
+        L = online_cholesky(C)
+        for l in 1:K
+            for k in 1:K
+                LW[b, (l - 1) * K + k] = L[k, l]
             end
-            same[j] = ifelse(eq, 1.0, 0.0)
         end
-        for f in 1:2
-            wt = zeros(N)
+    end
+    # Fit the intercept and shared predictors once per fold. Declared terms come next.
+    # Adjacent effects in the same cell can share a scalar candidate's projections.
+    q0 = 1 + p
+    B0 = zeros(N, 2 * q0)
+    GD = zeros(N, 2 * J * max(declared, 1))
+    RES = zeros(N, 2 * J)
+    same = zeros(J)
+    for j in 2:J
+        eq = (cells[j] == cells[j - 1]) & (cells[j] > 0.0)
+        for k in 1:declared
             for b in 1:N
-                wt[b] = ifelse((fold[b] > 0.0) & (fold[b] != f), w[b], 0.0)
+                eq = eq & (F[b, (k - 1) * J + j] == F[b, (k - 1) * J + j - 1])
             end
-            for i in 1:q0
-                v = zeros(N)
-                for b in 1:N
-                    if i == 1
-                        v[b] = 1.0
-                    else
-                        v[b] = T[b, i - 1]
-                    end
-                end
-                part = few_orthogonalize(v, B0, (f - 1) * q0, i - 1, 1, wt)
-                for b in 1:N
-                    B0[b, (f - 1) * q0 + i] = part[1][b]
+        end
+        same[j] = ifelse(eq, 1.0, 0.0)
+    end
+    for f in 1:2
+        wt = zeros(N)
+        for b in 1:N
+            wt[b] = ifelse((fold[b] > 0.0) & (fold[b] != f), w[b], 0.0)
+        end
+        for i in 1:q0
+            v = zeros(N)
+            for b in 1:N
+                if i == 1
+                    v[b] = 1.0
+                else
+                    v[b] = T[b, i - 1]
                 end
             end
-            for j in 1:J
-                if cells[j] > 0.0
-                    for k in 1:declared
-                        v = zeros(N)
-                        for b in 1:N
-                            v[b] = F[b, (k - 1) * J + j]
-                        end
-                        v = few_project_column(v, B0, (f - 1) * q0, q0, 1, wt)
-                        part = few_orthogonalize(v, GD, ((f - 1) * declared) * J + j - J, k - 1, J, wt)
-                        for b in 1:N
-                            GD[b, ((f - 1) * declared + k - 1) * J + j] = part[1][b]
-                        end
-                    end
+            part = few_orthogonalize(v, B0, (f - 1) * q0, i - 1, 1, wt)
+            for b in 1:N
+                B0[b, (f - 1) * q0 + i] = part[1][b]
+            end
+        end
+        for j in 1:J
+            if cells[j] > 0.0
+                for k in 1:declared
                     v = zeros(N)
                     for b in 1:N
-                        v[b] = Yc[b, j]
+                        v[b] = F[b, (k - 1) * J + j]
                     end
-                    v = few_project_out(few_project_out(v, B0, (f - 1) * q0, q0, 1, wt), GD,
-                                        ((f - 1) * declared) * J + j - J, declared, J, wt)
+                    v = few_project_column(v, B0, (f - 1) * q0, q0, 1, wt)
+                    part = few_orthogonalize(v, GD, ((f - 1) * declared) * J + j - J, k - 1, J, wt)
                     for b in 1:N
-                        RES[b, (f - 1) * J + j] = v[b]
+                        GD[b, ((f - 1) * declared + k - 1) * J + j] = part[1][b]
                     end
-                    for k in 1:P
-                        col = ((f - 1) * P + (k - 1)) * J + j
-                        dup = same[j] > 0.0
-                        if dup
-                            for b in 1:N
-                                dup = dup & (F[b, (declared + k - 1) * J + j] == F[b, (declared + k - 1) * J + j - 1])
-                            end
-                        end
-                        if dup
-                            for b in 1:N
-                                FT[b, col] = FT[b, col - 1]
-                            end
-                        else
-                            v = zeros(N)
-                            for b in 1:N
-                                v[b] = F[b, (declared + k - 1) * J + j]
-                            end
-                            v = few_project_column(v, B0, (f - 1) * q0, q0, 1, wt)
-                            v = few_project_column(v, GD, ((f - 1) * declared) * J + j - J, declared, J, wt)
-                            for b in 1:N
-                                FT[b, col] = v[b]
-                            end
-                        end
-                    end
+                end
+                v = zeros(N)
+                for b in 1:N
+                    v[b] = Yc[b, j]
+                end
+                v = few_project_out(few_project_out(v, B0, (f - 1) * q0, q0, 1, wt), GD,
+                                    ((f - 1) * declared) * J + j - J, declared, J, wt)
+                for b in 1:N
+                    RES[b, (f - 1) * J + j] = v[b]
                 end
             end
         end
-        held = zeros(N, J)
+    end
+    held = zeros(N, J)
+    for b in 1:N
+        for j in 1:J
+            f = Int(fold[b])
+            if f > 0
+                held[b, j] = RES[b, (f - 1) * J + j]
+            end
+        end
+    end
+    ncells = length(counts)
+    # A relative gain on numerical noise can select a different extra
+    # feature on each backend. Stop at a residual of 1e-12 of the
+    # original centre in the same norm (these losses are squared).
+    scale = few_cell_misses(Yc, Dg, LW, UF, cells, fold, w, ncells)
+    current = few_cell_misses(held, Dg, LW, UF, cells, fold, w, ncells)
+    (Dg, LW, B0, GD, same, scale, RES, held, current)
+end
+
+# Residualize one candidate on the fixed base of both folds.
+@traceable function few_pick_column(F, k, B0, GD, same, fold, w, cells, declared)
+    N = size(F, 1)
+    J = length(cells)
+    q0 = div(size(B0, 2), 2)
+    FT = zeros(N, 2 * J)
+    for f in 1:2
+        wt = zeros(N)
         for b in 1:N
-            for j in 1:J
-                f = Int(fold[b])
-                if f > 0
-                    held[b, j] = RES[b, (f - 1) * J + j]
+            wt[b] = ifelse((fold[b] > 0.0) & (fold[b] != f), w[b], 0.0)
+        end
+        for j in 1:J
+            if cells[j] > 0.0
+                col = (f - 1) * J + j
+                dup = same[j] > 0.0
+                if dup
+                    for b in 1:N
+                        dup = dup & (F[b, (k - 1) * J + j] == F[b, (k - 1) * J + j - 1])
+                    end
+                end
+                if dup
+                    for b in 1:N
+                        FT[b, col] = FT[b, col - 1]
+                    end
+                else
+                    v = zeros(N)
+                    for b in 1:N
+                        v[b] = F[b, (k - 1) * J + j]
+                    end
+                    v = few_project_column(v, B0, (f - 1) * q0, q0, 1, wt)
+                    v = few_project_column(v, GD, ((f - 1) * declared) * J + j - J, declared, J, wt)
+                    for b in 1:N
+                        FT[b, col] = v[b]
+                    end
                 end
             end
         end
-        ncells = length(counts)
-        # A relative gain on numerical noise can select a different extra
-        # feature on each backend. Stop at a residual of 1e-12 of the
-        # original centre in the same norm (these losses are squared).
-        scale = few_cell_misses(Yc, Dg, LW, UF, cells, fold, w, ncells)
-        current = few_cell_misses(held, Dg, LW, UF, cells, fold, w, ncells)
-        picked = zeros(ncells, P)
-        count = zeros(ncells)
-        done = zeros(ncells)
+    end
+    FT
+end
+
+# Carry the best loss, global index and residual columns across blocks.
+# Strict improvement after the first qualifying candidate preserves tie order.
+@traceable function few_pick_panel(best, panel, offset, width, base, GB, RES, held, fold, w, cells,
+                                   declared, UF, cap, count, done, picks)
+    limit = copy(best[1])
+    chosen = copy(best[2])
+    winners = copy(best[3])
+    N = length(w)
+    J = length(cells)
+    ncells = length(count)
+    for k in 1:width
+        slot = offset + k
+        used = zeros(ncells)
         for c in 1:ncells
-            done[c] = ifelse((counts[c] >= slots) | (current[c] <= 1e-24 * scale[c]), 1.0, 0.0)
-        end
-        for step in 1:cap
-            # Keep the fixed-size trace, but stop scanning the pool as
-            # soon as the last cell finishes selecting its terms.
-            scan = false
-            for c in 1:ncells
-                scan = scan | (done[c] == 0.0)
+            for i in 1:cap
+                if picks[(c - 1) * cap + i] == slot
+                    used[c] = 1.0
+                end
             end
-            losses = zeros(ncells, P)
-            for k in 1:ifelse(scan, P, 0)
-                trial = copy(held)
+        end
+        FT = few_pick_column(panel, k, base[3], base[4], base[5], fold, w, cells, declared)
+        trial = copy(held)
+        for j in 1:J
+            c = Int(cells[j])
+            if c > 0
+                if (done[c] == 0.0) & (used[c] == 0.0)
+                    for f in 1:2
+                        part = few_candidate_part(FT, GB, RES, fold, w, f, j, Int(count[c]), J, cap)
+                        fp = part[1]
+                        g = part[2]
+                        for b in 1:N
+                            if fold[b] == f
+                                trial[b, j] = held[b, j] - g * fp[b]
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        miss = few_cell_misses(trial, base[1], base[2], UF, cells, fold, w, ncells)
+        for c in 1:ncells
+            if (done[c] == 0.0) & (used[c] == 0.0) & isfinite(miss[c])
+                if (miss[c] < limit[c]) | ((chosen[c] == 0.0) & (miss[c] == limit[c]))
+                    limit[c] = miss[c]
+                    chosen[c] = 1.0 * slot
+                end
+            end
+        end
+        for j in 1:J
+            c = Int(cells[j])
+            if c > 0
+                if chosen[c] == slot
+                    for b in 1:N
+                        winners[b, j] = FT[b, j]
+                        winners[b, J + j] = FT[b, J + j]
+                    end
+                end
+            end
+        end
+    end
+    (limit, chosen, winners)
+end
+
+# Only this loop needs a model-specific operation. The native binding reads
+# a block from its target. A closed kernel calls its model's own query. The
+# dense helper for small pools and reference checks reads the supplied rows.
+function few_pick_definition(name, read)
+    :(function $name(T, F, Yc, S, dl, UF, w, chains, cells, counts, declared, slots, P, X, idx, data)
+        J = length(cells)
+        N = length(w)
+        ncells = length(counts)
+        cap = min(slots, P)
+        picks = zeros(ncells * cap)
+        folds = few_pick_folds(w, chains)
+        fold = folds[1]
+        q = 1 + size(T, 2) + declared
+        if (cap > 0) & (folds[2] > q + 1) & (folds[3] > q + 1)
+            base = few_pick_base(T, F, Yc, S, dl, UF, w, fold, cells, counts, declared)
+            RES = copy(base[7])
+            held = copy(base[8])
+            current = copy(base[9])
+            GB = zeros(N, 2 * J * cap)
+            count = zeros(ncells)
+            # Cells in other levels have no effects in this scan.
+            done = ones(ncells)
+            for j in 1:J
+                c = Int(cells[j])
+                if c > 0
+                    done[c] = 0.0
+                end
+            end
+            for step in 1:cap
+                scan = false
+                for c in 1:ncells
+                    if (count[c] + counts[c] >= slots) | (current[c] <= 1e-24 * base[6][c])
+                        done[c] = 1.0
+                    end
+                    scan = scan | (done[c] == 0.0)
+                end
+                best = (0.99 .* current, zeros(ncells), zeros(N, 2 * J))
+                for block in 1:ifelse(scan, div(P + 7, 8), 0)
+                    offset = (block - 1) * 8
+                    width = min(P - offset, 8)
+                    panel = $read(X, idx, declared + offset, width, data)
+                    best = few_pick_panel(best, panel, offset, width, base, GB, RES, held, fold, w, cells,
+                                          declared, UF, cap, count, done, picks)
+                end
+                chosen = best[2]
+                FT = best[3]
+                for c in 1:ncells
+                    if chosen[c] > 0
+                        picks[(c - 1) * cap + step] = chosen[c]
+                        count[c] = count[c] + 1.0
+                        current[c] = best[1][c]
+                    else
+                        done[c] = 1.0
+                    end
+                end
                 for j in 1:J
                     c = Int(cells[j])
                     if c > 0
-                        if (done[c] == 0.0) & (picked[c, k] == 0.0)
+                        winner = Int(chosen[c])
+                        if winner > 0
+                            n = Int(count[c]) - 1
                             for f in 1:2
-                                part = few_candidate_part(FT, GB, RES, fold, w, f, k, j, Int(count[c]), J, P, cap)
+                                part = few_candidate_part(FT, GB, RES, fold, w, f, j, n, J, cap)
                                 fp = part[1]
                                 g = part[2]
+                                sn = ifelse(part[3], 1.0 / sqrt(max(part[4], 1e-300)), 0.0)
+                                gcol = ((f - 1) * cap + n) * J + j
+                                rcol = (f - 1) * J + j
                                 for b in 1:N
+                                    GB[b, gcol] = fp[b] * sn
+                                    RES[b, rcol] = RES[b, rcol] - g * fp[b]
                                     if fold[b] == f
-                                        trial[b, j] = held[b, j] - g * fp[b]
+                                        held[b, j] = RES[b, rcol]
                                     end
                                 end
                             end
                         end
                     end
                 end
-                miss = few_cell_misses(trial, Dg, LW, UF, cells, fold, w, ncells)
-                for c in 1:ncells
-                    losses[c, k] = miss[c]
-                end
             end
-            # Choose once per cell, then update all its effects in one
-            # pass. A cell cannot spend slots declared by another cell.
-            chosen = zeros(ncells)
-            for c in 1:ncells
-                if (done[c] == 0.0) & (current[c] > 0.0)
-                    best = 0
-                    threshold = 0.99 * current[c]
-                    for k in 1:P
-                        if (picked[c, k] == 0.0) & isfinite(losses[c, k])
-                            if (losses[c, k] < threshold) | ((best == 0) & (losses[c, k] == threshold))
-                                threshold = losses[c, k]
-                                best = k
-                            end
-                        end
-                    end
-                    if best > 0
-                        chosen[c] = 1.0 * best
-                        picks[(c - 1) * cap + step] = 1.0 * best
-                        picked[c, best] = 1.0
-                        count[c] = count[c] + 1.0
-                        current[c] = threshold
-                        done[c] = ifelse((count[c] + counts[c] >= slots) | (threshold <= 1e-24 * scale[c]), 1.0, 0.0)
-                    else
-                        done[c] = 1.0
-                    end
-                end
-            end
-            for j in 1:J
-                c = Int(cells[j])
-                if c > 0
-                    best = Int(chosen[c])
-                    if best > 0
-                        n = Int(count[c]) - 1
-                        for f in 1:2
-                            part = few_candidate_part(FT, GB, RES, fold, w, f, best, j, n, J, P, cap)
-                            fp = part[1]
-                            g = part[2]
-                            sn = ifelse(part[3], 1.0 / sqrt(max(part[4], 1e-300)), 0.0)
-                            gcol = ((f - 1) * cap + n) * J + j
-                            rcol = (f - 1) * J + j
-                            for b in 1:N
-                                GB[b, gcol] = fp[b] * sn
-                                RES[b, rcol] = RES[b, rcol] - g * fp[b]
-                                if fold[b] == f
-                                    held[b, j] = RES[b, rcol]
-                                end
-                            end
-                        end
-                        act[j, declared + best] = 1.0
-                    end
+        end
+        picks
+    end)
+end
+
+@traceable function few_dense_panel(F, cells, offset, width, data)
+    J = length(cells)
+    out = zeros(size(F, 1), J * 8)
+    for i in 1:(J * width)
+        for b in 1:size(F, 1)
+            out[b, i] = F[b, J * offset + i]
+        end
+    end
+    out
+end
+@eval @traceable $(few_pick_definition(:few_pick_stored, :few_dense_panel))
+
+# Each effect reads its own cell's declared terms and winners, in model order.
+@traceable function few_active_slots(cells, counts, declared, W, picks, cap)
+    J = length(cells)
+    act = zeros(J, W)
+    for j in 1:J
+        c = Int(cells[j])
+        used = declared
+        if c > 0
+            used = Int(counts[c])
+            for i in 1:cap
+                k = Int(picks[(c - 1) * cap + i])
+                if k > 0
+                    act[j, declared + k] = 1.0
                 end
             end
         end
+        for k in 1:used
+            act[j, k] = 1.0
+        end
     end
-    (act, picks)
+    act
+end
+
+@traceable function few_centre_pick(T, F, Yc, S, dl, UF, w, chains, cells, counts, declared, slots)
+    W = div(size(F, 2), max(length(cells), 1))
+    P = W - declared
+    picks = few_pick_stored(T, F, Yc, S, dl, UF, w, chains, cells, counts, declared, slots, P, F, cells, 0)
+    (few_active_slots(cells, counts, declared, W, picks, min(slots, P)), picks)
 end
 
 # The feature columns each effect's centre reads (`act[j, k] > 0`), in slot order, gathered into `width` slots (zero
@@ -1615,6 +1701,19 @@ end
     r = few_whiten(q, cm, cL, shared)
 end
 
+@kernel few_inverse_compact(x, dl, UF, e, B, DF, cm, cL, effects, shared, form, data, prior, features) = begin
+    theta = online_theta(x, shared)
+    pr = prior(x, data)
+    mu = pr[1]
+    ls = pr[2]
+    sf = few_scales(ls, form)
+    F = features(x, DF, data)
+    ef = few_feature_location(e, DF, F)
+    parts = few_parts(sf[1], theta, dl, UF, ef, B)
+    q = few_from_model(x, mu, sf[2], form, parts[8], parts[2], parts[4], parts[5], effects)
+    r = few_whiten(q, cm, cL, shared)
+end
+
 # The chart fitted on the rows `X` (model points), `GX` (the model's gradients) with weights `w`:
 # the effects' part by `few_effects_fit` with the range finder's random matrix `omega`, as many directions as the old
 # chart `oUF` has, then the shared values' Gaussian from their gradients in that chart.
@@ -1763,18 +1862,19 @@ FewChart(dl, UF, e, B, m, Lp) = FewChart(dl, UF, e, B, m, Lp, zeros(length(e), 0
 
 # The frame and the refit are also used independently by native entries.
 # In L levels, each level has its own block of `directions` columns in UF.
-function few_method_inputs(@nospecialize(t::Target), directions, bindings = online_bindings(t))
+function few_method_inputs(@nospecialize(t::Target), directions, bindings = online_bindings(t); slots = 8)
     J, p, d = length(t.effects), length(t.shared), dimension(t)
     L = PreWarmupHMC.centre_level_count(t)
     K = L * Int(directions)
-    nf = PreWarmupHMC.centre_width(t)
-    b = bindings
+    nf = PreWarmupHMC.control_width(t, slots)
+    compact = PreWarmupHMC.compact_centres(t)
+    b = compact ? few_stream_bindings(bindings, PreWarmupHMC.centre_width(t)) : bindings
     # Empty feature operations are already closed kernels, so existing
     # no-feature methods still emit with their original model bindings.
-    nf == 0 && (b = merge(b, few_feature_kernels(t, (;), true)))
+    !compact && nf == 0 && (b = merge(b, few_feature_kernels(t, (;), true)))
     effects, shared, form = collect(Int, t.effects), collect(Int, t.shared), collect(Float64, t.form)
     candidates = !isempty(PreWarmupHMC.centre_candidate_names(t))
-    (; J, p, d, K, L, nf, b, effects, shared, form, candidates, levels = L == 1 ? nothing : t.centres.levels)
+    (; J, p, d, K, L, nf, b, effects, shared, form, candidates, compact, levels = L == 1 ? (1:J,) : t.centres.levels)
 end
 
 function few_method_chart(q)
@@ -1786,8 +1886,8 @@ end
 
 function few_frame_method(q, data, chart = few_method_chart(q))
     (; J, p, d, K, L, nf, b, effects, shared, form) = q
-    kernel = L == 1 ? few_frame_point : few_level_kernels(L).frame
-    hints = L == 1 ? few_frame_hints(J, K, p, d, nf) : few_level_frame_hints(L, J, K, p, d, nf)
+    kernel = L == 1 && !q.compact ? few_frame_point : few_level_kernels(L, q.compact).frame
+    hints = L == 1 && !q.compact ? few_frame_hints(J, K, p, d, nf) : few_level_frame_hints(L, J, K, p, d, nf)
     compile_state_transition(kernel, online_evaluate!,
         (; r = zeros(d), chart..., effects, shared, form, data);
         bindings = (; prior = b.prior, density = b.density, pullback = b.pullback,
@@ -1803,20 +1903,24 @@ function few_refit_method(@nospecialize(t::Target), q, N, data, slots)
              feature_rows = b.feature_rows, feature_pullback_rows = b.feature_pullback_rows)
     inputs = (; X = zeros(N, d), GX = zeros(N, d), w = ones(N))
     candidates && (inputs = merge(inputs, (; chains = zeros(N))))
-    if L == 1
+    L == 1 && (inputs = merge(inputs, (; omega = zeros(J, min(K + 8, J)))))
+    if L == 1 && !q.compact
         kernel = candidates ? few_refit_candidates_point : few_refit_point
         hints = few_refit_hints(N, J, K, p, d, nf)
-        inputs = merge(inputs, (; omega = zeros(J, min(K + 8, J))))
     else
         # Each level reads its effects from chart_levels and draws its own random matrix.
-        kernels = few_level_kernels(L)
+        kernels = few_level_kernels(L, q.compact)
         kernel = candidates ? kernels.refit_candidates : kernels.refit
-        hints = few_level_refit_hints(L, N, J, K, p, d, nf, q.levels)
-        rows = merge(rows, (; chart_levels = b.chart_levels))
+        hints = few_level_refit_hints(L, N, J, K, p, d, nf, q.levels, q.compact)
+        L > 1 && (rows = merge(rows, (; chart_levels = b.chart_levels)))
+        if q.compact
+            rows = merge(rows, (; candidate_fit = b.candidate_fit))
+            inputs = merge(inputs, (; pool_width = PreWarmupHMC.centre_width(t)))
+        end
     end
     inputs = merge(inputs, (; oUF = zeros(J, K)))
     if candidates
-        hints = few_candidate_hints(t, hints, J, slots, L == 1 ? 0 : L)
+        hints = few_candidate_hints(t, hints, J, slots, L == 1 && !q.compact ? 0 : L)
         inputs = merge(inputs, (; declared = PreWarmupHMC.centre_declared(t), slots = Int(slots),
                                   readable = PreWarmupHMC.centre_read(t, Int(slots))))
         rows = merge(rows, (; candidate_cells = b.candidate_cells))
@@ -1829,11 +1933,11 @@ end
 function few_methods(@nospecialize(t::Target); directions::Integer = 8, rows::Integer = 64,
                      data::NamedTuple = NamedTuple(), prepare::Bool = true, bindings = online_bindings(t),
                      slots::Integer = 8)
-    q = few_method_inputs(t, directions, bindings)
+    q = few_method_inputs(t, directions, bindings; slots)
     (; J, p, d, K, nf, b, effects, shared, form) = q
     chart = few_method_chart(q)
     frame = few_frame_method(q, data, chart)
-    inverse = compile_state_transition(few_inverse_point, online_evaluate!,
+    inverse = compile_state_transition(q.compact ? few_inverse_compact : few_inverse_point, online_evaluate!,
         (; x = zeros(d), chart..., effects, shared, form, data);
         bindings = (; prior = b.prior, features = b.features), hints = few_inverse_hints(J, K, p, d, nf), outputs = (:r, :q))
     N = Int(rows)

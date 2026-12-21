@@ -1,6 +1,6 @@
 """
     Target(built, plan; cells, noise_log_scale = nothing, backend = AutoEnzyme(; mode = Enzyme.Reverse),
-           progress = nothing)
+           prepare = false, progress = nothing)
 
 How the method sees a model: a bound and built ReactiveKernelsPPL model (`plan`, `built = build_kernel(plan)`)
 together with its cells.
@@ -75,11 +75,15 @@ It stops when no candidate reduces that error by at least 1% or the cell has use
 has one such scale as a parameter (`noise_log_scale = :sigma_ls` with `sigma_ls = log(sigma)` in the model). The
 stand-ins are then held in units of that scale. It, too, may depend on the shared parameters only.
 
-Compiling the model's gradient can take minutes for a large model. `progress` takes a Treebars node, on which every
+By default construction validates the layout and queries, leaving derivative preparation to the first
+density or pullback call. A chart run checks memory first and prepares on the coordinating task.
+Use `prepare = true` to compile at construction, for example to check the model or collect compiler diagnostics.
+For a large model this can take minutes. Pass a live Treebars node as `progress` at eager construction or at
+sampling. On that node every
 preparation shows its phases with their elapsed times: ReactiveKernelsPPL's "prepare the density program" and "prepare
 its gradient", with the native compile under the second, and "prepare the query program" and "prepare its derivative"
 for the cells' prior values (and, before the gradient, their centre features). The default `nothing` records nothing
-and prepares the same target. The copies that `replicate` makes record nothing.
+and prepares the same target. Replicas record nothing.
 
 The fields: `names` (the unconstrained coordinates, in the model's packed order), `effects` and `shared` (their
 positions), `form` (per effect, the cell's `target`), `coupled` (per effect, whether its cell is coupled), and three
@@ -172,6 +176,7 @@ function centre_picks end
 # `n` targets of the same model that `n` tasks may use at the same time, the first being `t` itself. Call it from one
 # task: a replicate is prepared, and its gradient compiled, here and not in the tasks.
 function replicates(@nospecialize(t::Target), n::Integer)
+    prepare_target!(t)
     n <= 1 && return Target[t]
     t.replicate === nothing && return Target[t for _ in 1:n]
     while length(t.replicas) < n - 1
@@ -279,10 +284,31 @@ const Endpoint = Union{Float64,Int}
 # each call crosses one function barrier before the compiled kernel or AD pullback runs.
 _sampler_density!(sampler, g, x) = Float64(ReactiveKernelsPPL.sampler_value_and_gradient!(sampler, g, x)[1])
 
-struct PreparedSamplerDensity <: Function
-    sampler::Any
+# One preparation per target, shared by its density and both pullbacks. These objects
+# already require a separate workspace per task. Release the builder after success.
+mutable struct TargetPreparation
+    build::Union{Nothing,Function}
 end
-(d::PreparedSamplerDensity)(g, x)::Float64 = _sampler_density!(d.sampler, g, x)
+function ensure_prepared!(state::TargetPreparation, progress = nothing)
+    build = state.build
+    if build !== nothing
+        build(progress)
+        state.build = nothing
+    end
+    nothing
+end
+mutable struct PreparedSamplerDensity <: Function
+    sampler::Any
+    state::TargetPreparation
+end
+function (d::PreparedSamplerDensity)(g, x)::Float64
+    ensure_prepared!(d.state)
+    _sampler_density!(d.sampler, g, x)
+end
+function prepare_target!(@nospecialize(t::Target), progress = nothing)
+    t.density isa PreparedSamplerDensity && ensure_prepared!(t.density.state, progress)
+    t
+end
 
 struct ConstantPrior <: Function
     blocks::Vector{UnitRange{Int}}
@@ -471,7 +497,8 @@ function _query_seeds(exemplar, blocks, locations, log_scales, noise, single::Bo
     single ? only(acc) : Tuple(acc)
 end
 
-struct PreparedQueryPullback <: Function
+mutable struct PreparedQueryPullback <: Function
+    state::TargetPreparation
     prepared::Any
     exemplar::Any
     single::Bool
@@ -481,6 +508,7 @@ struct PreparedQueryPullback <: Function
     noise::Union{Nothing,Int}
 end
 function (p::PreparedQueryPullback)(out, x, cmu, cls, clambda)
+    ensure_prepared!(p.state)
     seed = _query_seeds(p.exemplar, p.blocks, p.locations, p.log_scales, p.noise, p.single, cmu, cls, clambda)
     _apply_query_pullback!(out, p.prepared, seed, x)
 end
@@ -775,7 +803,8 @@ function _centre_seeds!(buffers, blocks, slots, single::Bool, c, vals)
     single ? _centre_seed(only(buffers)) : map(_centre_seed, buffers)
 end
 
-struct PreparedCentrePullback <: Function
+mutable struct PreparedCentrePullback <: Function
+    state::TargetPreparation
     prepared::Any
     exemplar::Any
     buffers::Any
@@ -783,6 +812,7 @@ struct PreparedCentrePullback <: Function
     logs::Bool
 end
 function (p::PreparedCentrePullback)(out, x, c)
+    ensure_prepared!(p.state)
     v = p.values!
     Base.invokelatest(_centre_pullback!, out, x, c, v.blocks, v.slots, p.prepared, p.buffers,
                       p.logs ? v.query : nothing, p.exemplar, Val(v.single))
@@ -801,22 +831,34 @@ function _centre_pullback!(out, x, c, blocks, slots, prepared, buffers, query, e
     nothing
 end
 
-function target_centres(built, plan, cells, site_blocks, effects, backend, progress = nothing)
-    (; layout, blocks, slots, wanted, u0, query, exemplar) = centre_layout(built, plan, cells, site_blocks, effects)
+function target_centres(plan, state)
+    (; layout, blocks, slots, wanted, u0, query, exemplar) = plan
     layout.width == 0 && return nothing
     single = length(wanted) == 1
     buffered = Base.invokelatest(ReactiveKernels.prepare_nonallocating, query, u0)
     values! = PreparedCentreValues(buffered, single, blocks, slots)
     buffers = map(_centre_buffer, exemplar)
-    seed = single ? _centre_seed(only(buffers)) : map(_centre_seed, buffers)
-    # Differentiate the same buffered query. Preparing the selection again
-    # from the plan would build a second, allocating kernel.
-    pb = Base.invokelatest(ReactiveKernels.prepare_ad_pullback, buffered, backend, seed, u0;
-                           active = :unconstrained, progress)
-    pullback! = PreparedCentrePullback(pb, exemplar, buffers, values!, any(sl -> any(last, sl), slots))
+    pullback! = PreparedCentrePullback(state, nothing, exemplar, buffers, values!, any(sl -> any(last, sl), slots))
     # Keep the number of cells and candidate names out of the native Target type.
     (; layout..., candidates = collect(Symbol, layout.candidates), sites = collect(Symbol, layout.sites),
-       levels = centre_level_positions(layout.levels, blocks), values!, pullback!)
+       levels = centre_level_positions(layout.levels, blocks), wanted, values!, pullback!)
+end
+
+function prepare_centres!(p::PreparedCentrePullback, u0, backend, progress)
+    buffered = p.values!.query
+    seed = p.values!.single ? _centre_seed(only(p.buffers)) : map(_centre_seed, p.buffers)
+    p.prepared = Base.invokelatest(ReactiveKernels.prepare_ad_pullback, buffered, backend, seed, u0;
+                                  active = :unconstrained, progress)
+end
+
+# Ordered source names, transforms and assignments matter even at identical width.
+function centre_identity(@nospecialize(t::Target))
+    c = t.centres
+    c === nothing && return nothing
+    (; sites = centre_sites(t), names = centre_candidate_names(t), declared = centre_declared(t),
+       counts = centre_counts(t), cells = centre_cells(t), levels = get(c, :levels, nothing),
+       sources = get(c, :wanted, nothing),
+       mapping = hasproperty(c, :wanted) ? (c.values!.blocks, c.values!.slots) : nothing)
 end
 
 function _check_prior_reads(query, u0, effects, names)
@@ -831,7 +873,7 @@ function _check_prior_reads(query, u0, effects, names)
 end
 
 function Target(built, plan; cells::Union{Nothing,NamedTuple}, noise_log_scale::Union{Nothing,Symbol} = nothing,
-                backend = AutoEnzyme(; mode = Enzyme.Reverse), progress = nothing)
+                backend = AutoEnzyme(; mode = Enzyme.Reverse), prepare::Bool = false, progress = nothing)
     cells = something(cells, (;))
     R = ReactiveKernelsPPL
     layout = built.layout
@@ -907,32 +949,36 @@ function Target(built, plan; cells::Union{Nothing,NamedTuple}, noise_log_scale::
         _check_prior_reads(query, u0, effects, names)
     end
 
-    centres = target_centres(built, plan, cells, blocks, effects, backend, progress)
-
-    replicate = () -> Target(built, plan; cells, noise_log_scale, backend)
-    sampler = R.prepare_sampler(built, plan, u0; backend, warm = true, progress)    # the gradient is compiled here
-    density = PreparedSamplerDensity(sampler)
-
-    if isempty(wanted)                      # every location and log scale is a constant
+    state = TargetPreparation(nothing)
+    centres = target_centres(centre_layout(built, plan, cells, blocks, effects), state)
+    replicate = () -> Target(built, plan; cells, noise_log_scale, backend, prepare = true)
+    density = PreparedSamplerDensity(nothing, state)
+    if isempty(wanted)
         prior = ConstantPrior(blocks, locations, log_scales)
         pullback = ZeroPullback()
-        return Target(names, effects, form, density, prior, pullback; replicate, coupled, centres)
+    else
+        prior = PreparedQueryPrior(query, single, blocks, locations, log_scales, noise)
+        pullback = PreparedQueryPullback(state, nothing, exemplar, single, blocks, locations, log_scales, noise)
     end
-
-    prior = PreparedQueryPrior(query, single, blocks, locations, log_scales, noise)
-    prepared = R.prepare_query_ad(R.prepare_ad_pullback, built, plan, selection, backend,
-                                  _query_seeds(exemplar, blocks, locations, log_scales, noise, single, zeros(J), zeros(J), 0.0), u0;
-                                  progress)
-    pullback = PreparedQueryPullback(prepared, exemplar, single, blocks, locations, log_scales, noise)
-
     t = Target(names, effects, form, density, prior, pullback; replicate, coupled, centres)
-    # The lanes change the effects' coordinates but not the shared parameters', and they read the prior's location
-    # and log scale at a point of either kind. That is only right if neither reads an effect.
-    probe = zeros(d)
-    t.pullback(probe, u0, ones(J), ones(J), 1.0)
-    reads = [names[i] for i in effects if probe[i] != 0]
-    isempty(reads) || throw(ArgumentError(
-        "a cell's location or log scale, or the noise scale, reads an effect ($(join(first(reads, 3), ", "))); " *
-        "effects whose prior depends on other effects are not supported"))
+    state.build = function (node)
+        centres === nothing || prepare_centres!(centres.pullback!, u0, backend, node)
+        density.sampler = R.prepare_sampler(built, plan, u0; backend, warm = true, progress = node)
+        if !isempty(wanted)
+            seed = _query_seeds(exemplar, blocks, locations, log_scales, noise, single, zeros(J), zeros(J), 0.0)
+            prepared = R.prepare_query_ad(R.prepare_ad_pullback, built, plan, selection, backend, seed, u0;
+                                          progress = node)
+            # Check opaque prior reads before making the prepared target available.
+            probe = zeros(d)
+            _apply_query_pullback!(probe, prepared,
+                _query_seeds(exemplar, blocks, locations, log_scales, noise, single, ones(J), ones(J), 1.0), u0)
+            reads = [names[i] for i in effects if probe[i] != 0]
+            isempty(reads) || throw(ArgumentError(
+                "a cell's location or log scale, or the noise scale, reads an effect ($(join(first(reads, 3), ", "))); " *
+                "effects whose prior depends on other effects are not supported"))
+            pullback.prepared = prepared
+        end
+    end
+    prepare && prepare_target!(t, progress)
     t
 end

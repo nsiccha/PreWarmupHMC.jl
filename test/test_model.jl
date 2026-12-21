@@ -296,7 +296,8 @@ if Base.find_package("Treebars") !== nothing
         cells = (x = (location = :m, log_scale = :x_ls, target = 1.0),)
         plain = Target(built, plan; cells)
         root = Treebars.initialize_progress!(:state; description = "host")
-        shown = Target(built, plan; cells, progress = root)
+        shown = Target(built, plan; cells, prepare = true, progress = root)
+        @test plain.density.sampler === nothing && shown.density.sampler !== nothing
         rows = split(Treebars.render_text(root), '\n')
         row(label) = findfirst(contains(label), rows)
         depth(label) = first(findfirst(r"[·▶✓↺✗⊘]", rows[row(label)]))

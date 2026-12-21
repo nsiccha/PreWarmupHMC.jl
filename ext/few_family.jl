@@ -527,9 +527,10 @@ end
 
 # One map (`kind`) of the few chart with K directions compiled for `N` points.
 function few_map_method(@nospecialize(t::Target), bindings, kind::Symbol, N::Int, K::Int,
-                        data::NamedTuple = NamedTuple())
+                        data::NamedTuple = NamedTuple(); nf = PreWarmupHMC.control_width(t, 8))
     J, p, d = length(t.effects), length(t.shared), dimension(t)
-    nf = PreWarmupHMC.centre_width(t)
+    compact = PreWarmupHMC.compact_centres(t)
+    compact && (bindings = few_stream_bindings(bindings, PreWarmupHMC.centre_width(t)))
     effects, shared, form = collect(Int, t.effects), collect(Int, t.shared), collect(Float64, t.form)
     chart = few_method_chart((; J, K, p, nf))
     M, NJ, Np, v = zeros(N, d), zeros(N, J), zeros(N, p), zeros(N)
@@ -543,9 +544,9 @@ function few_map_method(@nospecialize(t::Target), bindings, kind::Symbol, N::Int
     make(kernel, inputs, b, hints) = compile_state_transition(kernel, online_evaluate!, inputs; bindings = b, hints,
                                                               outputs = MAPS_OUTPUTS[kind])
     L = PreWarmupHMC.centre_level_count(t)
-    if L > 1
+    if L > 1 || compact
         # the same inputs, bindings and exemplars, with the kernels of L passes (few_levels.jl)
-        kernels = few_level_kernels(L)
+        kernels = few_level_kernels(L, compact)
         level(inputs, b, hints) = make(getproperty(kernels, kind), inputs, b,
                                        few_level_map_hints(L, kind, hints, N, d, J, nf))
         return kind === :model_rows ? level((; RR = M, GR = M, FR = v, chart..., effects, shared, form, data),
@@ -579,7 +580,7 @@ end
 # Each of L levels has Kb columns in UF. Each effect uses only its own level's block.
 # Fit at twice the intercept, feature and direction count, regularizing the shared slopes
 # until there are also two rows per predictor.
-# F stores the pool in the control. Fr counts the slots a single cell can use.
+# F is the stored width including any slot IDs. Fr counts the terms a single cell can use.
 @traceable few_training_rows(J, directions, Fr) = 2 * (1 + Fr + min(directions, J))
 @traceable function few_chart_level_sizes(J, p, directions, F, Fr, L)
     Kb = min(directions, J)
@@ -638,7 +639,11 @@ function PreWarmupHMC.centre_picks(t::Target, control::AbstractVector)
     declared = PreWarmupHMC.centre_declared(t)
     cells = PreWarmupHMC.centre_cells(t)
     sites = PreWarmupHMC.centre_sites(t)
-    length(control) == few_control_length(J, few_directions_of(control, J, p), p, PreWarmupHMC.centre_width(t)) ||
+    compact = PreWarmupHMC.compact_centres(t)
+    nf = few_width_of(control, J, p)
+    width = PreWarmupHMC.centre_width(t)
+    ok = compact ? iseven(nf) && 2declared <= nf <= 2width : nf == width
+    ok && length(control) == few_control_length(J, few_directions_of(control, J, p), p, nf) ||
         throw(ArgumentError("the control does not hold a few-directions chart of this target's feature layout"))
     DF = few_control_unpack(control, J, few_directions_of(control, J, p), p)[7]
     picked = [BitSet() for _ in sites]
@@ -647,8 +652,17 @@ function PreWarmupHMC.centre_picks(t::Target, control::AbstractVector)
         c = Int(cells[j])
         c == 0 && continue
         push!(offered, c)
-        for k in eachindex(names)
-            iszero(DF[j, declared + k]) || push!(picked[c], k)
+        if compact
+            h = div(nf, 2)
+            for k in 1:h
+                v = DF[j, h + k]
+                isinteger(v) && 0 <= v <= width || throw(ArgumentError("invalid centre slot in chart control"))
+                v > declared && !iszero(DF[j, k]) && push!(picked[c], Int(v) - declared)
+            end
+        else
+            for k in eachindex(names)
+                iszero(DF[j, declared + k]) || push!(picked[c], k)
+            end
         end
     end
     (; (sites[c] => Tuple(names[k] for k in picked[c]) for c in offered)...)
@@ -660,6 +674,7 @@ struct FewFrameState
     p::Int
     d::Int
     Kb::Int
+    slots::Int
     K::Int
     prepared::Base.RefValue{Any}
     guard::ReentrantLock
@@ -669,7 +684,7 @@ function _few_frame_prepared(s::FewFrameState)
     lock(s.guard) do
         p = s.prepared[]
         if p === nothing
-            p = prepare_with_data(few_frame_method(few_method_inputs(s.target, s.Kb), (;)))
+            p = prepare_with_data(few_frame_method(few_method_inputs(s.target, s.Kb; slots = s.slots), (;)))
             s.prepared[] = p
         end
         p
@@ -689,7 +704,7 @@ end
 function online_frame_function(@nospecialize(t::Target), family::FewChartFamily)
     J, p, d, Kb = length(t.effects), length(t.shared), dimension(t), few_family_directions(t, family)
     K = few_family_width(t, family)
-    NativeFrameFunction(FewFrameState(t, J, p, d, Kb, K, Ref{Any}(nothing), ReentrantLock()))
+    NativeFrameFunction(FewFrameState(t, J, p, d, Kb, family.centre_slots, K, Ref{Any}(nothing), ReentrantLock()))
 end
 
 struct FewChartMaps
@@ -708,7 +723,7 @@ end
 function _few_map_prepared(maps::FewChartMaps, kind::Symbol, N::Int)
     lock(maps.guard) do
         get!(maps.prepared, (kind, N)) do
-            prepare_with_data(few_map_method(maps.target, maps.bindings, kind, N, maps.K, maps.data))
+            prepare_with_data(few_map_method(maps.target, maps.bindings, kind, N, maps.K, maps.data; nf = maps.nf))
         end
     end
 end
@@ -727,8 +742,9 @@ function _native_frame_rows(maps::FewChartMaps, X, GX, LP, fc)
              MAPS_OUTPUTS.frame_rows)
 end
 function _native_sits(maps::FewChartMaps, X, fc)
-    valid = maps.L == 1 ? few_control_valid_features(fc.control, maps.J, maps.p, maps.nf) :
-                          few_control_valid_levels(fc.control, maps.J, maps.p, maps.nf, maps.L)
+    valid = PreWarmupHMC.compact_centres(maps.target) ?
+        few_stream_valid(fc.control, maps.J, maps.p, maps.nf, maps.L, PreWarmupHMC.centre_width(maps.target)) :
+        few_control_valid_levels(fc.control, maps.J, maps.p, maps.nf, maps.L)
     valid && outputs_of(transition!(_few_map_prepared(maps, :sits, size(X, 1)); X, _few_map_chart(maps, fc)...),
                         MAPS_OUTPUTS.sits)
 end
@@ -741,7 +757,7 @@ function online_chart_maps(@nospecialize(t::Target), family::FewChartFamily; dat
                            bindings = online_bindings(t))
     J, p = length(t.effects), length(t.shared)
     K, L = few_family_width(t, family), family.levels
-    nf = PreWarmupHMC.centre_width(t)
+    nf = PreWarmupHMC.control_width(t, family.centre_slots)
     maps = FewChartMaps(t, bindings, J, p, K, L, nf, data, Dict{Tuple{Symbol,Int},Any}(), ReentrantLock())
     (; model_rows = NativeModelRows(maps),
        frame_rows = NativeFrameRows(maps),
@@ -785,7 +801,7 @@ end
 function online_chart_refit(@nospecialize(t::Target), family::FewChartFamily; rows::Integer, settings::OnlineSettings,
                             data::NamedTuple, tasks::Integer = 1)
     tasks >= 1 || throw(ArgumentError("tasks must be at least 1, got $tasks"))
-    q = few_method_inputs(t, few_family_directions(t, family))
+    q = few_method_inputs(t, few_family_directions(t, family); slots = family.centre_slots)
     L = q.L
     omega = L == 1 ? few_omega(q.J, min(q.K + 8, q.J)) : nothing
     NativeRefit(FewChartRefit(t, family.centre_slots, q, Int(rows), data, L, omega,
@@ -801,7 +817,9 @@ function online_closed_chart_bindings(@nospecialize(t::Target), family::FewChart
                                       settings::OnlineSettings, data::NamedTuple = NamedTuple())
     J, Kb = length(t.effects), few_family_directions(t, family)
     K, L = few_family_width(t, family), family.levels
-    nf = PreWarmupHMC.centre_width(t)
+    nf = PreWarmupHMC.control_width(t, family.centre_slots)
+    compact = PreWarmupHMC.compact_centres(t)
+    compact && (model = few_closed_stream(model, PreWarmupHMC.centre_width(t)))
     record = few_record_for_width(nf)
     effects, shared, form = collect(Int, t.effects), collect(Int, t.shared), collect(Float64, t.form)
     native = online_bindings(t)
@@ -811,10 +829,14 @@ function online_closed_chart_bindings(@nospecialize(t::Target), family::FewChart
     row_bindings = (; prior_rows = model.prior_rows, pullback_rows = model.pullback_rows,
                      feature_rows = model.feature_rows, feature_pullback_rows = model.feature_pullback_rows)
     prior_binding = (; prior_rows = model.prior_rows, feature_rows = model.feature_rows)
-    method(kind) = few_map_method(t, native, kind, Int(rows), K, data)
+    method(kind) = few_map_method(t, native, kind, Int(rows), K, data; nf)
     n = min(K + 8, J)
     refit_bindings = L == 1 ? row_bindings : merge(row_bindings, (; chart_levels = model.chart_levels))
     lets = L == 1 ? (:omega => :(few_omega(length(fc.effects), $n)),) : ()
+    if compact
+        refit_bindings = merge(refit_bindings, (; candidate_fit = model.candidate_fit))
+        lets = (lets..., :pool_width => PreWarmupHMC.centre_width(t))
+    end
     if methods.candidates
         refit_bindings = merge(refit_bindings, (; candidate_cells = model.candidate_cells))
         lets = (lets..., :declared => PreWarmupHMC.centre_declared(t), :slots => Int(family.centre_slots),
@@ -836,8 +858,9 @@ function online_closed_chart_bindings(@nospecialize(t::Target), family::FewChart
        frame_rows = chart_closed(method(:frame_rows), row_bindings, (:X, :GX, :LP), MAPS_OUTPUTS.frame_rows;
                                  record),
        sits = chart_closed(method(:sits), prior_binding, (:X,), MAPS_OUTPUTS.sits; record,
-                           valid = L == 1 ?
-                               :(few_control_valid_features(fc.control, length(fc.effects), length(fc.shared), $nf)) :
+                           valid = compact ?
+                               :(few_stream_valid(fc.control, length(fc.effects), length(fc.shared), $nf, $L,
+                                                 $(PreWarmupHMC.centre_width(t)))) :
                                :(few_control_valid_levels(fc.control, length(fc.effects), length(fc.shared), $nf, $L))),
        model_points = chart_closed(method(:model_points), prior_binding, (:RR,), MAPS_OUTPUTS.model_points;
                                    record),

@@ -166,3 +166,54 @@ end
         @test ext.few_frame(methods, c, r).x ≈ X[1, :] atol = 1e-10
     end
 end
+
+@testset "planning a wide automatic pool without evaluating a point" begin
+    P = PreWarmupHMC
+    C, J, d = 16, 405, 838
+    budget = 8 * 2^30
+    never(args...) = error("sizing must not evaluate the target")
+    function layout(width)
+        centres = (; width, declared = 0, maximum = width, levels = [1:200, 201:J],
+                    sites = (:a, :b), candidates = [Symbol(:v, i) for i in 1:width])
+        Target(string.(1:d), collect(1:J), zeros(J), never, never, never; coupled = trues(J), centres)
+    end
+    opts = (; chains = C, groups = true, memory_limit_bytes = budget)
+    plans = [P.chart_memory(layout(W); opts...) for W in (32, 292, 552)]
+    a, m, b = plans
+    @test a.control_length == m.control_length == b.control_length
+    @test a.bytes_per_row == m.bytes_per_row == b.bytes_per_row
+    @test m.fixed_bytes - a.fixed_bytes == b.fixed_bytes - m.fixed_bytes > 0
+    @test m.fits && m.rows == m.feasible_rows >= m.minimum_rows == 194
+    @test (m.candidate_count, m.active_width, m.levels) == (292, 8, 2)
+    @test m.estimated_bytes <= budget < m.estimated_bytes + m.bytes_per_row
+    @test m.minimum_bytes == m.fixed_bytes + m.minimum_rows * m.bytes_per_row
+    t = layout(292)
+    # No manual sizing call or opt-in flag is required.
+    try
+        E = P.online_entries(t; chains = C, groups = true)
+        @test E.memory.fits && E.memory.control_length == m.control_length
+        @test isempty(getfield(E, :built))
+    catch err
+        # A small CI runner may have less than the mandatory storage.
+        @test err isa ArgumentError
+        @test occursin("needs $(m.minimum_bytes) bytes", sprint(showerror, err))
+    end
+    sized = P.online_entries(t; opts...)
+    @test sized.rows == m.rows
+    @test length(sized.inputs.default_control) == m.control_length
+    @test P.chart_memory(t; opts..., rows = 16000).alternative == (; rows = m.rows, estimated_bytes = m.estimated_bytes)
+    @test_throws ArgumentError P.online_entries(t; opts..., rows = m.rows + 1)
+    @test_throws ArgumentError P.online_entries(t; chains = C, groups = true, memory_limit_bytes = m.minimum_bytes - 1)
+    @test P.online_entries(t; chains = C, groups = true, memory_limit_bytes = m.minimum_bytes).rows == 194
+    @test !P.chart_memory(t; opts..., saved_rows = m.rows + 1).fits
+    @test P.chart_memory(t; opts..., family = P.FewChartFamily(8; centre_slots = 0)).active_width == 0
+    @test P.chart_memory(t; opts..., family = P.FewChartFamily(8; centre_slots = 16)).active_width == 16
+    for slots in (17, 292, typemax(Int))
+        family = P.FewChartFamily(8; centre_slots = slots)
+        @test_throws ArgumentError P.online_entries(t; chains = C, family, memory_limit_bytes = typemax(Int))
+    end
+    # Declared terms are mandatory even when their count exceeds both limits.
+    declared = (; width = 312, declared = 20, maximum = 312, levels = [1:200, 201:J])
+    fixed = Target(t.names, t.effects, t.form, never, never, never; coupled = trues(J), centres = declared)
+    @test P.chart_memory(fixed; opts...).active_width == 20
+end

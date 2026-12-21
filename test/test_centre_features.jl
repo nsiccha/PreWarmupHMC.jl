@@ -1030,3 +1030,119 @@ end
     @test iszero(acc[1][1:2])
     @test acc[6] ≈ [0 0; -4 0; 0 -4; 0 -4] atol = 1e-5
 end
+
+# The last candidate explains both effects. Extra candidates in earlier
+# blocks are distractors. The same model can be fitted with just the winner.
+function pool_target(W, levels)
+    function density(g, x)
+        r = x[2:3] .- x[1]^2
+        g .= .-x
+        g[2:3] .-= 4 .* r
+        g[1] += 8x[1] * sum(r)
+        -0.5dot(x, x) - 2dot(r, r)
+    end
+    prior(mu, ls, x) = (fill!(mu, 0.0); fill!(ls, 0.0); 0.0)
+    pullback(out, x, a, b, c) = (fill!(out, 0.0); nothing)
+    function values!(out, x)
+        for k in 1:W-1
+            out[:, k] .= sin(k * x[1])
+        end
+        out[:, W] .= x[1]^2
+    end
+    function back!(g, x, C)
+        fill!(g, 0.0)
+        for k in 1:W-1
+            g[1] += sum(C[:, k]) * k * cos(k * x[1])
+        end
+        g[1] += 2x[1] * sum(C[:, W])
+    end
+    centres = (; width = W, declared = 0, maximum = W, levels,
+                cells = [1.0, 2.0], counts = zeros(2), sites = (:a, :b),
+                candidates = [Symbol(:v, k) for k in 1:W], values!, pullback! = back!)
+    Target(["x", "a", "b"], 2:3, ones(2), density, prior, pullback; centres, coupled = trues(2))
+end
+
+@testset "blocked centre search, compact maps and original slot IDs" begin
+    ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
+    N = 96
+    X = randn(Xoshiro(42), N, 3)
+    GX = similar(X)
+    chains = repeat(1.0:8; inner = 12)
+    for levels in ([[1, 2]], [[1], [2]])
+        t = pool_target(29, levels)
+        lp = [t.density(view(GX, i, :), X[i, :]) for i in 1:N]
+        family = PreWarmupHMC.configured_family(t, PreWarmupHMC.FewChartFamily(1; centre_slots = 1))
+        @test family.centre_width == 2
+        m = ext.few_methods(t; directions = 1, rows = N, slots = 1)
+        chart, _ = ext.few_refit(m, X, GX, ones(N), ext.few_omega(2, 2); chains)
+        @test chart.DF[:, 2] == [29, 29]
+        @test chart.DF[:, 1] ≈ fill(4.0, 2) atol = 1e-5
+        control = ext.few_control_pack_features(ext.online_default_control(t, family), chart.dl, chart.UF,
+                                               chart.e, chart.B, chart.m, chart.Lp, chart.DF)
+        @test PreWarmupHMC.centre_picks(t, control) == (; a = (:v29,), b = (:v29,))
+        r = [0.2, 0.6, -1.0]
+        u = ext.few_frame(m, chart, r)
+        @test ext.few_inverse(m, chart, u.x) ≈ r
+        for i in 1:3
+            h = zeros(3)
+            h[i] = 1e-6
+            @test u.g[i] ≈ (ext.few_frame(m, chart, r + h).f - ext.few_frame(m, chart, r - h).f) / 2e-6 atol = 2e-7
+        end
+        maps = ext.online_chart_maps(t, family; data = (;))
+        fc = ext.online_frame_control(control, t.effects, t.shared, t.form, (;))
+        rr, f, gg = maps.frame_rows(X, GX, lp, fc)
+        @test maps.model_points(rr, fc) ≈ X
+        @test maps.sits(X, fc)
+        bad = copy(chart.DF)
+        bad[1, 2] = 29.5
+        malformed = ext.few_control_pack_features(control, chart.dl, chart.UF, chart.e, chart.B, chart.m, chart.Lp, bad)
+        @test !maps.sits(X, ext.online_frame_control(malformed, t.effects, t.shared, t.form, (;)))
+        @test_throws ArgumentError PreWarmupHMC.centre_picks(t, malformed)
+        x, g, l = maps.model_rows(rr, gg, f, fc)
+        @test x ≈ X && l ≈ lp && g ≈ GX
+    end
+end
+
+@testset "automatic centre blocks on a deferred model target" begin
+    # Positive authored values add both the value and its logarithm.
+    wide = @rkppl begin
+        x ~ Normal(0, 1)
+        z[axes(y, 1)] .~ Normal.(0, 1)
+        a = exp(x)
+        b = exp(2 * x)
+        c = exp(3 * x)
+        d = exp(4 * x)
+        e = exp(5 * x)
+        f = exp(6 * x)
+        g = exp(7 * x)
+        h = exp(8 * x)
+        i = exp(9 * x)
+        y .~ Normal.(z .+ i, 0.3)
+    end
+    binding = wide() | (; y = [0.2, 0.6])
+    plan = binding isa ReactiveKernelsPPL.StructuralPlan ? binding : bind_data(binding)
+    built = build_kernel(plan)
+    cells = (; z = (; location = 0.0, log_scale = 0.0, target = 0.0, coupled = true))
+    t = Target(built, plan; cells)
+    @test_throws ArgumentError PreWarmupHMC.online_entries(t; chains = 4, memory_limit_bytes = 1)
+    entries = PreWarmupHMC.online_entries(t; chains = 4)
+    W = length(PreWarmupHMC.centre_candidate_names(t))
+    @test entries.memory.candidate_count == W > 16
+    @test entries.memory.active_width == 8
+    @test PreWarmupHMC.configured_family(t, PreWarmupHMC.default_family(t)).centre_width == 16
+    ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
+    bindings = ext.online_bindings(t)
+    data = (; values = bindings.features, pullback = bindings.feature_pullback, data = (;), width = W)
+    X = randn(Xoshiro(487), 3, length(t.names)) ./ 10
+    for offset in 0:8:W-1
+        n = min(W - offset, 8)
+        block = ext.few_native_panel(X, [1, 2], offset, n, data)
+        @test size(block) == (3, 16)
+        for row in 1:3
+            expected = bindings.features(X[row, :], (;))
+            @test block[row, 1:2n] == vec(expected[:, offset+1:offset+n])
+            @test iszero(block[row, 2n+1:end])
+        end
+    end
+    @test t.density.sampler === t.centres.pullback!.prepared === nothing
+end

@@ -124,7 +124,7 @@ end
         for k in 1:nf
             # Unused slots contain only zeros. Discard roundoff in their slopes when packing a level.
             # A small nonzero feature can carry a large slope, so the scale floor is no test for padding.
-            used = false
+            used = size(features, 1) == 0  # compact slopes were checked before the IDs were added
             for b in 1:size(features, 1)
                 used = used | (features[b, (k - 1) * n + jj] != 0.0)
             end
@@ -144,7 +144,7 @@ end
 
 # ---------------------------------------------------------------- the generated functions and kernels
 
-const FEW_LEVEL_KERNELS = Dict{Int,Any}()
+const FEW_LEVEL_KERNELS = Dict{Tuple{Int,Bool},Any}()
 
 # `few_effects_fit_features` level by level: the refit's kernel starts with `few_level_start` and adds one level a
 # call (`few_level_fit_put`), each level's effects `idx` (positions among the effects) getting min(Kb, n) directions
@@ -205,14 +205,23 @@ function few_level_forward_rows(L, Q, pr, tag)
     body, at
 end
 
-function few_level_kernel(name, args, body)
+# Compact point and row queries also read the current control's slot IDs.
+function few_level_kernel(name, args, body, compact = false)
+    if compact
+        for statement in body
+            rhs = statement.args[2]
+            if Meta.isexpr(rhs, :call) && rhs.args[1] in (:features, :feature_rows, :feature_pullback, :feature_pullback_rows)
+                insert!(rhs.args, length(rhs.args), :DF)
+            end
+        end
+    end
     Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $name($(args...)) = begin
         $(body...)
     end))
     getfield(@__MODULE__, name)
 end
 
-function few_level_frame_kernel(L)
+function few_level_frame_kernel(L, compact)
     b = Any[:(q = online_unwhiten(r, cm, cL, shared)), :(theta = online_theta(q, shared)), :(pr = prior(q, data)),
             :(mu = pr[1]), :(ls = pr[2]), :(sf = few_scales(ls, form)), :(s = sf[1]), :(fe = sf[2])]
     at = :q
@@ -243,21 +252,30 @@ function few_level_frame_kernel(L)
           :(g = online_frame_gradient(gq, cL, shared)))
     few_level_kernel(gensym(:few_frame_point_levels),
                      (:r, :dl, :UF, :e, :B, :DF, :cm, :cL, :effects, :shared, :form, :data, :prior, :density, :pullback,
-                      :features, :feature_pullback), b)
+                      :features, :feature_pullback), b, compact)
 end
 
-function few_level_refit_kernel(L, candidates = false)
+@traceable function few_one_level(effects)
+    idx = fill(0, length(effects))
+    for j in 1:length(effects)
+        idx[j] = j
+    end
+    (idx,)
+end
+
+function few_level_refit_kernel(L, candidates = false, compact = false)
     terms = candidates ? :readable : :(div(size(F, 2), size(packed[1], 2)))
     b = Any[:(pr = prior_rows(X, data)), :(MU = pr[1]), :(LS = pr[2]),
             :(packed = few_pack(X, GX, MU, LS, effects, shared, form)),  :(T = packed[4]),
             :(P = few_projection(T, GX, shared, packed[2], packed[3], w)), :(predictors = few_design(T, P)),
-            :(F = feature_rows(X, data)),
-            :(lv = chart_levels(data)), :(Kb = div(size(oUF, 2), $L)),
+            L == 1 ? :(lv = few_one_level(effects)) : :(lv = chart_levels(data)), :(Kb = div(size(oUF, 2), $L)),
             :(sigma = online_support(w, size(predictors, 2), 1.0 + $terms + Kb)),
             :(ridge = online_ridge(sigma))]
+    compact || pushfirst!(b, :(F = feature_rows(X, data)))
     if candidates
         push!(b, :(layout = candidate_cells(X, data)), :(cells = layout[1]), :(counts = layout[2]),
-              :(acc_0 = few_level_start_candidates(packed[1], predictors, F, size(oUF, 2), counts, declared, slots)))
+              compact ? :(acc_0 = few_stream_start(packed[1], predictors, size(oUF, 2), counts, declared, slots, pool_width)) :
+                        :(acc_0 = few_level_start_candidates(packed[1], predictors, F, size(oUF, 2), counts, declared, slots)))
     else
         push!(b, :(acc_0 = few_level_start(packed[1], predictors, F, size(oUF, 2))))
     end
@@ -265,11 +283,20 @@ function few_level_refit_kernel(L, candidates = false)
     extra = candidates ? (:chains, :cells, :counts, :declared, :slots) : ()
     for l in 1:L
         into = l == L ? :fit : Symbol(:acc_, l)
-        push!(b, :($into = $add($(Symbol(:acc_, l - 1)), packed[1], packed[2], packed[3], predictors, F, w, Kb,
-                                lv[$l], $(l - 1) * Kb, $(extra...), ridge)))
+        prev = Symbol(:acc_, l - 1)
+        if compact
+            omega = L == 1 ? :omega : Symbol(:omega_, l)
+            L == 1 || push!(b, :($omega = few_omega(length(lv[$l]), min(Kb + 8, length(lv[$l])))))
+            push!(b, :($into = candidate_fit($prev, X, packed[1], packed[2], packed[3], predictors, w, Kb,
+                                             lv[$l], $(l - 1) * Kb, $(extra...), pool_width, ridge, $omega, data)))
+        else
+            push!(b, :($into = $add($prev, packed[1], packed[2], packed[3], predictors, F, w, Kb,
+                                    lv[$l], $(l - 1) * Kb, $(extra...), ridge)))
+        end
     end
     candidates && push!(b, :(picks = fit[7]))
     push!(b, :(dl = fit[1]), :(UF = fit[2]), :(e = fit[3]), :(B = few_slopes(fit[4], P)), :(ec = fit[5]), :(DF = fit[6]))
+    compact && push!(b, :(F = feature_rows(X, data)))
     rows(g) = :(few_rows_cotangents(X, $g, MU, LS, T, F, dl, UF, e, B, DF, effects, shared, form))
     g = :GX
     for k in 1:L-1
@@ -284,12 +311,16 @@ function few_level_refit_kernel(L, candidates = false)
           :(gauss = few_shared_fit(T, Gt, w, sigma)), :(m = gauss[1]), :(Lp = gauss[2]))
     inputs = candidates ? (:chains, :oUF, :declared, :slots, :readable) : (:oUF,)
     bindings = candidates ? (:chart_levels, :candidate_cells) : (:chart_levels,)
+    if compact
+        inputs = L == 1 ? (inputs..., :pool_width, :omega) : (inputs..., :pool_width)
+        bindings = L == 1 ? (:candidate_cells, :candidate_fit) : (bindings..., :candidate_fit)
+    end
     few_level_kernel(gensym(:few_refit_point_levels),
                      (:X, :GX, :w, inputs..., :effects, :shared, :form, :data, :prior_rows, :pullback_rows,
-                      :feature_rows, :feature_pullback_rows, bindings...), b)
+                      :feature_rows, :feature_pullback_rows, bindings...), b, compact)
 end
 
-function few_level_model_rows_kernel(L)
+function few_level_model_rows_kernel(L, compact)
     forward, at = few_level_forward_rows(L, :Q, :pr, :m)
     b = Any[:(Q = online_unwhiten_rows(RR, cm, cL, shared)), :(pr = prior_rows(Q, data)),
             :(GQ = online_chart_gradient_rows(GR, cL, shared)), forward...,
@@ -303,10 +334,10 @@ function few_level_model_rows_kernel(L)
             :(LP = FR .- parts[7])]
     few_level_kernel(gensym(:few_model_rows_point_levels),
                      (:RR, :GR, :FR, :dl, :UF, :e, :B, :DF, :cm, :cL, :effects, :shared, :form, :data, :prior_rows,
-                      :pullback_rows, :feature_rows, :feature_pullback_rows), b)
+                      :pullback_rows, :feature_rows, :feature_pullback_rows), b, compact)
 end
 
-function few_level_frame_rows_kernel(L)
+function few_level_frame_rows_kernel(L, compact)
     parts(g) = :(few_frame_rows_parts(X, $g, pr[1], pr[2], feature_values, dl, UF, e, B, DF, cm, cL, effects, shared,
                                       form))
     b = Any[:(pr = prior_rows(X, data)), :(feature_values = feature_rows(X, data))]
@@ -323,20 +354,20 @@ function few_level_frame_rows_kernel(L)
           :(F = LP .+ parts[7]))
     few_level_kernel(gensym(:few_frame_rows_point_levels),
                      (:X, :GX, :LP, :dl, :UF, :e, :B, :DF, :cm, :cL, :effects, :shared, :form, :data, :prior_rows,
-                      :pullback_rows, :feature_rows, :feature_pullback_rows), b)
+                      :pullback_rows, :feature_rows, :feature_pullback_rows), b, compact)
 end
 
-function few_level_model_points_kernel(L)
+function few_level_model_points_kernel(L, compact)
     forward, at = few_level_forward_rows(L, :Q, :pr, :p)
     b = Any[:(Q = online_unwhiten_rows(RR, cm, cL, shared)), :(pr = prior_rows(Q, data)), forward...,
             :(feature_values = feature_rows($at, data)),
             :(X = few_model_points_rows(Q, pr[1], pr[2], feature_values, dl, UF, e, B, DF, effects, shared, form))]
     few_level_kernel(gensym(:few_model_points_point_levels),
                      (:RR, :dl, :UF, :e, :B, :DF, :cm, :cL, :effects, :shared, :form, :data, :prior_rows,
-                      :feature_rows), b)
+                      :feature_rows), b, compact)
 end
 
-function few_level_sits_kernel(L)
+function few_level_sits_kernel(L, compact)
     forward, at = few_level_forward_rows(L, :Q, :pr2, :s)
     b = Any[:(pr = prior_rows(X, data)), :(feature_values = feature_rows(X, data)),
             :(into = few_frame_positions_rows(X, pr[1], pr[2], feature_values, dl, UF, e, B, DF, cm, cL, effects,
@@ -347,17 +378,16 @@ function few_level_sits_kernel(L)
                                            form)),
             :(sits = few_round_trip(X, R, BACK, into[2], 1e-5))]
     few_level_kernel(gensym(:few_sits_point_levels),
-                     (:X, :dl, :UF, :e, :B, :DF, :cm, :cL, :effects, :shared, :form, :data, :prior_rows, :feature_rows), b)
+                     (:X, :dl, :UF, :e, :B, :DF, :cm, :cL, :effects, :shared, :form, :data, :prior_rows, :feature_rows), b, compact)
 end
 
-# The kernels of the chart in L levels (L >= 2), generated once for each L.
-function few_level_kernels(L::Int)
-    L >= 2 || throw(ArgumentError("one level keeps the kernels of few_chart.jl and few_family.jl"))
-    get!(FEW_LEVEL_KERNELS, L) do
-        (; frame = few_level_frame_kernel(L), refit = few_level_refit_kernel(L),
-           refit_candidates = few_level_refit_kernel(L, true),
-           model_rows = few_level_model_rows_kernel(L), frame_rows = few_level_frame_rows_kernel(L),
-           model_points = few_level_model_points_kernel(L), sits = few_level_sits_kernel(L))
+# Generated once per level count and storage layout.
+function few_level_kernels(L::Int, compact = false)
+    get!(FEW_LEVEL_KERNELS, (L, compact)) do
+        (; frame = few_level_frame_kernel(L, compact), refit = compact ? nothing : few_level_refit_kernel(L),
+           refit_candidates = few_level_refit_kernel(L, true, compact),
+           model_rows = few_level_model_rows_kernel(L, compact), frame_rows = few_level_frame_rows_kernel(L, compact),
+           model_points = few_level_model_points_kernel(L, compact), sits = few_level_sits_kernel(L, compact))
     end
 end
 
@@ -373,12 +403,18 @@ function few_level_frame_hints(L, J, K, p, d, nf)
     merge(few_frame_hints(J, K, p, d, nf), (; s = e, fe = e, extra...))
 end
 
-function few_level_refit_hints(L, N, J, K, p, d, nf, levels)
+function few_level_refit_hints(L, N, J, K, p, d, nf, levels, compact = false)
     NJ, Nd = zeros(N, J), zeros(N, d)
     Kb = div(K, L)
     ec = zeros(sum(l -> min(Kb, length(l)), levels; init = 0))
     base = few_refit_hints(N, J, K, p, d, nf)
     extra = Pair{Symbol,Any}[]
+    if compact && L > 1
+        for (l, idx) in enumerate(levels)
+            n = length(idx)
+            push!(extra, Symbol(:omega_, l) => zeros(n, min(n, Kb + 8)))
+        end
+    end
     for l in 0:L-1
         m = sum(i -> min(Kb, length(levels[i])), 1:l; init = 0)
         push!(extra, Symbol(:acc_, l) => (zeros(J), zeros(J, K), zeros(J), zeros(J, few_predictors(J, p)), zeros(m), zeros(J, nf)))
