@@ -176,7 +176,9 @@ end
             @test occursin("Preparing results", last(live))
             @test occursin("last check", live[end - 1]) && occursin("bulk", live[end - 1])
             @test Treebars.is_finished(only(root.children))
-            @test length(only(root.children).children) <= 12
+            # the window, four lines preparing the target's programs (0.1.60), the first stage, learning, warming, time
+            # (0.1.61), the stream, the last check, lockstep gradients, ESS and R hat, the results and their gradients
+            @test length(only(root.children).children) <= 16
             Treebars.finalize_progress!(root)
             checks = filter(e -> e.look !== nothing, events)
             @test !isempty(checks) && length(checks) == length(looks)
@@ -307,6 +309,9 @@ end
                         @test ma.rows == ca.chart.window == cb.chart.window == mb.rows
                         @test ma.estimated_bytes < mb.estimated_bytes
                         @test isequal(merge(ca.chart, (; memory = nothing)), merge(cb.chart, (; memory = nothing)))
+                    elseif k === :time
+                        # where the time went: the seconds differ, the calls of each kind do not
+                        @test map(x -> x.calls, ca.time) == map(x -> x.calls, cb.time)
                     elseif k ∉ (:elapsed_seconds, :groups)
                         @test (k, isequal(getproperty(ca, k), getproperty(cb, k))) == (k, true)
                     end
@@ -582,6 +587,13 @@ end
             @test check_rngs == fresh()
             cp = e.outcome.completion.checkpoint
             @test cp.dir == dir && !cp.resumed && cp.saves == 1 && cp.elapsed_before == 0 && lists_checkpoint(dir)
+            tstop = e.outcome.completion.time
+            driver = Base.get_extension(PreWarmupHMC, :PreWarmupHMCWarmupHMCExt)
+            @test keys(tstop) == driver.TIME_KINDS && all(x -> x.seconds >= 0, tstop)
+            @test map(k -> tstop[k].calls, (:target, :first_stage, :entries, :start, :first_step, :rounds,
+                                            :segment_ends, :stream, :saves)) == (1, 1, 1, 1, 1, 0, 0, 0, 1)
+            # the save holds the account up to it: the start, before the stopped call
+            @test driver.deserialize(joinpath(dir, driver.CHECKPOINT)).time.first_step.calls == 0
             phases, other = Symbol[], fresh(900)
             out = complete(other, t8; adaptation = :chart, checkpoint_dir = dir, resume = true,
                            on_progress = event -> event.look === nothing && push!(phases, event.phase))
@@ -591,6 +603,14 @@ end
             # saved at the end of learning and at the end
             @test out.completion.checkpoint.resumed && out.completion.checkpoint.saves == 2
             @test out.completion.elapsed_seconds > out.completion.checkpoint.elapsed_before > 0
+            # the account goes on from the save: one first stage and start; the target's preparation, the entries and
+            # a first step call a process
+            tres, segments = out.completion.time, out.completion.warmup.learning.segments
+            @test (tres.first_stage.calls, tres.start.calls) == (1, 1)
+            @test (tres.target.calls, tres.entries.calls, tres.first_step.calls) == (2, 2, 1)
+            @test segments - 1 <= tres.segment_ends.calls <= segments && tres.stream.calls > 0
+            # a save's own time enters the account once it is written, so the start's save is not in its own payload
+            @test tres.saves.calls == 2
 
             # A save after every call leaves the run as it is: the start, one after each call but the last, and the
             # end. The run's calls: `L` up to the one in which learning ends, `N` in all.
@@ -602,6 +622,11 @@ end
             same_run(outp, ref)
             N, L = polls[], stream_at[]
             @test 0 < L && N - L >= 3 && outp.completion.checkpoint.saves == N + 1
+            # every call of the entries is timed once, by kind: the calls up to the end of learning as learning's
+            tp = outp.completion.time
+            @test tp.first_step.calls + tp.rounds.calls + tp.segment_ends.calls == L
+            # a thinned screen's finishing call is not polled
+            @test N - L <= tp.stream.calls <= N - L + 1 && tp.saves.calls == N + 1
 
             # Interrupt twice, each time just after an unsuccessful routine check. A stop between checks
             # can pass on a new prefix and finish the run. Here the forced look reads the same draws.
@@ -763,7 +788,7 @@ end
                 phases = Symbol[]
                 e = refusal(() -> complete(rngs, t8; adaptation = :chart, start..., memory_limit_bytes = 1,
                                            on_progress = evt -> push!(phases, evt.phase)))
-                @test e isa ArgumentError && occursin("No learning window fits", e.msg)
+                @test e isa ArgumentError && occursin("Budget 1 bytes (memory_limit_bytes)", e.msg)
                 @test isempty(phases)
             end
             rows = PreWarmupHMC.window_size(PreWarmupHMC.default_settings(t8; chains = 4))
@@ -778,10 +803,12 @@ end
         @testset "latest warm-up report before and after a chart join" begin
             driver = Base.get_extension(PreWarmupHMC, :PreWarmupHMCWarmupHMCExt)
             ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
-            run = (; source = :cold_fallback, settings = (; cap = 40, bulk = 10.0, tolerance = 1.1))
+            run = (; source = :cold_fallback, settings = (; cap = 40, bulk = 10.0, tolerance = 1.1, flat_segments = 2))
             # Chain four joined after the tests. Its new density and step must not enter either test.
             members = [true, true, true, false]
-            state = (; learned_at = 40, learned = false, transitions = 40, rounds = 64, in_chart = trues(4),
+            state = (; learned_at = 40, learned = false, transitions = 40, segments = 8, held = 3.0, in_since = 10.0,
+                     last_move = 25.0, losses = 1.0, since = 25.0, mark = 12.5, ring = [0.0, 12.5], refit_at = 35.0,
+                     rounds = 64, in_chart = trues(4),
                      pool_settled = false, warming = ones(4), pool_count = 20., metric_since = 2.,
                      step_count = 7., step_since = 4., pool_change = 0.02, pool_error = 0.1,
                      own_reports = [2., 1., 0., 0.], own_step = [1., 1., 100., 1.],
@@ -795,7 +822,22 @@ end
             empty_report = snapshot(merge(state, (; completed = zeros(4))), nothing)
             @test empty_report.stage === :waiting_for_reports && empty_report.pool === nothing
             w = snapshot(state)
-            @test w.learning.status === :cap && w.stage === :pooling
+            @test w.learning.status === :cap && w.stage === :pooling && w.learning.progress == 1.0
+            # while learning: what the end of learning waits for, read from the state the step's rule left
+            l = snapshot(merge(state, (; learned_at = 0, transitions = 30))).learning
+            @test l.status === :learning && (l.segments, l.chains_in_bulk, l.watched_from, l.moved_at) == (8, 3, 10, 25)
+            @test (l.clean_losses, l.losses_needed, l.mark, l.mark_at, l.recent_losses, l.refit_at) ==
+                  (1, 4, 12.5, 25, [0.0, 12.5], 35)
+            @test l.progress == ext.online_learning(30.0, 10.0, 25.0, 1.0, 25.0, 2.0, 3 / 4, false) == 0.25
+            cold = snapshot(merge(state, (; learned_at = 0, transitions = 5, segments = 1, held = 1.0, in_since = -1.0,
+                                          last_move = -1.0, losses = 0.0, since = -1.0, ring = zeros(2)))).learning
+            @test cold.watched_from === cold.moved_at === cold.mark === cold.mark_at === nothing && cold.progress == 0
+            ltext = driver.learning_text(l)
+            @test occursin("learning at 30 of 40 transitions, 8 segments", ltext) && occursin("watched from 10", ltext)
+            @test occursin("chains moved at 25", ltext) && occursin("clean losses 1 of 4", ltext)
+            @test occursin("loss mark 12.5 at 25", ltext) && occursin("recent losses 12.5 ·", ltext)
+            @test occursin("evidence 25%", ltext) && occursin("evidence not watched yet", driver.learning_text(cold))
+            @test driver.learning_text(w.learning) == "cap reached at 40 of 40 transitions, 8 segments"
             @test w.pool.metric.met && w.pool.step == (; reports = 7, required = 8, met = false)
             @test w.pool.steady && w.pool.enough && !w.pool.precise && w.pool.twice_error == 0.2
             @test w.chains isa Tuple && map(c -> c.reason, w.chains) == (:lagging, :pooling, :pooling, :joined)
@@ -824,6 +866,23 @@ end
             @test !occursin("step 7/8", Treebars.render_text(root))
             driver.show_warmup!(root, done)
             @test length(root.children) == labels && !occursin("outside bulk", Treebars.render_text(root))
+            clock = driver.ChartTime()
+            driver.show_time!(root, clock)
+            # one more line, updated in place from then on
+            @test length(root.children) == labels + 1 && occursin("nothing timed yet", Treebars.render_text(root))
+            for (kind, seconds) in ((:rounds, 2.0), (:rounds, 2.0), (:segment_ends, 30.0))
+                driver.timed!(clock, kind, time_ns() - round(UInt64, 1e9 * seconds))
+            end
+            driver.show_time!(root, clock)
+            shown = Treebars.render_text(root)
+            @test occursin("batches of rounds 2 × 2.0 s", shown) && occursin("segment ends 30 s", shown)
+            @test length(root.children) == labels + 1 && !occursin("nothing timed yet", shown)
+            report = driver.time_report(clock)
+            @test report.rounds.calls == 2 && report.segment_ends.calls == 1 && report.stream == (; calls = 0, seconds = 0.0)
+            @test driver.time_report(driver.ChartTime(report)) == report
+            # a saved account without a kind starts that kind at zero
+            fewer = driver.time_report(driver.ChartTime(Base.structdiff(report, NamedTuple{(:rounds,)})))
+            @test fewer.rounds == (; calls = 0, seconds = 0.0) && fewer.segment_ends == report.segment_ends
             Treebars.finalize_progress!(root)
         end
 

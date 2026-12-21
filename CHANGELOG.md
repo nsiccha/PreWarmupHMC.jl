@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.61
+
+- Chart completion reports where the run's wall-clock time went. `completion.time` gives the calls and seconds for
+  each kind of work: target preparation, first stage, entries, start, the first step call, learning batches, segment
+  ends, stream calls and saves. Checkpoints keep it, and Treebars shows it as a `time` line.
+- `completion.warmup.learning` and its Treebars line now explain an unfinished chart. They show segments, chains in
+  the bulk, when losses began counting, the last chain move, clean losses against the requirement, the loss mark, recent
+  losses, the last refit and the step's own learning fraction. Sampling, saves and `on_progress` events are unchanged.
+
 ## 0.1.60
 
 - `Target(built, plan; cells)` validates the layout at construction. Derivatives compile at first

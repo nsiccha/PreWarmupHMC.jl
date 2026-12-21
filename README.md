@@ -410,7 +410,9 @@ checked on its saved draws. If they fail, the sampler throws `CompletionQuorumEr
 As with WarmupHMC, a directory that holds checkpoints needs `resume = true` or `overwrite = true` (the latter
 deletes them once the fresh run has started). `completion.checkpoint` reports the directory, whether the call
 resumed, its number of saves and the seconds the run took before it resumed. A save holds every kept draw, so it
-grows with the run. Choose the interval with that write in mind.
+grows with the run. Choose the interval with that write in mind. Saves happen only between calls of the entries.
+A slow learning call can postpone the next save beyond `checkpoint_interval`, so a kill can repeat it. Compare
+`completion.time.segment_ends` with the interval.
 
 ### Starting from saved draws
 
@@ -493,6 +495,17 @@ end
 - `learning.status` is `:learning`, `:evidence` (learned), `:cap` (frozen at the limit) or
   `:draws` (learning skipped). Compare `transitions` with `cap`. The stage advances from
   `:learning` to `:waiting_for_reports` until a warming trajectory ends.
+- While learning, the rest of `learning` (0.1.61) says what its end waits for, from the state
+  the step's own rule left. `segments` have run and `chains_in_bulk` were in the high-density
+  region after the last one. `watched_from` is the transition from which losses count
+  (`nothing` until enough chains are in the bulk). `moved_at` is the last transition at which
+  the chains' positions or gradients shifted: a move restarts the count, so learning needs
+  `losses_needed` (twice `settings.flat_segments`) `clean_losses` after it. `mark` and
+  `mark_at` are the last loss improvement, which the time since the start must then double.
+  `recent_losses` are the last `flat_segments` losses watched, oldest first (zeros before any).
+  `refit_at` is the last refit and `progress` the step's own fraction, 1 once learning has ended.
+  Losses that keep rising and a `moved_at` that keeps advancing mean the chains are still
+  travelling, and learning cannot end before `losses_needed` more segments.
 - During `:pooling`, inspect both `pool.metric` and `pool.step`. Each gives `reports`,
   `required` and `met`. For example, 32 step reports with 46 required means the step last
   moved at report 23. Another movement can raise the goal. A restart resets the step
@@ -513,6 +526,26 @@ The immutable snapshot keeps only the latest state. `pool` is `nothing` outside 
 and an inapplicable or unevaluated test gives `nothing`. Checkpoints remember membership
 at the test. Resuming a compatible older save can show `:unknown` until the next test.
 The existing omission reasons on `completion.chains` are unchanged.
+
+### Where did the time go?
+
+`completion.time` (0.1.61) counts the calls and wall-clock seconds by kind, and the Treebars
+`time` line shows the same account after every call. `target` prepares the target's
+derivatives, which compile on first use in each process. `first_stage`, `entries` and
+`start` prepare the run. `first_step` is a process's first, compiling call of the step entry.
+While learning, a call runs `settings.rounds_per_batch` rounds of every chain (`rounds`), and
+the call that completes a segment also updates the window, refits the chart when due, fits
+the metric, adapts step sizes and evaluates the end rule (`segment_ends`). That extra work is
+roughly the mean `segment_ends` call less the mean `rounds` call. `stream` counts the calls
+after learning, and `saves` counts checkpoint writes. Checkpoints keep the account, so a resume
+continues it. A save from before 0.1.61 has no account, so it starts after
+`checkpoint.elapsed_before`. The account excludes evaluating results at the end.
+
+A run on a fleet host has no terminal. Follow its tree from another shell with Treebars'
+`snapshot_progress(parent, "fit.progress") do ... end` around the call with `progress = parent`.
+The file keeps the last `learning`, `warming` and `time` lines after a kill. `on_progress`
+receives only phases and draw checks. A logger that drops events within a minute can leave
+`:building_entries` as the last line of a resumed run that has been learning for hours.
 
 ## Emitted code
 

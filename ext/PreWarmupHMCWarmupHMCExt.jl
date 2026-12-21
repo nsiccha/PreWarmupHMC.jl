@@ -391,15 +391,66 @@ mutable struct Saves
     last::UInt64
 end
 
-function save!(v::Saves, run, began, s, X, div, steps, checks, validation, warmup_members; evidence = nothing)
-    elapsed = v.before + (time_ns() - began) / 1e9
+function save!(v::Saves, run, began, s, X, div, steps, checks, validation, warmup_members, clock; evidence = nothing)
+    started = time_ns()
+    elapsed = v.before + (started - began) / 1e9
     atomic_serialize(joinpath(v.plan.dir, CHECKPOINT),
                      merge(run, (; state = s, window = size(s.WX, 1), X, div, steps, checks, validation, warmup_members, evidence,
-                                   finished = evidence !== nothing, elapsed)))
+                                   finished = evidence !== nothing, elapsed, time = time_report(clock))))
     v.count += 1
     v.last = time_ns()
+    timed!(clock, :saves, started)
     nothing
 end
+
+# Where a run's wall-clock time went, by kind, summed over its calls and kept in its checkpoint so that a resumed run's
+# account goes on (a save from before 0.1.61 has none: the account then starts at the resume, after
+# `checkpoint.elapsed_before`). `target`: preparing the target's derivatives, compiled at their first use in a process
+# (`prepare_target!`); `first_stage`: finding starting points, or the gradients at saved draws; `entries`:
+# building the entries; `start`: starting the chains; `first_step`: a process's first call of the step entry, which
+# compiles it; `rounds`: learning calls that ran a batch of rounds and ended no segment; `segment_ends`: learning
+# calls that also ended a segment, so ran the window, a refit when one was due, the metric, the step sizes and the
+# evidence; `stream`: the calls after learning; `saves`: writing checkpoints. A segment end's own work is about the
+# mean of its calls less that of a `rounds` call. The kinds exclude the results' evaluation at the end.
+const TIME_KINDS = (:target, :first_stage, :entries, :start, :first_step, :rounds, :segment_ends, :stream, :saves)
+
+struct ChartTime
+    calls::Vector{Int}
+    seconds::Vector{Float64}
+end
+ChartTime() = ChartTime(zeros(Int, length(TIME_KINDS)), zeros(length(TIME_KINDS)))
+ChartTime(::Nothing) = ChartTime()
+function ChartTime(saved::NamedTuple)
+    none = (; calls = 0, seconds = 0.0)    # a kind a save does not have yet
+    ChartTime([Int(get(saved, k, none).calls) for k in TIME_KINDS], [Float64(get(saved, k, none).seconds) for k in TIME_KINDS])
+end
+
+function timed!(clock::ChartTime, kind::Symbol, started::UInt64)
+    i = something(findfirst(==(kind), TIME_KINDS))
+    clock.calls[i] += 1
+    clock.seconds[i] += (time_ns() - started) / 1e9
+    nothing
+end
+
+time_report(clock::ChartTime) =
+    NamedTuple{TIME_KINDS}(ntuple(i -> (; calls = clock.calls[i], seconds = clock.seconds[i]), length(TIME_KINDS)))
+
+const TIME_LABELS = (target = "target preparation", first_stage = "first stage", entries = "entries", start = "start",
+                     first_step = "first step call (compiles)", rounds = "batches of rounds",
+                     segment_ends = "segment ends", stream = "stream calls", saves = "saves")
+
+function time_text(clock::ChartTime)
+    secs(x) = x >= 10 ? "$(round(Int, x)) s" : "$(round(x; sigdigits = 2)) s"
+    parts = String[]
+    for (i, k) in enumerate(TIME_KINDS)
+        n, x = clock.calls[i], clock.seconds[i]
+        n == 0 && continue
+        push!(parts, n == 1 ? "$(TIME_LABELS[k]) $(secs(x))" : "$(TIME_LABELS[k]) $n × $(secs(x / n))")
+    end
+    isempty(parts) ? "nothing timed yet" : join(parts, " · ")
+end
+
+show_time!(node, clock) = node === nothing || update_progress!(node, nothing; time = time_text(clock))
 
 interval_due(v::Saves) = v.plan.interval !== nothing && (time_ns() - v.last) / 1e9 >= v.plan.interval
 
@@ -461,10 +512,29 @@ function warmup_reason(s, c, stage, members, metric_lag, step_lag, in_bulk, step
     step_ok ? :eligible : :step_too_small
 end
 
+# Where the end of learning stands, from the state the step's own rule (`online_end_point`) left: the segments run, the
+# chains in the bulk after the last one, the transition from which the evidence is watched (`nothing` while it is not)
+# and the last at which the chains moved, the clean losses since then and the `2 flat_segments` the rule needs, the
+# loss mark and its transition, the last `flat_segments` losses watched (oldest first, zeros before any), the last
+# refit, and the step's own `learning` fraction (`online_learning`, 1 once learning has ended).
+function learning_status(ext, run, s, status)
+    settings = run.settings
+    F = settings.flat_segments
+    seen(x) = x >= 0 ? Int(x) : nothing
+    progress = ext.online_learning(Float64(s.transitions), Float64(s.in_since), Float64(s.last_move),
+                                   Float64(s.losses), Float64(s.since), Float64(F), s.held / length(s.warming),
+                                   status !== :learning)
+    (; status, transitions = Int(s.transitions), cap = settings.cap, segments = Int(s.segments),
+       chains_in_bulk = Int(s.held), watched_from = seen(s.in_since), moved_at = seen(s.last_move),
+       clean_losses = Int(s.losses), losses_needed = 2 * F, mark = s.since >= 0 ? Float64(s.mark) : nothing,
+       mark_at = seen(s.since), recent_losses = collect(Float64, s.ring), refit_at = Int(s.refit_at),
+       progress = Float64(progress))
+end
+
 function warmup_status(ext, run, s, members)
     settings = run.settings
     status = run.source === :draws ? :draws : s.learned_at == 0 ? :learning : s.learned ? :evidence : :cap
-    learning = (; status, transitions = Int(s.transitions), cap = settings.cap)
+    learning = learning_status(ext, run, s, status)
     stage = status === :learning ? :learning : !any(>(0.5), s.warming) ? :complete :
             s.pool_settled ? :settled : any(>(0), s.completed) ? :pooling : :waiting_for_reports
     pool = stage === :pooling ? pool_status(ext, s, log(settings.tolerance)) : nothing
@@ -497,7 +567,18 @@ end
 function learning_text(l)
     l.status === :draws && return "chart from saved draws"
     label = l.status === :learning ? "learning" : l.status === :cap ? "cap reached" : "learned on evidence"
-    "$label at $(l.transitions) of $(l.cap) transitions"
+    head = "$label at $(l.transitions) of $(l.cap) transitions, $(l.segments) segments"
+    l.status === :learning || return head
+    short(x) = round(x; sigdigits = 4)
+    parts = [head, "$(l.chains_in_bulk) chains in bulk" *
+                   (l.watched_from === nothing ? ", evidence not watched yet" : ", watched from $(l.watched_from)")]
+    l.moved_at === nothing || push!(parts, "chains moved at $(l.moved_at)")
+    push!(parts, "clean losses $(l.clean_losses) of $(l.losses_needed)")
+    l.mark === nothing || push!(parts, "loss mark $(short(l.mark)) at $(l.mark_at)")
+    watched = [short(x) for x in l.recent_losses if x != 0]
+    isempty(watched) || push!(parts, "recent losses $(join(watched, ", "))")
+    push!(parts, "last refit at $(l.refit_at)", "evidence $(round(Int, 100 * l.progress))%")
+    join(parts, " · ")
 end
 
 function warming_text(w)
@@ -629,12 +710,15 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
             @info "Shortening the default chart learning window to fit memory" memory
         end
     end
+    clock = ChartTime(saved === nothing ? nothing : get(saved, :time, nothing))
+    started = time_ns()
     PreWarmupHMC.prepare_target!(t, p.node)
+    timed!(clock, :target, started)
     saved === nothing || resume_probe(saved, t)
     targets = PreWarmupHMC.replicates(t, min(n, threads))
     if saved === nothing
         run, E, s = chart_start(p, ext, rngs, t, n, d; init, draws, settings, family, first_stage,
-                                probe = plan !== nothing, targets, grouped, memory)
+                                probe = plan !== nothing, targets, grouped, memory, clock)
         checks, finished = NO_CHECKS, false
         X = [Vector{Float64}[] for _ in 1:n]
         div = [Bool[] for _ in 1:n]
@@ -646,8 +730,10 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
         s, E = saved.state, nothing
         if !finished
             phase!(p, :building_entries, "Building sampling entries")
+            started = time_ns()
             E = PreWarmupHMC.online_entries(t; chains = n, run.settings, run.family, groups = grouped,
                                                memory.rows, memory.memory_limit_bytes)
+            timed!(clock, :entries, started)
         end
         phase!(p, :starting, finished ? "Reopening the finished run from its checkpoint" :
                              "Resuming the chains from their checkpoint")
@@ -658,21 +744,26 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
     warmup_members = saved === nothing ? nothing : get(saved, :warmup_members, nothing)
     if saves !== nothing && saved === nothing
         foreach(f -> f == CHECKPOINT || rm(joinpath(plan.dir, f)), plan.discard)
-        save!(saves, run, began, s, X, div, steps, checks, validation, warmup_members)
+        save!(saves, run, began, s, X, div, steps, checks, validation, warmup_members, clock)
     end
     if !finished
         stepping = chain_steps(ext, E, targets, groups)
         p.node === nothing || show_warmup!(p.node, warmup_status(ext, run, s, warmup_members))
         s.phase < 2 ? phase!(p, :learning, "Learning the chart") : phase!(p, :stream, "Sampling")
-        unsaved = false
+        unsaved, first_call = false, true
         while true
             stop = stop_requested !== nothing && stop_requested() === true
             # The state this call ends is the one a resume continues, so it is saved before the call.
-            stop && unsaved && save!(saves, run, began, s, X, div, steps, checks, validation, warmup_members)
+            stop && unsaved && save!(saves, run, began, s, X, div, steps, checks, validation, warmup_members, clock)
             learning = s.phase < 2
             before = !stop && !learning && any(>(0.5), s.warming) ?
                      (; members = copy(s.in_chart), reports = sum(s.completed)) : nothing
+            segments, started = s.segments, time_ns()
             s, r = step_chains(stepping, run.seeds.warmup, s; stop)
+            timed!(clock, first_call ? :first_step : !learning ? :stream :
+                          s.segments != segments ? :segment_ends : :rounds, started)
+            first_call = false
+            show_time!(p.node, clock)
             warmup_members = warmup_members_after(warmup_members, before, s)
             if p.node !== nothing && (learning || before !== nothing)
                 show_warmup!(p.node, warmup_status(ext, run, s, warmup_members))
@@ -696,7 +787,9 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
                 candidate = chart_evidence(ext, X, s.kept, s.kstride, settings)
                 if candidate.evidence_met
                     # Finish once, without another stretch, progress event or check in the summary.
+                    started = time_ns()
                     s, _ = step_chains(stepping, run.seeds.warmup, s; stop = true)
+                    timed!(clock, :stream, started)
                     evidence = candidate
                     break
                 end
@@ -708,7 +801,7 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
                 unsaved = true
                 # at the end of learning, and every `checkpoint_interval` seconds
                 if learning && s.phase >= 2 || interval_due(saves)
-                    save!(saves, run, began, s, X, div, steps, checks, validation, warmup_members)
+                    save!(saves, run, began, s, X, div, steps, checks, validation, warmup_members, clock)
                     unsaved = false
                 end
             end
@@ -716,14 +809,16 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
         # A run that ended on its evidence (or failed) is saved finished, so that a resume returns its outcome; one
         # the host stopped keeps the save before its last call, from which a resume goes on.
         saves === nothing || s.stopped ||
-            save!(saves, run, began, s, X, div, steps, checks, validation, warmup_members; evidence)
+            save!(saves, run, began, s, X, div, steps, checks, validation, warmup_members, clock; evidence)
     elseif evidence === nothing
         evidence = chart_evidence(ext, X, s.kept, s.kstride, settings)
     end
     warmup = warmup_status(ext, run, s, warmup_members)
     finished && p.node !== nothing && show_warmup!(p.node, warmup)
+    show_time!(p.node, clock)
     chart_outcome(p, ext, t, run, s, X, div, steps, checks, validation, evidence; min_completed, warmup,
-                  warn_divergent_fraction, began, saves, resumed = saved !== nothing, targets, groups, memory)
+                  warn_divergent_fraction, began, saves, resumed = saved !== nothing, targets, groups, memory,
+                  time = time_report(clock))
 end
 
 # What a checkpoint keeps of the run, besides where it stands.
@@ -734,7 +829,7 @@ const RUN_KEYS = (:sampler, :schema, :names, :effects, :form, :coupled, :centres
 # the chart fitted from `draws`, then the entries and their first state. Returns the run (`RUN_KEYS`), the entries and
 # that state.
 function chart_start(p, ext, rngs, t::Target, n, d; init, draws, settings, family, first_stage, probe::Bool, targets,
-                     grouped::Bool, memory)
+                     grouped::Bool, memory, clock::ChartTime)
     pool = draws === nothing ? pool_matrix(init, d, n) : nothing
     carried = draws === nothing ? nothing : draws_checked(draws, init, first_stage, d, n, memory.rows)
     # Two counter-based seeds a chain, drawn from its RNG in this order: the first stage's lane, then the warm-up's
@@ -742,6 +837,7 @@ function chart_start(p, ext, rngs, t::Target, n, d; init, draws, settings, famil
     # chain's warm-up seed is the one a cold call with the same RNGs gives it.
     first_seeds = [Int64(rand(rng, UInt32)) for rng in rngs]
     warmup_seeds = [Int64(rand(rng, UInt32)) for rng in rngs]
+    started = time_ns()
     if carried === nothing
         phase!(p, :first_stage, "Finding starting points")
         stage = ext.run_prewarmup(first_stage_updates(p.node), t, pool; chains = n, seeds = first_seeds, first_stage...,
@@ -753,12 +849,17 @@ function chart_start(p, ext, rngs, t::Target, n, d; init, draws, settings, famil
         GD, initialization = carried_gradients(targets, carried)
         update_progress!(p.node, nothing; saved_draws = size(carried.D, 2))
     end
+    timed!(clock, :first_stage, started)
     phase!(p, :building_entries, "Building sampling entries")
+    started = time_ns()
     E = PreWarmupHMC.online_entries(t; chains = n, settings, family, groups = grouped, memory.rows,
                                     memory.memory_limit_bytes)
+    timed!(clock, :entries, started)
+    started = time_ns()
     if carried === nothing
         phase!(p, :starting, "Starting chains")
         s = PreWarmupHMC.online_start(E, stage.x; metric = stage.metric)
+        timed!(clock, :start, started)
         source, fitted = :learned, nothing
     else
         phase!(p, :starting, "Fitting the chart and starting chains from saved draws")
@@ -767,6 +868,7 @@ function chart_start(p, ext, rngs, t::Target, n, d; init, draws, settings, famil
         fit = PreWarmupHMC.draws_chart(E, carried.D, GD; carried.metric)
         s = PreWarmupHMC.carried_start(E, fit, carried.log_step)
         source = Int(s.phase) == 2 && Bool(s.learned) ? :draws : :cold_fallback
+        timed!(clock, :start, started)
         fitted = (; n_draws = size(carried.D, 2), used = Int(fit.used), numbers = copy(fit.numbers),
                   control = copy(fit.control), carried.metric, frame_sd = get(fit, :frame_sd, nothing),
                   metric_valid = get(fit, :metric_valid, nothing), metric_usable = get(fit, :metric_usable, 0),
@@ -796,7 +898,8 @@ end
 # log densities, gradients and ESS evaluated here, and the completion WarmupHMC's quorum sampler reports. Throws
 # `WarmupHMC.CompletionQuorumError` with that outcome when the quorum is not met.
 function chart_outcome(p, ext, t::Target, run, s, X, div, steps, checks, validation, evidence;
-                       min_completed, warmup, warn_divergent_fraction, began, saves, resumed, targets, groups, memory)
+                       min_completed, warmup, warn_divergent_fraction, began, saves, resumed, targets, groups, memory,
+                       time)
     phase!(p, :results, "Preparing results")
     n, d = length(X), length(t.names)
     stage = run.stage
@@ -870,7 +973,7 @@ function chart_outcome(p, ext, t::Target, run, s, X, div, steps, checks, validat
         n_requested = n, n_started = n, n_completed = length(counted), n_failed = 0, n_stuck = length(left),
         n_omitted = length(left), requested_chain_indices = collect(1:n), started_chain_indices = collect(1:n),
         completed_chain_indices = counted, failed_chain_indices = Int[], stuck_chain_indices = left,
-        omitted_chain_indices = left, chains, quorum_met, stop_reason, elapsed_seconds = elapsed,
+        omitted_chain_indices = left, chains, quorum_met, stop_reason, elapsed_seconds = elapsed, time,
         n_samples = n_samples_total, n_divergent_samples = n_divergent_total, divergent_fraction,
         # WarmupHMC's `gradient_calls` and `attempt_gradient_calls` count actual gradient requests, which the route
         # does not count (above): `nothing`. The route's total is `lockstep_gradient_calls`.
