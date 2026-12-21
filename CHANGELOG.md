@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.64
+
+- A `Target`'s replicates reuse its validated cells and centre layout, and prepare only their own queries
+  and derivatives. Chart sampling over several threads makes one replicate per worker. Each used to repeat
+  the whole layout analysis, including the listing of every authored model value for automatic centre
+  candidates; on an 838-coordinate BRM model a warm repeat took 777 s, and a replicate now takes 4 s.
+
 ## 0.1.63
 
 - The few chart's gradient call during sampling (each NUTS leapfrog step and the step-size search) writes the

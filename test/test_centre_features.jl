@@ -1227,3 +1227,43 @@ end
     end
     @test t.density.sampler === t.centres.pullback!.prepared === nothing
 end
+
+@testset "a replicate reuses the validated layout and prepares work space of its own" begin
+    binding = CANDIDATE_MODEL(; noise = 0.4) | (; y = [0.2, -0.5, 0.3])
+    plan = binding isa ReactiveKernelsPPL.StructuralPlan ? binding : bind_data(binding)
+    built = build_kernel(plan)
+    # Queried endpoints and the automatic candidate pool: both queries of a target.
+    cells = (; z = (; location = :cross, log_scale = :square, target = 0.0, coupled = true))
+    t = Target(built, plan; cells)
+    r = PreWarmupHMC.replicates(t, 2)[2]
+    @test r !== t && r.names == t.names && r.effects == t.effects && r.form == t.form && r.coupled == t.coupled
+    # The candidates and their layout come from the target's analysis; the model's values are not listed again.
+    @test r.centres.wanted === t.centres.wanted
+    @test PreWarmupHMC.centre_identity(r) == PreWarmupHMC.centre_identity(t)
+    # The buffered centre values and the sampler keep work space, so each target has its own.
+    @test r.centres.values!.query !== t.centres.values!.query
+    @test r.density.sampler !== nothing && r.density.sampler !== t.density.sampler
+    J, d, W = length(t.effects), length(t.names), PreWarmupHMC.centre_width(t)
+    @test W > 0
+    x = randn(Xoshiro(3), d) ./ 3
+    vt, vr = zeros(J, W), zeros(J, W)
+    t.centres.values!(vt, x)
+    r.centres.values!(vr, x)
+    @test vt == vr
+    cot = randn(Xoshiro(4), J, W)
+    gt, gr = zeros(d), zeros(d)
+    t.centres.pullback!(gt, x, cot)
+    r.centres.pullback!(gr, x, cot)
+    @test gt == gr
+    mt, lt, mr, lr = zeros(J), zeros(J), zeros(J), zeros(J)
+    @test t.prior(mt, lt, x) == r.prior(mr, lr, x)
+    @test mt == mr && lt == lr
+    cmu, cls = randn(Xoshiro(5), J), randn(Xoshiro(6), J)
+    pt, pr = zeros(d), zeros(d)
+    t.pullback(pt, x, cmu, cls, 0.0)
+    r.pullback(pr, x, cmu, cls, 0.0)
+    @test pt == pr
+    dt, dr = zeros(d), zeros(d)
+    @test t.density(dt, x) == r.density(dr, x)
+    @test dt == dr
+end

@@ -97,7 +97,8 @@ functions used by the lanes:
 
 The three functions of a ReactiveKernelsPPL model keep work space, so one task at a time may call them. `replicate`
 makes another `Target` of the same model with its own work space, for another task; [`lanes`](@ref) makes one per
-task it runs. A `Target` put together from functions by hand (`Target(names, effects, form, density, prior,
+task it runs. A replicate reuses this target's validated cells and centre layout and prepares only its own queries
+and derivatives. A `Target` put together from functions by hand (`Target(names, effects, form, density, prior,
 pullback; coupled = falses(length(effects)))`) has `replicate === nothing`, which says that its functions may be
 called from several tasks at once.
 """
@@ -882,7 +883,14 @@ end
 
 function Target(built, plan; cells::Union{Nothing,NamedTuple}, noise_log_scale::Union{Nothing,Symbol} = nothing,
                 backend = AutoEnzyme(; mode = Enzyme.Reverse), prepare::Bool = false, progress = nothing)
-    cells = something(cells, (;))
+    t = analysed_target(target_analysis(built, plan, something(cells, (;)), noise_log_scale), built, plan, backend)
+    prepare && prepare_target!(t, progress)
+    t
+end
+
+# What every target of one model shares: the coordinates, the cells' effects and endpoints, and the centre layout,
+# all validated once. It also keeps the queries the validation prepared, which the first target uses.
+function target_analysis(built, plan, cells::NamedTuple, noise_log_scale)
     R = ReactiveKernelsPPL
     layout = built.layout
     d = layout.total
@@ -956,10 +964,33 @@ function Target(built, plan; cells::Union{Nothing,NamedTuple}, noise_log_scale::
         end
         _check_prior_reads(query, u0, effects, names)
     end
+    centre = centre_layout(built, plan, cells, blocks, effects)
+    (; names, effects, form, coupled, blocks, locations, log_scales, wanted, selection, single, noise, u0, query,
+       exemplar, centre)
+end
 
+# A target from the shared analysis `a`. The first target uses the queries the analysis prepared. A replicate
+# (`fresh = true`) prepares queries of its own, since prepared queries keep work space, and evaluates its own exemplars,
+# but repeats none of the analysis: listing the model's values and laying out the centre candidates can take far
+# longer than preparing a query.
+function analysed_target(a, built, plan, backend; fresh::Bool = false)
+    R = ReactiveKernelsPPL
+    (; names, effects, form, coupled, blocks, locations, log_scales, wanted, selection, single, noise) = a
+    query, exemplar, centre = a.query, a.exemplar, a.centre
+    # A preparation may keep its exemplar point: each target has its own.
+    u0 = fresh ? copy(a.u0) : a.u0
+    d, J = length(u0), length(effects)
+    if fresh && query !== nothing
+        query = R.prepare_query(built, plan, selection)
+        exemplar = _query_values(query, single, u0)
+    end
+    if fresh && centre.query !== nothing
+        q, c0 = R.prepare_query(built, plan, Tuple(centre.wanted)), copy(centre.u0)
+        centre = merge(centre, (; query = q, u0 = c0, exemplar = _query_values(q, length(centre.wanted) == 1, c0)))
+    end
     state = TargetPreparation(nothing)
-    centres = target_centres(centre_layout(built, plan, cells, blocks, effects), state)
-    replicate = () -> Target(built, plan; cells, noise_log_scale, backend, prepare = true)
+    centres = target_centres(centre, state)
+    replicate = () -> prepare_target!(analysed_target(a, built, plan, backend; fresh = true))
     density = PreparedSamplerDensity(nothing, state)
     if isempty(wanted)
         prior = ConstantPrior(blocks, locations, log_scales)
@@ -987,6 +1018,5 @@ function Target(built, plan; cells::Union{Nothing,NamedTuple}, noise_log_scale::
             pullback.prepared = prepared
         end
     end
-    prepare && prepare_target!(t, progress)
     t
 end
