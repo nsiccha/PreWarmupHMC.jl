@@ -410,7 +410,8 @@ end
                 @test ra.stepsize == rb.stepsize && ra.n_divergent_samples == rb.n_divergent_samples
                 @test ra.sampling_evaluation_counter == rb.sampling_evaluation_counter
             end
-            for k in (:stop_reason, :cut, :checks, :ess_bulk, :ess_tail, :rhat, :n_samples, :n_divergent_samples,
+            for k in (:stop_reason, :cut, :checks, :ess_bulk, :ess_tail, :rhat, :rhat_all, :n_samples, :n_divergent_samples,
+                      :kstride, :stored_cut, :stored_cut_all, :cut_all, :criteria, :evidence_met, :validation,
                       :lockstep_gradient_calls, :initialization_gradient_calls, :online_lockstep_gradient_calls,
                       :result_gradient_calls, :sampling_gradient_calls, :retained_sampling_gradient_calls,
                       :completed_chain_indices, :chains, :seeds, :first_stage, :settings)
@@ -426,6 +427,114 @@ end
              stop_requested = () -> looks[] >= k)
         end
         lists_checkpoint(dir) = readdir(dir) == ["cp_latest.jls"]
+
+        @testset "complete prefixes, including a lagging chain" begin
+            driver = Base.get_extension(PreWarmupHMC, :PreWarmupHMCWarmupHMCExt)
+            ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
+            settings = (; ess = 100.0, rhat = 1.01)
+            rng = Xoshiro(1234)
+            X = [[randn(rng, 3) for _ in 1:1024] for _ in 1:4]
+            full(X, limits = settings) = driver.chart_evidence(ext, X, length.(X), 2, limits)
+            clean = full(X)
+            @test clean.evidence_met && clean.stored_cut == clean.stored_cut_all == 512
+            row = [1024.0, 4, 0, clean.ess_bulk, clean.ess_tail, clean.rhat, clean.rhat_all, NaN]
+            unit = driver.chart_evidence(ext, X, length.(X), 1, settings; row)
+            @test unit.evidence_met && unit.stored_cut == unit.stored_cut_all == 1024
+            @test unit.criteria == clean.criteria
+            early = driver.chart_evidence(ext, X, zeros(Int, 4), 1, settings; row = fill(NaN, 8))
+            @test !early.evidence_met && early.stored_cut == early.cut_all == 0
+            @test all(isnothing, early.criteria) && isnan(early.ess_bulk)
+            @test full(X, (; settings.ess, rhat = clean.rhat)).criteria.rhat === false
+            @test full(X, (; ess = min(clean.ess_bulk, clean.ess_tail), settings.rhat)).evidence_met
+            @test ext.online_ess_tests(100, 99, 1.0, 100, 1.01) == (true, false, true)
+            @test ext.online_ess_tests(99, 100, 1.01, 100, 1.01) == (false, true, false)
+            for lagging in (false, true)
+                Y = deepcopy(X)
+                lagging && resize!(Y[4], 384)
+                chain = lagging ? 4 : 1
+                for i in 2:2:length(Y[chain])
+                    Y[chain][i][1] += 2
+                end
+                stored = [x[1:2:end] for x in Y]
+                @test driver.chart_evidence(ext, stored, length.(stored), 1, settings).evidence_met
+                bad = full(Y)
+                @test !bad.evidence_met && bad.stored_cut == 512
+                if lagging
+                    @test bad.cut_all == 384 && bad.stored_cut_all == 192
+                    @test bad.criteria.rhat && !bad.criteria.rhat_all && bad.rhat_all >= settings.rhat
+                else
+                    @test !bad.criteria.ess_bulk && !bad.criteria.ess_tail && !bad.criteria.rhat
+                    @test isnan(bad.rhat_all) && bad.criteria.rhat_all === nothing
+                end
+                Y[chain][2][3] = NaN
+                invalid = full(Y)
+                @test !invalid.evidence_met
+                @test lagging ? invalid.criteria.finite_all === false : invalid.criteria.finite === false
+            end
+        end
+
+        @testset "a thinned screen can finish, continue, stop and resume at the same barrier" begin
+            driver = Base.get_extension(PreWarmupHMC, :PreWarmupHMCWarmupHMCExt)
+            ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
+            settings = PreWarmupHMC.default_settings(t8; chains = n8, ess = 40.0, rhat = 1.1, capacity = 128, look = 256)
+            function sample(dir, threads; resume = true, observe = nothing, kwargs...)
+                p = driver.ChartProgress(nothing, observe)
+                Base.invokelatest(driver.run_chart, p, [Xoshiro(100 + i) for i in 1:n8], t8, threads;
+                                  settings, init = pool8, checkpoint_dir = dir, resume, kwargs...)
+            end
+            path(dir) = joinpath(dir, driver.CHECKPOINT)
+            good = mktempdir()
+            guard = stopping_after_checks(20)
+            ref = sample(good, 1; resume = false, guard.stop_requested, observe = guard.on_progress)
+            c = ref.completion
+            @test c.quorum_met && c.evidence_met && c.kstride > 1 && c.stored_cut == cld(c.cut, c.kstride)
+            @test c.criteria.rhat_all && c.rhat_all < settings.rhat
+            P = reduce(hcat, map(r -> r.posterior_position, ref.results))
+            @test ext.online_ess_rhat(P, fill(true, length(ref.results)), c.cut) ==
+                  (c.ess_bulk, c.ess_tail, c.rhat, true)
+            same_run(sample(good, 2), ref)
+
+            # Interrupt immediately before committing the passing look. Resume on other threads.
+            dir, crash = mktempdir(), ErrorException("before confirmation")
+            interrupt(event) = event.look === nothing || !(event.look.rhat_all < settings.rhat) || throw(crash)
+            @test refusal(() -> sample(dir, 2; resume = false, checkpoint_interval = 1e-9, observe = interrupt)) === crash
+            before = driver.deserialize(path(dir))
+            @test !before.finished && before.state.kstride > 1
+            same_run(sample(dir, 2), ref)
+
+            # Shift intervening draws of alternating chains apart. Every stored point and future step stays
+            # identical. The driver must reject the first passing screen and take another stretch if allowed.
+            function shift!(saved)
+                for chain in eachindex(saved.X), i in 2:2:length(saved.X[chain])
+                    saved.X[chain][i][1] += isodd(chain) ? 100 : -100
+                end
+                saved
+            end
+            shift!(before)
+            function partial(dir, threads, calls)
+                polls = Ref(0)
+                err = refusal(() -> sample(dir, threads; stop_requested = () -> (polls[] += 1) > calls))
+                @test err isa WarmupHMC.CompletionQuorumError
+                @test err.outcome.completion.stop_reason === :stopped && !err.outcome.completion.evidence_met
+                err.outcome
+            end
+            other = mktempdir()
+            driver.atomic_serialize(path(dir), before)
+            driver.atomic_serialize(path(other), before)
+            first_stop = partial(dir, 1, 1).completion
+            @test first_stop.validation.rejected == 1 && !first_stop.criteria.rhat
+            saved = driver.deserialize(path(dir))
+            @test !saved.finished && saved.state.phase == 3 && saved.validation.next_at > sum(saved.state.kept)
+            longer = partial(dir, 2, 1)
+            @test longer.completion.online_lockstep_gradient_calls > first_stop.online_lockstep_gradient_calls
+            same_run(longer, partial(other, 1, 2))
+
+            # Earlier finished saves have only the screen. They have no resumable pre-finish state.
+            legacy = Base.structdiff(driver.deserialize(path(good)), (; evidence = nothing, validation = nothing))
+            driver.atomic_serialize(path(good), shift!(legacy))
+            e = refusal(() -> sample(good, 1))
+            @test e isa WarmupHMC.CompletionQuorumError && e.outcome.completion.stop_reason === :diagnostics_unmet
+        end
 
         @testset "checkpoint_dir: a stopped run resumed from its save draws what one unstopped run draws" begin
             ref = cold8[]

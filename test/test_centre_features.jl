@@ -859,8 +859,9 @@ end
     binding = PAIR_CENTRE_MODEL(; noise, x) | (; y)
     plan = binding isa ReactiveKernelsPPL.StructuralPlan ? binding : bind_data(binding)
     built = build_kernel(plan)
-    # `authored_values` lists the tuple with a number's shape.
-    @test any(v -> v.name === :pair, ReactiveKernelsPPL.authored_values(built, plan))
+    # Before ReactiveKernelsPPL 0.2.74, `authored_values` lists the tuple `pair`
+    # with a number's shape; since then it lists no tuple. Either way, the pool
+    # must leave it out.
     cell = (; location = 0.0, log_scale = 0.0, target = 0.0, coupled = true)
     t = Target(built, plan; cells = (; z = cell))
     names = PreWarmupHMC.centre_candidate_names(t)

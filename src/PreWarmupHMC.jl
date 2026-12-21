@@ -451,7 +451,7 @@ that ended it counts them), 0 without a run.
 function daily_result end
 
 """
-    online_step(entries, seeds, state; stop = false, data = entries.inputs.data, carried = nothing) -> (state, reports)
+    online_step(entries, seeds, state; stop = false, defer_thinned = false, data = entries.inputs.data, carried = nothing) -> (state, reports)
 
 The step entry of [`online_entries`](@ref): from `state` to the next report point, with one seed per chain and runtime
 `data`. `reports` holds `finished`, `progress`, `learning`, the `trace` row of the learning segment that ended in the
@@ -509,6 +509,11 @@ The stream ends on its evidence: the chains that count (at least half the median
 `settings.ess` in bulk and tail ESS with R-hat below `settings.rhat`, and every chain with at least 8 kept draws, counted
 or not, agrees with them (their R-hat, each cut to the fewest, is below `settings.rhat` too). A chain left out for
 lagging therefore holds the end until its draws agree; one still warming up, with fewer than 8, does not.
+
+Standalone entries apply these tests to the bounded store. The chart sampler in WarmupHMC keeps the full
+history and sets `defer_thinned = true`. With this option a passing check at `state.kstride > 1` leaves the
+stream open. Under the standard rule `reports.look_row[7] < settings.rhat` signals a passing check. The host
+checks the complete prefixes, then calls with `stop = true` to finish at the same barrier or continues sampling.
 
 With `carried = (; ess_carried, mean_c, sd_c)` from the daily update's weighing ([`daily_weigh`](@ref)) and
 `ess_carried > 0`, the end is rule B instead: the counted chains' bulk and tail ESS reach the shortfall
@@ -580,7 +585,7 @@ call: `parts[i]` holds the chains `groups[i]`. No chain may be in two groups. Th
 function online_join end
 
 """
-    online_coordinate(E, seeds, record; stop = false, data = E.inputs.data, carried = nothing) -> (record, reports)
+    online_coordinate(E, seeds, record; stop = false, defer_thinned = false, data = E.inputs.data, carried = nothing) -> (record, reports)
 
 The work at a barrier, for entries built with `online_entries(...; groups = true)`. Once every chain has run since the
 last barrier ([`online_group`](@ref), then [`online_join`](@ref)), it does what that phase needs:

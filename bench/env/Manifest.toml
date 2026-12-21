@@ -6,9 +6,9 @@ project_hash = "ada611eb683247c87f1cef1802757c71fc51a680"
 
 [[deps.ADTypes]]
 deps = ["PrecompileTools"]
-git-tree-sha1 = "629de23e1c16911b439dabd2303c08af9575b226"
+git-tree-sha1 = "019c53d956dbcded3fd425d05f923dd126e41778"
 uuid = "47edcb42-4c32-4615-8424-f2b9edc5f35b"
-version = "1.24.0"
+version = "1.25.0"
 weakdeps = ["ChainRulesCore", "ConstructionBase", "EnzymeCore"]
 
     [deps.ADTypes.extensions]
@@ -84,9 +84,9 @@ version = "1.1.1"
 
 [[deps.ArrayInterface]]
 deps = ["Adapt", "LinearAlgebra"]
-git-tree-sha1 = "1aec1ff0dcaa83a484e7f72097562fa3102c6722"
+git-tree-sha1 = "9b025f0bb87251c579ae2635fb300ee47c4befa4"
 uuid = "4fba245c-0d91-5ea0-9b3e-6abc04ee57a9"
-version = "7.30.2"
+version = "7.31.0"
 
     [deps.ArrayInterface.extensions]
     ArrayInterfaceAMDGPUExt = "AMDGPU"
@@ -97,6 +97,7 @@ version = "7.30.2"
     ArrayInterfaceChainRulesCoreExt = "ChainRulesCore"
     ArrayInterfaceChainRulesExt = "ChainRules"
     ArrayInterfaceFillArraysExt = "FillArrays"
+    ArrayInterfaceForwardDiffExt = "ForwardDiff"
     ArrayInterfaceGPUArraysCoreExt = "GPUArraysCore"
     ArrayInterfaceGPUArraysCoreTrackerExt = ["GPUArraysCore", "Tracker"]
     ArrayInterfaceMetalExt = "Metal"
@@ -104,6 +105,8 @@ version = "7.30.2"
     ArrayInterfaceSparseArraysExt = "SparseArrays"
     ArrayInterfaceStaticArraysCoreExt = "StaticArraysCore"
     ArrayInterfaceTrackerExt = "Tracker"
+    ArrayInterfaceUnitfulExt = "Unitful"
+    FixedSizeArraysExt = "FixedSizeArrays"
 
     [deps.ArrayInterface.weakdeps]
     AMDGPU = "21141c5a-9bdb-4563-92ae-f87d6854732e"
@@ -114,12 +117,15 @@ version = "7.30.2"
     ChainRules = "082447d4-558c-5d27-93f4-14fc19e9eca2"
     ChainRulesCore = "d360d2e6-b24c-11e9-a2a3-2a2ae2dbcce4"
     FillArrays = "1a297f60-69ca-5386-bcde-b61e274b549b"
+    FixedSizeArrays = "3821ddf9-e5b5-40d5-8e25-6813ab96b5e2"
+    ForwardDiff = "f6369f11-7733-5829-9624-2563aa707210"
     GPUArraysCore = "46192b85-c4d5-4398-a991-12ede77f4527"
     Metal = "dde4c033-4e86-420c-a63e-0dd931031962"
     ReverseDiff = "37e2e3b7-166d-5795-8a7a-e32c996b4267"
     SparseArrays = "2f01184e-e22b-5df5-ae63-d93ebab69eaf"
     StaticArraysCore = "1e83bf80-4336-4d27-bf5d-d5a4f845583c"
     Tracker = "9f7883ad-71c0-57eb-9f7f-b5c9e6d3789c"
+    Unitful = "1986cc42-f94f-5a68-af5c-568840ba703d"
 
 [[deps.Artifacts]]
 uuid = "56f22d72-fd6d-98f1-02f0-08ddc0907c33"
@@ -171,9 +177,9 @@ uuid = "8bf52ea8-c179-5cab-976a-9e18b702a9bc"
 
 [[deps.ChainRulesCore]]
 deps = ["LinearAlgebra"]
-git-tree-sha1 = "030ee8cc3fefa2ce97061a469bc15154c45e93a4"
+git-tree-sha1 = "cf1bca728534acd6e1231b1e5d0886d80679003b"
 uuid = "d360d2e6-b24c-11e9-a2a3-2a2ae2dbcce4"
-version = "1.26.10"
+version = "1.27.0"
 weakdeps = ["SparseArrays"]
 
     [deps.ChainRulesCore.extensions]
@@ -213,9 +219,10 @@ weakdeps = ["Dates", "LinearAlgebra"]
     CompatLinearAlgebraExt = "LinearAlgebra"
 
 [[deps.CompilerCaching]]
-git-tree-sha1 = "f80e5ffe58f8bff990ef9a3bd0e937818329ba2d"
+deps = ["LMDB", "SHA", "Scratch"]
+git-tree-sha1 = "0f908053cfe58c897db49138c0dcece3cc9d35ed"
 uuid = "9db33cc3-5358-4881-8759-fa4194144afd"
-version = "0.4.5"
+version = "0.6.1"
 
 [[deps.CompilerSupportLibraries_jll]]
 deps = ["Artifacts", "Libdl"]
@@ -275,9 +282,9 @@ version = "1.1.0"
 
 [[deps.DiffRules]]
 deps = ["IrrationalConstants", "LogExpFunctions", "NaNMath", "Random", "SpecialFunctions"]
-git-tree-sha1 = "6a4a3d254ca35fe9b35e456c66589228514d6a01"
+git-tree-sha1 = "b01a2fc5a3eded561ebf5c48d1ba002e229757e5"
 uuid = "b552c78f-8df3-52c6-915a-8e097449b14b"
-version = "1.18.0"
+version = "1.18.1"
 
 [[deps.DifferentiationInterface]]
 deps = ["ADTypes", "LinearAlgebra"]
@@ -516,9 +523,9 @@ version = "2.33.0"
 
 [[deps.ForwardDiff]]
 deps = ["CommonSubexpressions", "DiffResults", "DiffRules", "LinearAlgebra", "LogExpFunctions", "NaNMath", "Preferences", "Printf", "Random", "SpecialFunctions"]
-git-tree-sha1 = "a6fec1fb7a2cebfa203852419f4f7bdd3f9a8b38"
+git-tree-sha1 = "ba05449e1d19e1ddcfcaa9aa9e2831a47e730d10"
 uuid = "f6369f11-7733-5829-9624-2563aa707210"
-version = "1.5.0"
+version = "1.5.1"
 weakdeps = ["StaticArrays"]
 
     [deps.ForwardDiff.extensions]
@@ -531,9 +538,9 @@ version = "1.1.3"
 
 [[deps.FunctionWrappersWrappers]]
 deps = ["FunctionWrappers", "PrecompileTools", "SciMLPublic"]
-git-tree-sha1 = "2bcce3ad6f6977d617928d7707fdc86ac83cce03"
+git-tree-sha1 = "5f82694f8e185a52a868ee633ff2e8f3a6eb17f4"
 uuid = "77dc65aa-8811-40c2-897b-53d922fa7daf"
-version = "1.13.0"
+version = "1.13.1"
 
     [deps.FunctionWrappersWrappers.extensions]
     FunctionWrappersWrappersEnzymeExt = ["Enzyme", "EnzymeCore"]
@@ -555,10 +562,10 @@ uuid = "46192b85-c4d5-4398-a991-12ede77f4527"
 version = "0.2.2"
 
 [[deps.GPUCompiler]]
-deps = ["CompilerCaching", "ExprTools", "InteractiveUtils", "LLVM", "Libdl", "Logging", "PrecompileTools", "Preferences", "REPL", "ScopedValues", "TOML", "Tracy", "UUIDs", "tree_sitter_gcn_jll", "tree_sitter_llvm_jll", "tree_sitter_ptx_jll", "tree_sitter_spirv_jll"]
-git-tree-sha1 = "eee8d7640bdb6547f6cce66a5fec1faf6c3f1165"
+deps = ["CompilerCaching", "ExprTools", "GPUToolbox", "InteractiveUtils", "LLVM", "Libdl", "Logging", "PrecompileTools", "Preferences", "REPL", "ScopedValues", "TOML", "Tracy", "UUIDs", "tree_sitter_gcn_jll", "tree_sitter_llvm_jll", "tree_sitter_ptx_jll", "tree_sitter_spirv_jll"]
+git-tree-sha1 = "eecc053be187c70a8d9e5dd6dfecfcb7b2bd2bf9"
 uuid = "61eb1bfa-7361-4325-ad38-22787b887f55"
-version = "2.26.0"
+version = "2.32.0"
 
     [deps.GPUCompiler.extensions]
     CthulhuExt = "Cthulhu"
@@ -574,11 +581,17 @@ version = "2.26.0"
     SPIRV_LLVM_Backend_jll = "4376b9bf-cff8-51b6-bb48-39421dff0d0c"
     SPIRV_LLVM_Translator_jll = "4a5d46fc-d8cf-5151-a261-86b458210efb"
 
+[[deps.GPUToolbox]]
+deps = ["Random"]
+git-tree-sha1 = "7ea96f40f401ed597c6f58978a813db666403cae"
+uuid = "096a3bc2-3ced-46d0-87f4-dd12716f4bfc"
+version = "3.10.0"
+
 [[deps.Gamma]]
 deps = ["LogExpFunctions"]
-git-tree-sha1 = "462ab5e6578928370f632705e96af82f6c1c09a1"
+git-tree-sha1 = "03533a5f60c8592bc2c9d116350a3625d74dadc1"
 uuid = "a0844989-3bd2-4988-8bea-c9407ab0941b"
-version = "1.2.1"
+version = "1.2.2"
 
 [[deps.HashArrayMappedTries]]
 git-tree-sha1 = "2eaa69a7cab70a52b9687c8bf950a5a93ec895ae"
@@ -653,9 +666,9 @@ version = "1.13.4"
 
 [[deps.LLVM]]
 deps = ["CEnum", "LLVMExtra_jll", "Libdl", "PrecompileTools", "Preferences", "Printf", "ScopedValues", "Unicode"]
-git-tree-sha1 = "a7194836881da153a30564349b1ba85e12515268"
+git-tree-sha1 = "4fea21d320d15676c4c2a459c7d62bcaccdf1c13"
 uuid = "929cbde3-209d-540e-8aea-75f648917ca0"
-version = "10.8.2"
+version = "10.12.0"
 
     [deps.LLVM.extensions]
     BFloat16sExt = "BFloat16s"
@@ -666,9 +679,21 @@ version = "10.8.2"
 
 [[deps.LLVMExtra_jll]]
 deps = ["Artifacts", "JLLWrappers", "Libdl", "TOML"]
-git-tree-sha1 = "3fb7b7a73ff49f9c3820b536949c5bdaf7b807da"
+git-tree-sha1 = "3947838924cb6298caf1998fadf052583e1cb622"
 uuid = "dad2f222-ce93-54a1-a47d-0025e8a3acab"
-version = "0.0.61+0"
+version = "0.0.62+0"
+
+[[deps.LMDB]]
+deps = ["CEnum", "LMDB_jll"]
+git-tree-sha1 = "e0458fb636498ce6b14ca34a646885afac53c7e8"
+uuid = "11f193de-5e89-5f17-923a-7d207d56daf9"
+version = "3.0.2"
+
+[[deps.LMDB_jll]]
+deps = ["Artifacts", "JLLWrappers", "Libdl"]
+git-tree-sha1 = "005ee77e91d122bf6813ba20e3f6147feaf87a74"
+uuid = "6206cf0b-f360-5984-af49-5437264c140e"
+version = "1.0.4+0"
 
 [[deps.LayoutPointers]]
 deps = ["ArrayInterface", "LinearAlgebra", "ManualMemory", "SIMDTypes", "Static", "StaticArrayInterface"]
@@ -811,11 +836,11 @@ version = "2025.12.2"
 
 [[deps.MutatingFunctions]]
 deps = ["LinearAlgebra", "Random", "Statistics"]
-git-tree-sha1 = "358e44a0221f3642ad750ce0665d4b09bee319a6"
-repo-rev = "0a288a655832b7cd8fe45907cd5af6c8ba92c743"
+git-tree-sha1 = "676855aadd7a23cac96f3e0a72bb8b4a813773fe"
+repo-rev = "7f029c3e7e7bae54c2cda8ff41c3b0d20bc359da"
 repo-url = "https://github.com/nsiccha/MutatingFunctions.jl.git"
 uuid = "8a4c2d94-4b3b-4f9e-be63-a3c0cd816e3a"
-version = "0.1.6"
+version = "0.1.10"
 
 [[deps.NLSolversBase]]
 deps = ["ADTypes", "DifferentiationInterface", "FiniteDiff", "LinearAlgebra"]
@@ -831,9 +856,13 @@ version = "0.4.3"
 
 [[deps.NaNMath]]
 deps = ["OpenLibm_jll"]
-git-tree-sha1 = "676c0f1c1c34224d6869675047a54b42fdc7b8c5"
+git-tree-sha1 = "d11a866698b49e2f1e7dd718621d0fb82e338b42"
 uuid = "77ba4419-2d1f-58cd-9bb1-8ffee604a2e3"
-version = "1.1.5"
+version = "1.2.0"
+weakdeps = ["ChainRulesCore"]
+
+    [deps.NaNMath.extensions]
+    ChainRulesCoreExt = "ChainRulesCore"
 
 [[deps.NearestNeighbors]]
 deps = ["AbstractTrees", "Distances", "StaticArrays"]
@@ -847,15 +876,15 @@ version = "1.2.0"
 
 [[deps.ObjectFile]]
 deps = ["Reexport", "StructIO"]
-git-tree-sha1 = "23c4d109603f7a7bfe888c1f63c5ab7be6183d0b"
+git-tree-sha1 = "98d20457b0be22224b2982e1297de25386ebacd4"
 uuid = "d8793406-e978-5875-9003-1fc021f44a92"
-version = "0.5.1"
+version = "0.6.4"
 
 [[deps.OhMyThreads]]
-deps = ["BangBang", "ChunkSplitters", "ScopedValues", "StableTasks", "TaskLocalValues"]
-git-tree-sha1 = "a73a90d87e3f941f5084d34d56934c2fb59dd9b1"
+deps = ["BangBang", "ChunkSplitters", "ScopedValues", "StableTasks", "TaskLocalValues", "ThreadTeams"]
+git-tree-sha1 = "fdf71280d53876caf7fa5b07e81f8fb3fe431446"
 uuid = "67456a42-1dca-4109-a031-0a68de7e3ad5"
-version = "0.8.9"
+version = "0.8.10"
 weakdeps = ["Markdown", "ProgressMeter"]
 
     [deps.OhMyThreads.extensions]
@@ -944,11 +973,11 @@ uuid = "bac558e1-5e72-5ebc-8fee-abe8a469f55d"
 version = "2.0.3"
 
 [[deps.OutputSignatures]]
-git-tree-sha1 = "939d96e21d0a99881d6810d3371422134b44ae3d"
-repo-rev = "fbb9bedbd8710d3284791ab52d1df0361443bbdf"
+git-tree-sha1 = "42d2437c263d97fa972a4ab7c2160f26c1ae514f"
+repo-rev = "339896c3bd4fb00d5b8f61a8b433a48f63499507"
 repo-url = "https://github.com/nsiccha/OutputSignatures.jl.git"
 uuid = "86cfaae4-1704-4c69-ba62-d919d81ae5f8"
-version = "0.1.8"
+version = "0.1.10"
 weakdeps = ["LinearAlgebra", "LogExpFunctions", "Statistics"]
 
     [deps.OutputSignatures.extensions]
@@ -1018,7 +1047,7 @@ version = "0.2.4"
 deps = ["ADTypes", "DifferentiationInterface", "Enzyme", "LineSearches", "LinearAlgebra", "PrecompileTools", "Preferences", "ReactiveKernels", "ReactiveKernelsPPL", "Serialization", "Statistics"]
 path = "../.."
 uuid = "43c545f7-d0b4-41fe-bd80-6887ff200c43"
-version = "0.1.51"
+version = "0.1.54"
 weakdeps = ["ReactiveKernelMethods", "Treebars", "WarmupHMC"]
 
     [deps.PreWarmupHMC.extensions]
@@ -1027,9 +1056,9 @@ weakdeps = ["ReactiveKernelMethods", "Treebars", "WarmupHMC"]
 
 [[deps.PreallocationTools]]
 deps = ["Adapt", "ArrayInterface", "PrecompileTools", "SciMLPublic"]
-git-tree-sha1 = "cd00e28071a75c98664663f87c2ae447d25c0503"
+git-tree-sha1 = "79e23335ece7f593ab14f2d6490ae34979413f22"
 uuid = "d236fae5-4411-538c-8e31-a6e3d9e00b46"
-version = "1.7.1"
+version = "1.7.2"
 
     [deps.PreallocationTools.extensions]
     PreallocationToolsEnzymeCoreExt = "EnzymeCore"
@@ -1120,11 +1149,11 @@ version = "1.6.0"
 
 [[deps.ReactiveKernelMethods]]
 deps = ["LinearAlgebra", "LogDensityProblems", "LogExpFunctions", "MutatingFunctions", "PrecompileTools", "Random", "ReactiveKernels", "RuntimeGeneratedFunctions", "SpecialFunctions", "Treebars"]
-git-tree-sha1 = "01ca1d0bc858168a4c6363ce122d6f17a44995f8"
-repo-rev = "407f78809eaf7585d2d93bbbfdd3b5f9042cc5d4"
+git-tree-sha1 = "849bd95dd70f34c450211d5fbb9a01b5ecc967f9"
+repo-rev = "8587989d0aaaad1ace9d5281e6faa15fbb209a55"
 repo-url = "https://github.com/nsiccha/ReactiveKernelMethods.jl.git"
 uuid = "5337a054-8c84-4baa-b1c0-323172177eff"
-version = "0.1.74"
+version = "0.1.76"
 
     [deps.ReactiveKernelMethods.extensions]
     ReactiveKernelMethodsBRMExt = "BayesianRegressionModels"
@@ -1138,11 +1167,11 @@ version = "0.1.74"
 
 [[deps.ReactiveKernels]]
 deps = ["DiffRules", "DifferentiationInterface", "EnzymeCore", "InteractiveUtils", "InverseFunctions", "LinearAlgebra", "LogExpFunctions", "OutputSignatures", "PrecompileTools", "Preferences", "Profile", "Random", "Random123", "RuntimeGeneratedFunctions", "SHA", "SLEEFPirates", "Treebars"]
-git-tree-sha1 = "f0bfdf6dc1c5fe94922c0b60fc293b09fb48a824"
-repo-rev = "74b6763eebd5591013512fffee7ff9f25d918789"
+git-tree-sha1 = "8d40c9a681e605d773235aac2755a0d4f5000389"
+repo-rev = "9c1e7b0d333150a57cfffd54f84b981a286266fc"
 repo-url = "https://github.com/nsiccha/ReactiveKernels.jl.git"
 uuid = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
-version = "0.2.71"
+version = "0.2.188"
 
     [deps.ReactiveKernels.extensions]
     ReactiveKernelsAbstractFFTsExt = "AbstractFFTs"
@@ -1174,20 +1203,20 @@ version = "0.2.71"
 
 [[deps.ReactiveKernelsDistributionKernels]]
 deps = ["LinearAlgebra", "LogExpFunctions", "ReactiveKernels", "SpecialFunctions"]
-git-tree-sha1 = "1653e5a850ed7bb8b79def5813451b49922bb511"
-repo-rev = "74b6763eebd5591013512fffee7ff9f25d918789"
+git-tree-sha1 = "82565053c959f1e784fff9f72ff9b31c90cbeb41"
+repo-rev = "9c1e7b0d333150a57cfffd54f84b981a286266fc"
 repo-subdir = "packages/ReactiveKernelsDistributionKernels"
 repo-url = "https://github.com/nsiccha/ReactiveKernels.jl.git"
 uuid = "4b169cd9-fc12-43fd-ba39-43e54ed8db7a"
-version = "0.1.38"
+version = "0.1.39"
 
 [[deps.ReactiveKernelsPPL]]
 deps = ["Compat", "DataAPI", "LinearAlgebra", "LogExpFunctions", "MutatingFunctions", "PrecompileTools", "ReactiveKernels", "ReactiveKernelsDistributionKernels", "Serialization", "SparseArrays", "SpecialFunctions", "Statistics", "Treebars"]
-git-tree-sha1 = "3b75bba0a95f63b0ecb6db2968d7a5ca13dbd5fa"
-repo-rev = "5ea2d50016db1f11ed76e192f83426d3422bcb6c"
+git-tree-sha1 = "a66e6a02718b4cd921f9d36d927eeb5c326cca25"
+repo-rev = "50710b9b6a435704ace3133a9231709c4b7de41b"
 repo-url = "https://github.com/nsiccha/ReactiveKernelsPPL.jl.git"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
-version = "0.2.67"
+version = "0.2.111"
 
     [deps.ReactiveKernelsPPL.extensions]
     ReactiveKernelsPPLCategoricalArraysExt = "CategoricalArrays"
@@ -1228,9 +1257,9 @@ version = "1.4.0"
 
 [[deps.RecursiveArrayTools]]
 deps = ["Adapt", "ArrayInterface", "GPUArraysCore", "LinearAlgebra", "PrecompileTools", "RecipesBase", "SciMLPublic", "SciMLStructures", "StaticArraysCore", "SymbolicIndexingInterface"]
-git-tree-sha1 = "6d0629784a7e08a220a9ef4c47d0e678ecad515f"
+git-tree-sha1 = "88e064dddcbbff2068bb70c707be7946883a0571"
 uuid = "731186ca-8d62-57ce-b412-fbd966d074cd"
-version = "4.6.0"
+version = "4.6.2"
 
     [deps.RecursiveArrayTools.extensions]
     RecursiveArrayToolsCUDAExt = "CUDA"
@@ -1273,11 +1302,15 @@ version = "1.2.2"
 
 [[deps.ReparametrizableDistributions]]
 deps = ["Distributions", "LinearAlgebra", "LogExpFunctions", "SpecialFunctions"]
-git-tree-sha1 = "8de792c99cec4f058f2fe3101f9bce4fc7764193"
-repo-rev = "1d7b0a1d2a8d5b2e7a3a6a0f45ddd62524943b89"
+git-tree-sha1 = "ab3e89ec3036b3d02211ac47bdc8011e22e0fbf0"
+repo-rev = "6c683e662dcd651df98860770aee6ceb15cf04fb"
 repo-url = "https://github.com/nsiccha/ReparametrizableDistributions.jl.git"
 uuid = "7d03e222-df96-4b80-bcdc-d089be88b5f2"
-version = "0.3.1"
+version = "0.3.5"
+weakdeps = ["ReactiveKernels"]
+
+    [deps.ReparametrizableDistributions.extensions]
+    ReactiveKernelsExt = "ReactiveKernels"
 
 [[deps.Requires]]
 deps = ["UUIDs"]
@@ -1299,9 +1332,9 @@ version = "0.5.2+0"
 
 [[deps.Roots]]
 deps = ["Accessors", "CommonSolve", "Printf"]
-git-tree-sha1 = "527efb2e4173311676bf3b2d603ba88d9f0f19c0"
+git-tree-sha1 = "81bca0c354cad72c2f6ddf6c57ef7f968ee2e80f"
 uuid = "f2b01f46-fcfa-551c-844a-d8ac1e96c665"
-version = "3.0.16"
+version = "3.0.18"
 
     [deps.Roots.extensions]
     RootsChainRulesCoreExt = "ChainRulesCore"
@@ -1398,9 +1431,9 @@ version = "3.59.1"
 
 [[deps.SciMLLogging]]
 deps = ["Logging", "LoggingExtras", "PrecompileTools", "Preferences"]
-git-tree-sha1 = "3aafee7edc2ec7e71f50dcc6816cb031fac390a0"
+git-tree-sha1 = "37bb11df8581d85862d6ba730620604ce3381d98"
 uuid = "a6db7da4-7206-11f0-1eab-35f2a5dbe1d1"
-version = "2.1.0"
+version = "2.1.1"
 weakdeps = ["Tracy"]
 
     [deps.SciMLLogging.extensions]
@@ -1424,9 +1457,9 @@ version = "1.30.4"
 
 [[deps.SciMLPublic]]
 deps = ["PrecompileTools"]
-git-tree-sha1 = "74685afb51732a464fbce79a72708f7c4203ceb7"
+git-tree-sha1 = "d61f5b53292beb784e1e720fe370f7df2d921e18"
 uuid = "431bcebd-1456-4ced-9d72-93c2757fff0b"
-version = "1.3.0"
+version = "1.3.1"
 
 [[deps.SciMLStructures]]
 deps = ["ArrayInterface", "PrecompileTools"]
@@ -1439,6 +1472,12 @@ deps = ["HashArrayMappedTries", "Logging"]
 git-tree-sha1 = "67a144433c4ce877ee6d1ada69a124d6b1ecf7be"
 uuid = "7e506255-f358-4e82-b7e4-beb19740aa63"
 version = "1.6.2"
+
+[[deps.Scratch]]
+deps = ["Dates"]
+git-tree-sha1 = "9b81b8393e50b7d4e6d0a9f14e192294d3b7c109"
+uuid = "6c6a2e73-6563-6170-7368-637461726353"
+version = "1.3.0"
 
 [[deps.Serialization]]
 uuid = "9e88b42a-f829-5b0c-bbe9-9e923198166b"
@@ -1528,9 +1567,9 @@ version = "0.1.7"
 
 [[deps.Static]]
 deps = ["CommonWorldInvalidations", "IfElse", "PrecompileTools", "SciMLPublic"]
-git-tree-sha1 = "474a5283ad435618090122872eea6a8165ea6bcf"
+git-tree-sha1 = "92ea95a62a47c542a6712cbd43bc5c88d558ad30"
 uuid = "aedffcd0-7271-4cad-89d0-dc628f76c6d3"
-version = "1.4.6"
+version = "1.4.7"
 
 [[deps.StaticArrayInterface]]
 deps = ["ArrayInterface", "Compat", "IfElse", "LinearAlgebra", "PrecompileTools", "SciMLPublic", "Static"]
@@ -1592,19 +1631,15 @@ weakdeps = ["ChainRulesCore", "InverseFunctions"]
 
 [[deps.Strided]]
 deps = ["LinearAlgebra", "PrecompileTools", "StridedViews", "TupleTools"]
-git-tree-sha1 = "2eaafa5321ea145357a705a8f4973c61e206fe31"
+git-tree-sha1 = "6ccfc319c44e78e9032221d14bf25d7432f6bc93"
 uuid = "5e0ebb24-38b0-5f93-81fe-25c709ecae67"
-version = "2.6.7"
+version = "2.7.2"
 
     [deps.Strided.extensions]
-    StridedAMDGPUExt = ["AMDGPU", "GPUArrays"]
     StridedGPUArraysExt = "GPUArrays"
-    StridedcuBLASExt = ["GPUArrays", "cuBLAS"]
 
     [deps.Strided.weakdeps]
-    AMDGPU = "21141c5a-9bdb-4563-92ae-f87d6854732e"
     GPUArrays = "0c68f7d7-f131-5f86-a1c3-88cf8149b2d7"
-    cuBLAS = "182d3088-87b7-4494-8cad-fc6afaa545bc"
 
 [[deps.StridedViews]]
 deps = ["LinearAlgebra", "PrecompileTools"]
@@ -1668,9 +1703,9 @@ version = "7.2.1+1"
 
 [[deps.SymbolicIndexingInterface]]
 deps = ["Accessors", "ArrayInterface", "PrecompileTools", "RuntimeGeneratedFunctions", "StaticArraysCore"]
-git-tree-sha1 = "42dd4c193a1bacea5b6adf78b6224de907b06351"
+git-tree-sha1 = "eb4fd91034c45dd05a5074eb1e36527788d3882f"
 uuid = "2efcf032-c050-4f8e-a9bb-153293bab1f5"
-version = "0.3.56"
+version = "0.3.57"
 
     [deps.SymbolicIndexingInterface.extensions]
     SymbolicIndexingInterfacePrettyTablesExt = "PrettyTables"
@@ -1709,6 +1744,16 @@ version = "0.4.9"
 deps = ["InteractiveUtils", "Logging", "Random", "Serialization"]
 uuid = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
+[[deps.ThreadTeams]]
+deps = ["ScopedValues"]
+git-tree-sha1 = "e30136923f19aef37ef20b640c20548127d337d2"
+uuid = "100744f9-5cbb-42a9-938e-f15a20f71997"
+version = "2.0.1"
+weakdeps = ["EnzymeCore"]
+
+    [deps.ThreadTeams.extensions]
+    ThreadTeamsEnzymeCoreExt = "EnzymeCore"
+
 [[deps.Tracy]]
 deps = ["ExprTools", "LibTracyClient_jll", "Libdl"]
 git-tree-sha1 = "73e3ff50fd3990874c59fef0f35d10644a1487bc"
@@ -1729,8 +1774,8 @@ version = "0.1.17"
 
 [[deps.Treebars]]
 deps = ["Dates", "JSON", "OrderedCollections", "PrecompileTools"]
-git-tree-sha1 = "e59e54fc4ff6f8547b0c066e0f3a34e8ba026356"
-repo-rev = "120058163d25121aceab322424f2981ea3842ea9"
+git-tree-sha1 = "a707b46b1ad4ba2749e2342d03fd76a956e96f09"
+repo-rev = "c8f596a172e1313d78a38c6b2f3fc50ffa87b600"
 repo-url = "https://github.com/nsiccha/Treebars.jl.git"
 uuid = "e1e568c4-3a56-40a4-95fa-9b9c6c16fccb"
 version = "0.1.16"
@@ -1765,11 +1810,11 @@ version = "0.21.74"
 
 [[deps.WarmupHMC]]
 deps = ["CRC32c", "Dates", "DifferentiationInterface", "Distributions", "DocStringExtensions", "DynamicHMC", "ElasticArrays", "FillArrays", "InverseFunctions", "JSON", "LinearAlgebra", "LogDensityProblems", "LogExpFunctions", "MCMCDiagnosticTools", "Mmap", "NearestNeighbors", "OnlineStatsBase", "OptimizationBase", "OptimizationOptimJL", "Pathfinder", "PrecompileTools", "Random", "RecipesBase", "ReparametrizableDistributions", "SciMLBase", "SciMLOperators", "Serialization", "SparseConnectivityTracer", "Statistics", "StatsBase", "TSVD", "Treebars"]
-git-tree-sha1 = "c6a98373cccdadcd1da271cc127742849ea3a25c"
-repo-rev = "4688ada805d3d282df80e023e83fa60daf2cb568"
+git-tree-sha1 = "2392691f168ce6673b0d06679c53330613f9f97c"
+repo-rev = "13f9d1a84f05cc81c28c33a09e0a316570afc516"
 repo-url = "https://github.com/nsiccha/WarmupHMC.jl.git"
 uuid = "60658175-6863-4866-a322-ab51a11c0cfe"
-version = "0.3.47"
+version = "0.3.48"
 weakdeps = ["Enzyme"]
 
     [deps.WarmupHMC.extensions]

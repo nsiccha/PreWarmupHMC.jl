@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.56
+
+- Chart completion now checks bulk and tail ESS and both R-hat tests on the complete draw prefixes before
+  reporting success. Sampling continues when only the thinned store passes. Completion reports full diagnostics,
+  stored lengths, stride and failed criteria. Checkpoints preserve the next check after a rejection.
+- Rebuild emitted step and coordinator entries for the new `defer_thinned` input. Its default is false.
+  Standalone entries and daily updates keep their bounded stopping rules.
+- Long ESS lag sequences use a zero-padded fast Fourier transform after 32 pairs. This bounds the work
+  per check and can change rounding. The chart memory estimate includes the extra workspace.
+
+## 0.1.55
+
+- The effects chart can refit more than 64 distinct varying log-scale columns in one call or worker block.
+  The first 64 groups can reuse factorizations. Each additional scale is fitted independently.
+  Only rows with positive weight determine group membership. Threaded refits now keep each worker's
+  result separate until the caller puts the columns back in order.
+
 ## 0.1.54
 
 - Chart sampling estimates storage before initialization. Inspect `PreWarmupHMC.chart_memory(t; chains)`

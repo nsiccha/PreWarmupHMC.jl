@@ -607,7 +607,7 @@ function PreWarmupHMC.online_entries(@nospecialize(t::Target); chains::Integer,
               rhat_below = Float64(settings.rhat), look_every = Float64(settings.look),
               rounds_per_batch = Int(settings.rounds_per_batch), buffer, sized.log_first_step,
               ess_carried = 0.0, mean_c = zeros(d), sd_c = ones(d), agree = PreWarmupHMC.DailySettings().agree,
-              stop = false, data)
+              defer_thinned = false, stop = false, data)
     entry_inputs, entry_inputs_bindings, entry_inputs_prepared = nothing, nothing, nothing
     if layout !== nothing
         entry_inputs, entry_inputs_bindings = online_inputs_entry(layout, family, settings, data)
@@ -1090,19 +1090,20 @@ function PreWarmupHMC.frame_draws(E::OnlineEntries, fit::NamedTuple, D::Abstract
 end
 
 """
-    online_step(E, seeds, state; stop = false, data = E.inputs.data) -> (state, reports)
+    online_step(E, seeds, state; stop = false, defer_thinned = false, data = E.inputs.data) -> (state, reports)
 
 The step entry: from `state` to the next report point, with the chains' `seeds` and runtime model `data`.
 """
 function PreWarmupHMC.online_step(E::OnlineEntries, seeds::AbstractVector{<:Integer}, state::NamedTuple;
-                                  stop::Bool = false, data::NamedTuple = E.inputs.data, carried = nothing)
+                                  stop::Bool = false, defer_thinned::Bool = false,
+                                  data::NamedTuple = E.inputs.data, carried = nothing)
     E.step_prepared === nothing && throw(ArgumentError(
         "these entries were built with `prepare = false` (for emission only); rebuild with `prepare = true` to run natively"))
     # a state from `online_start` or with a call's reports carries its reports; one without takes the empty ones
     record = merge(E.reports0, state)
     names = (ONLINE_STATE..., ONLINE_REPORTS...)
     rule = online_carried_rule(E, carried)
-    out = transition!(E.step_prepared; seeds = collect(Int64, seeds), stop, data, rule...,
+    out = transition!(E.step_prepared; seeds = collect(Int64, seeds), defer_thinned, stop, data, rule...,
                       NamedTuple{names}(map(k -> record[k], names))...)
     outputs_of(out, ONLINE_STATE), outputs_of(out, ONLINE_REPORTS)
 end
@@ -1188,11 +1189,12 @@ function PreWarmupHMC.online_join(E::OnlineEntries, record::NamedTuple, parts, g
 end
 
 function PreWarmupHMC.online_coordinate(E::OnlineEntries, seeds::AbstractVector{<:Integer}, record::NamedTuple;
-                                        stop::Bool = false, data::NamedTuple = E.inputs.data, carried = nothing)
+                                        stop::Bool = false, defer_thinned::Bool = false,
+                                        data::NamedTuple = E.inputs.data, carried = nothing)
     G = online_grouped(E)
     r = merge(E.reports0, G.out0, record)
     names = (ONLINE_STATE..., GROUP_OUT..., ONLINE_REPORTS...)
-    out = transition!(G.coordinate_prepared; seeds = collect(Int64, seeds), stop, data,
+    out = transition!(G.coordinate_prepared; seeds = collect(Int64, seeds), defer_thinned, stop, data,
                       online_carried_rule(E, carried)..., NamedTuple{names}(map(k -> r[k], names))...)
     reports = outputs_of(out, ONLINE_REPORTS)
     merge(r, outputs_of(out, (ONLINE_STATE..., :ran)), reports), reports

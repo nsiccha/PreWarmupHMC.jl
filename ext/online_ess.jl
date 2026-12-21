@@ -164,6 +164,73 @@ end
     total / m
 end
 
+# Long positive sequences need up to n lags. Compute their autocovariances together in O(m n log n)
+# work, with the same divisor as online_mean_autocovariance. Zero padding prevents circular overlap.
+# Use real work arrays and scalar butterflies so the same calculation emits to C++ and JAX. The power
+# spectrum is real and even, so the second forward transform equals the unscaled inverse.
+@traceable function online_autocovariances(Z, m, n, means)
+    width = 1
+    while width < 2 * n
+        width = 2 * width
+    end
+    re = zeros(4 * length(Z))
+    im = zeros(4 * length(Z))
+    ac = zeros(length(Z))
+    for k in 1:m
+        for i in 1:n
+            re[i] = Z[(k - 1) * n + i] - means[k]
+        end
+        for i in n+1:width
+            re[i] = 0.0
+        end
+        for pass in 1:2
+            j = 0
+            for i in 1:width
+                im[i] = 0.0
+                if i < j + 1
+                    tmp = re[i]
+                    re[i] = re[j + 1]
+                    re[j + 1] = tmp
+                end
+                bit = div(width, 2)
+                while (bit > 0) & (j >= bit)
+                    j = j - bit
+                    bit = div(bit, 2)
+                end
+                j = j + bit
+            end
+            half = 1
+            while half < width
+                for a in 0:half-1
+                    angle = -3.141592653589793 * a / half
+                    wr = cos(angle)
+                    wi = sin(angle)
+                    for b in 0:div(width, 2 * half)-1
+                        left = 2 * half * b + a + 1
+                        right = left + half
+                        tr = wr * re[right] - wi * im[right]
+                        ti = wr * im[right] + wi * re[right]
+                        re[right] = re[left] - tr
+                        im[right] = im[left] - ti
+                        re[left] = re[left] + tr
+                        im[left] = im[left] + ti
+                    end
+                end
+                half = 2 * half
+            end
+            if pass == 1
+                for i in 1:width
+                    re[i] = re[i] * re[i] + im[i] * im[i]
+                end
+            end
+        end
+        for i in 1:n
+            ac[i] = ac[i] + re[i] / width / n / m
+        end
+    end
+    ac
+end
+
 # numpyro 0.22's `effective_sample_size` of `m` chains of `n` draws (no split): the autocorrelations from the variance
 # estimator (Stan's), summed in pairs, the first pair as it is and the later ones clipped at 0 and made non-increasing
 # (Geyer's initial monotone sequence). A pair at 0 ends the sum, as every later one is 0 too (a NaN does not: it
@@ -178,10 +245,22 @@ end
     pairs = div(n, 2)
     running = 0.0
     going = true
+    # Short sequences end cheaply with direct products. Bound their number independently of the prefix length.
+    ac = zeros(length(Z))
     for i in 1:pairs-1
         if going
-            even = 1.0 - (within - online_mean_autocovariance(Z, m, n, means, 2 * i)) / estimator
-            odd = 1.0 - (within - online_mean_autocovariance(Z, m, n, means, 2 * i + 1)) / estimator
+            if i < 32
+                cov_even = online_mean_autocovariance(Z, m, n, means, 2 * i)
+                cov_odd = online_mean_autocovariance(Z, m, n, means, 2 * i + 1)
+            else
+                if i == 32
+                    ac = online_autocovariances(Z, m, n, means)
+                end
+                cov_even = ac[2 * i + 1]
+                cov_odd = ac[2 * i + 2]
+            end
+            even = 1.0 - (within - cov_even) / estimator
+            odd = 1.0 - (within - cov_odd) / estimator
             pair = max(even + odd, 0.0)
             running = ifelse(i == 1, pair, min(running, pair))
             total = total + running
@@ -486,8 +565,13 @@ online_finished_gradients(s) = Int(s.n_nuts) + Int(s.n_kept_nuts) + Int(s.n_firs
 end
 
 # Whether the evidence ends the stream: both ESS at least `target` and the R-hat below `below` (NaN never ends it).
-@traceable online_ess_reached(bulk, tail, rhat, target, below) =
-    (bulk >= target) & (tail >= target) & (rhat < below)
+@traceable online_ess_tests(bulk, tail, rhat, target, below) =
+    (bulk >= target, tail >= target, rhat < below)
+
+@traceable function online_ess_reached(bulk, tail, rhat, target, below)
+    tests = online_ess_tests(bulk, tail, rhat, target, below)
+    tests[1] & tests[2] & tests[3]
+end
 
 # Whether every chain with kept draws agrees: the largest R-hat over the chains
 # `online_with_draws` picks is a number below `below`, and every value read was finite.

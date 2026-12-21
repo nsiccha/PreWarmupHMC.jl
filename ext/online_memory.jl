@@ -69,7 +69,8 @@ function chart_storage(d, J, p, C, layout, settings, depth, groups)
     # A 73-coordinate start, fit and step retained 11 MiB beyond the arrays
     # at 128 rows. Reserve 32 MiB, also for the separate grouped entries.
     prepared = (groups ? 2 : 1) * 32 * 2^20
-    workspace = prepared + 8 * (copies * live + 12batch*d + workers + 4C*capacity + (Int128(1) << depth))
+    # Two padded real Fourier buffers and two lag vectors for a long positive sequence.
+    workspace = prepared + 8 * (copies * live + 12batch*d + workers + 14C*capacity + (Int128(1) << depth))
     # Refits and frame maps retain preparations for the geometric sequence
     # 64, 128, ... below the window, then the window itself (sum below 3W).
     # Budget for both models of a draw, gradients, work arrays and the

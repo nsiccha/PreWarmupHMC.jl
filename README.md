@@ -322,7 +322,22 @@ The sampler checks the smallest bulk and tail effective sample sizes (ESS) acros
 reach `settings.ess`, the largest R-hat must fall below `settings.rhat` for the counted chains and then for all
 chains with at least eight kept draws. A lagging chain can delay completion. Lowering `ess` alone may save no draws.
 
-Read `completion.checks` to see which test delayed the run. `n` counts diagnostic checks, including the final one.
+Routine checks use up to `settings.capacity` draws per chain, keeping every second draw when full, then every
+fourth and so on. A passing subset can hide disagreement in the intervening draws. Before declaring success,
+the chart sampler checks the **complete prefixes**. It uses the first `cut` draws of each counted chain for ESS
+and R-hat, then the first `cut_all` draws of each eligible chain for the second R-hat. Each cut is the shortest
+length in its group. If confirmation fails, sampling continues. To limit repeated scans, the next confirmation
+waits for at least one eighth more kept draws in total and another passing routine check.
+
+Read `completion.ess_bulk`, `ess_tail`, `rhat` and `rhat_all` for the full results. `criteria` reports each
+test and whether the inputs were finite (`finite`, `finite_all`). A failed test is `false`, a skipped one is
+`nothing` and unavailable numbers are `NaN`. `evidence_met` reports full agreement. Success also requires
+the routine check and the requested quorum. `kstride` gives the spacing in the store and `stored_cut` and
+`stored_cut_all` give the stored lengths for those prefixes. `validation.rejected` counts rejected confirmations
+and `validation.last_failure` holds the most recent one, or `nothing`.
+
+`completion.checks` and live progress describe the routine checks. `n` counts those checks, including a final
+one on request. Confirmation does not add another check.
 `first_ess` is the first check number (starting at 1) that met both ESS targets, or `nothing` if none did.
 Of the checks meeting both targets, `waiting_for_rhat` counts those that failed the counted chains' R-hat test
 and `waiting_for_rhat_all` counts those that passed it but failed the second test. ESS can fall again, so later
@@ -358,7 +373,9 @@ one call that was never stopped, because every chain's variates are counted from
 since the last save is done again, with the same result. The resume refuses a different number of chains, a target
 with other coordinates or cells or another log density at a saved point, and other `settings` or `family`. The
 resume applies its own `min_completed`, `warn_divergent_fraction`, `stop_requested` and `checkpoint_interval`. A
-finished run's save returns its outcome again.
+finished run's save returns its outcome again. A compatible older finished save without confirmation is
+checked on its saved draws. If they fail, the sampler throws `CompletionQuorumError` with
+`stop_reason = :diagnostics_unmet`. That save has no pre-finish state to continue from.
 
 As with WarmupHMC, a directory that holds checkpoints needs `resume = true` or `overwrite = true` (the latter
 deletes them once the fresh run has started). `completion.checkpoint` reports the directory, whether the call

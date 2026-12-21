@@ -175,7 +175,7 @@ end
 unprepared(s) = s.phase == 0 || s.phase == 2
 
 function step_chains(c::ChainSteps, seeds, s; stop::Bool)
-    length(c.groups) == 1 && return PreWarmupHMC.online_step(c.entries, seeds, s; stop)
+    length(c.groups) == 1 && return PreWarmupHMC.online_step(c.entries, seeds, s; stop, defer_thinned = true)
     unprepared(s) && !stop && (s = prepare_first(c, seeds, s))
     if !stop
         parts = Vector{Any}(undef, length(c.groups))
@@ -185,7 +185,7 @@ function step_chains(c::ChainSteps, seeds, s; stop::Bool)
         end
         s = PreWarmupHMC.online_join(c.entries, s, parts, c.groups)
     end
-    PreWarmupHMC.online_coordinate(c.entries, seeds, s; stop)
+    PreWarmupHMC.online_coordinate(c.entries, seeds, s; stop, defer_thinned = true)
 end
 
 # Why a chain that does not count was left out: its log density is not a number where it ended, the chart the others
@@ -196,8 +196,8 @@ left_out_reason(s, i) = !isfinite(s.F[i]) ? :not_finite : !s.in_chart[i] ? :outs
 const NO_CHECKS = (; n = 0, first_ess = nothing, waiting_for_rhat = 0, waiting_for_rhat_all = 0)
 
 # Only the cut identifies a fresh check. Between checks progress and R-hat retain their last values.
-# This driver uses the standard end rule, including for starts from saved draws. Once the counted chains
-# pass, use the entry's verdict for all chains: the row alone does not say whether every draw was finite.
+# The standard rule fills column seven only after the counted chains pass, with NaN for invalid agreement.
+# A passing screen may still be waiting for confirmation on the complete prefixes.
 function record_check(checks, s, r, settings)
     isnan(r.look_row[1]) && return checks
     (; n, first_ess, waiting_for_rhat, waiting_for_rhat_all) = checks
@@ -206,12 +206,68 @@ function record_check(checks, s, r, settings)
         first_ess === nothing && (first_ess = n)
         if !(s.rhat < settings.rhat)
             waiting_for_rhat += 1
-        elseif !r.finished || s.stopped
+        elseif !(r.look_row[7] < settings.rhat)
             waiting_for_rhat_all += 1
         end
     end
     (; n, first_ess, waiting_for_rhat, waiting_for_rhat_all)
 end
+
+# Give the entry's rank calculation the same chain-major layout as KS, without flattening a second history.
+# Its scratch holds one coordinate at a time. Only the chains selected by the mask are indexed.
+struct KeptPrefixes{T} <: AbstractMatrix{Float64}
+    X::T
+    d::Int
+    cut::Int
+end
+Base.size(p::KeptPrefixes) = (p.d, length(p.X) * p.cut)
+function Base.getindex(p::KeptPrefixes, j::Int, k::Int)
+    c, i = divrem(k - 1, p.cut)
+    p.X[c + 1][i + 1][j]
+end
+
+# The row from a fresh unthinned look already describes the full sample. A previously finished checkpoint
+# may have only the bounded store's numbers, so without such a row always read the saved draws.
+function chart_evidence(ext, X, kept, stride, settings; row = nothing)
+    counted, cut, _ = ext.online_counted(kept)
+    eligible, cut_all = ext.online_with_draws(kept)
+    stored(n) = n == 0 ? 0 : ext.online_stored_cut(n, stride)
+    sample = (; kstride = stride, stored_cut = stored(cut), stored_cut_all = stored(cut_all), cut_all)
+    ess_bulk = ess_tail = rhat = rhat_all = NaN
+    finite = finite_all = bulk_met = tail_met = rhat_met = all_met = nothing
+    if cut > 0
+        d = length(first(X[findfirst(counted)]))
+        if stride == 1 && row !== nothing
+            finite = !isnan(row[1])
+            ess_bulk, ess_tail, rhat = row[4], row[5], row[6]
+        else
+            bulk, tail, rh, finite = ext.online_ess_rhat(KeptPrefixes(X, d, cut), counted, cut)
+            if finite
+                ess_bulk, ess_tail, rhat = bulk, tail, rh
+            end
+        end
+        if finite
+            bulk_met, tail_met, rhat_met = ext.online_ess_tests(ess_bulk, ess_tail, rhat, settings.ess, settings.rhat)
+            if bulk_met && tail_met && rhat_met
+                if counted == eligible
+                    rhat_all, finite_all = rhat, true
+                elseif stride == 1 && row !== nothing && !isnan(row[7])
+                    rhat_all, finite_all = row[7], true
+                else
+                    _, _, rh, finite_all = ext.online_ess_rhat(KeptPrefixes(X, d, cut_all), eligible, cut_all)
+                    finite_all && (rhat_all = rh)
+                end
+                all_met = ext.online_all_agree(rhat_all, finite_all, settings.rhat)
+            end
+        end
+    end
+    criteria = (; finite, ess_bulk = bulk_met, ess_tail = tail_met, rhat = rhat_met, finite_all, rhat_all = all_met)
+    (; sample..., ess_bulk, ess_tail, rhat, rhat_all, criteria, evidence_met = all_met === true)
+end
+
+# After a rejection, wait for at least one eighth more draws before scanning the growing history again.
+# Keep only the most recent rejection and the next threshold, including across stops and resumes.
+const NO_VALIDATION = (; next_at = 0, rejected = 0, last_failure = nothing)
 
 # The leapfrog steps (one target gradient each) behind each chain's kept draws: `all` over every kept draw of the
 # chain, counted or not, and `retained` over the first `cut` of a counted chain, those its result returns (0 for a
@@ -328,10 +384,11 @@ mutable struct Saves
     last::UInt64
 end
 
-function save!(v::Saves, run, began, s, X, div, steps, checks; finished::Bool = false)
+function save!(v::Saves, run, began, s, X, div, steps, checks, validation; evidence = nothing)
     elapsed = v.before + (time_ns() - began) / 1e9
     atomic_serialize(joinpath(v.plan.dir, CHECKPOINT),
-                     merge(run, (; state = s, window = size(s.WX, 1), X, div, steps, checks, finished, elapsed)))
+                     merge(run, (; state = s, window = size(s.WX, 1), X, div, steps, checks, validation, evidence,
+                                   finished = evidence !== nothing, elapsed)))
     v.count += 1
     v.last = time_ns()
     nothing
@@ -482,9 +539,11 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
                              "Resuming the chains from their checkpoint")
     end
     saves = plan === nothing ? nothing : Saves(plan, saved === nothing ? 0.0 : saved.elapsed, 0, time_ns())
+    validation = saved === nothing ? NO_VALIDATION : get(saved, :validation, NO_VALIDATION)
+    evidence = saved === nothing ? nothing : get(saved, :evidence, nothing)
     if saves !== nothing && saved === nothing
         foreach(f -> f == CHECKPOINT || rm(joinpath(plan.dir, f)), plan.discard)
-        save!(saves, run, began, s, X, div, steps, checks)
+        save!(saves, run, began, s, X, div, steps, checks, validation)
     end
     if !finished
         stepping = chain_steps(ext, E, targets, groups)
@@ -493,7 +552,7 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
         while true
             stop = stop_requested !== nothing && stop_requested() === true
             # The state this call ends is the one a resume continues, so it is saved before the call.
-            stop && unsaved && save!(saves, run, began, s, X, div, steps, checks)
+            stop && unsaved && save!(saves, run, began, s, X, div, steps, checks, validation)
             learning = s.phase < 2
             s, r = step_chains(stepping, run.seeds.warmup, s; stop)
             if p.node !== nothing || p.observer !== nothing
@@ -506,22 +565,40 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
                 push!(steps[c], Int(r.kept_steps[k]))
             end
             checks = record_check(checks, s, r, run.settings)
-            r.finished && break
+            if r.finished
+                # An unthinned success or the caller's last look. A forced thinned look cannot certify success.
+                evidence = chart_evidence(ext, X, s.kept, s.kstride, settings; row = r.look_row)
+                stop && !evidence.evidence_met && (s = merge(s, (; stopped = true)))
+                break
+            elseif s.kstride > 1 && r.look_row[7] < settings.rhat && sum(s.kept) >= validation.next_at
+                candidate = chart_evidence(ext, X, s.kept, s.kstride, settings)
+                if candidate.evidence_met
+                    # Finish once, without another stretch, progress event or check in the summary.
+                    s, _ = step_chains(stepping, run.seeds.warmup, s; stop = true)
+                    evidence = candidate
+                    break
+                end
+                total = sum(s.kept)
+                validation = (; next_at = total + cld(total, 8), rejected = validation.rejected + 1,
+                                last_failure = (; cut = Int(r.look_row[1]), candidate...))
+            end
             if saves !== nothing
                 unsaved = true
                 # at the end of learning, and every `checkpoint_interval` seconds
                 if learning && s.phase >= 2 || interval_due(saves)
-                    save!(saves, run, began, s, X, div, steps, checks)
+                    save!(saves, run, began, s, X, div, steps, checks, validation)
                     unsaved = false
                 end
             end
         end
         # A run that ended on its evidence (or failed) is saved finished, so that a resume returns its outcome; one
         # the host stopped keeps the save before its last call, from which a resume goes on.
-        saves === nothing || s.stopped || save!(saves, run, began, s, X, div, steps, checks; finished = true)
+        saves === nothing || s.stopped || save!(saves, run, began, s, X, div, steps, checks, validation; evidence)
+    elseif evidence === nothing
+        evidence = chart_evidence(ext, X, s.kept, s.kstride, settings)
     end
-    chart_outcome(p, ext, t, run, s, X, div, steps, checks; min_completed, warn_divergent_fraction, began, saves,
-                  resumed = saved !== nothing, targets, groups, memory)
+    chart_outcome(p, ext, t, run, s, X, div, steps, checks, validation, evidence; min_completed,
+                  warn_divergent_fraction, began, saves, resumed = saved !== nothing, targets, groups, memory)
 end
 
 # What a checkpoint keeps of the run, besides where it stands.
@@ -593,8 +670,8 @@ end
 # The result of a run that has finished (on its evidence, stopped, or failed): each counted chain's draws, with their
 # log densities, gradients and ESS evaluated here, and the completion WarmupHMC's quorum sampler reports. Throws
 # `WarmupHMC.CompletionQuorumError` with that outcome when the quorum is not met.
-function chart_outcome(p, ext, t::Target, run, s, X, div, steps, checks; min_completed, warn_divergent_fraction, began,
-                       saves, resumed, targets, groups, memory)
+function chart_outcome(p, ext, t::Target, run, s, X, div, steps, checks, validation, evidence;
+                       min_completed, warn_divergent_fraction, began, saves, resumed, targets, groups, memory)
     phase!(p, :results, "Preparing results")
     n, d = length(X), length(t.names)
     stage = run.stage
@@ -647,9 +724,9 @@ function chart_outcome(p, ext, t::Target, run, s, X, div, steps, checks; min_com
         s.counted[i] ? base : merge(base, (; stuck_reason = left_out_reason(s, i)))
     end
     floor = something(min_completed, 1)
-    ended_on_evidence = !s.stopped && s.status == 0
+    ended_on_evidence = !s.stopped && s.status == 0 && evidence.evidence_met
     quorum_met = ended_on_evidence && length(counted) >= floor
-    stop_reason = !ended_on_evidence ? (s.stopped ? :stopped : :status) :
+    stop_reason = s.stopped ? :stopped : s.status != 0 ? :status : !evidence.evidence_met ? :diagnostics_unmet :
                   quorum_met ? (isempty(left) ? :all_completed : :evidence) : :quorum_unmet
     sampling_gradients = sum(costs.all; init = 0)
     retained_gradients = sum(costs.retained; init = 0)
@@ -677,7 +754,7 @@ function chart_outcome(p, ext, t::Target, run, s, X, div, steps, checks; min_com
         result_gradient_calls = result_gradients, sampling_gradient_calls = sampling_gradients,
         retained_sampling_gradient_calls = retained_gradients,
         total_evaluation_counter = nothing, sampling_evaluation_counter = sampling_gradients,
-        ess_bulk = Float64(s.ess_bulk), ess_tail = Float64(s.ess_tail), rhat = Float64(s.rhat), cut,
+        evidence..., cut, validation,
         stopped = Bool(s.stopped), status = Int(s.status),
         # where the chart came from: learned in warm-up after the first stage (`:learned`), fitted from `draws` and
         # held by the starts (`:draws`, only the step sizes adapted), or fitted from `draws` and not holding them, so

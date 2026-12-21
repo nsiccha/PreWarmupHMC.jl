@@ -557,7 +557,7 @@ const STEP_FIXED = (:seeds, :n_seg, :max_depth, :effects, :shared, :form, :defau
     # end), their weighted mean and standard deviation per model coordinate, and rule B's family-wise level
     :ess_carried, :mean_c, :sd_c, :agree,
     # the host's request to end the run now (false on every call but the last, if any)
-    :stop, :data)
+    :defer_thinned, :stop, :data)
 # The model and its chart (`online_native_bindings` in online_entries_build.jl).
 const STEP_BINDINGS = (:variates, :advance_model, :advance_frame, :search_model, :search_frame, :vg_model, :vg_frame,
     :model_rows, :frame_rows, :sits, :model_points, :refit, :metric_fit, :book_segment, :book_end, :book_pooled)
@@ -1346,8 +1346,9 @@ end)
 # The look at the kept draws: once the median chain has `look_every`
 # more kept draws than at the last look, or when the host asks to stop (`forced`), the chains that count
 # (`online_counted`) are cut to the shortest of them, and if at least 8 draws a chain are there and every stored
-# value is finite, the smallest bulk and tail ESS and the largest R-hat are taken over every coordinate. The
-# stream ends when they meet `ess_target` and `rhat_below`, or when forced.
+# value is finite, the smallest bulk and tail ESS and the largest R-hat are taken over every coordinate.
+# Standalone entries end on the stored evidence. A host that retains every draw can defer the finish after a
+# thinned look, then confirm it with a stop at this same barrier or continue the stream.
 const ROUTINE_LOOK = :(look!(forced) = begin
     C = length(seeds)
     due = online_look_due(kept, look_mark, look_every)
@@ -1393,8 +1394,9 @@ const ROUTINE_LOOK = :(look!(forced) = begin
                     acut = awhich[2] + 0
                     astored = online_stored_cut(acut, kstride)
                     adiag = online_ess_rhat(KS, acounted, astored)
-                    rhat_all = adiag[3] + 0.0
                     afinite = adiag[4] & true
+                    # A partial maximum from the coordinates before a nonfinite draw cannot signal agreement.
+                    rhat_all = ifelse(afinite, adiag[3], online_nan(0.0))
                     reached = online_all_agree(rhat_all, afinite, rhat_below)
                 end
                 reached = reached | reached_b
@@ -1402,7 +1404,7 @@ const ROUTINE_LOOK = :(look!(forced) = begin
             end
         end
     end
-    if reached | forced
+    if forced | (reached & !(defer_thinned & (kstride > 1)))
         stopped = forced & !reached
         finish!()
     end

@@ -910,8 +910,18 @@ end
             K = settings.capacity
             @test all(c -> s.kstored[c] == length(draws[c][1:s.kstride:end]) &&
                            all(s.KS[:, (c-1)*K+j] == draws[c][1+(j-1)*s.kstride] for j in 1:s.kstored[c]), 1:4)
-            # the same calls with a store of 8 draws a chain: thinned evenly, every chain's store at most full
             EXT_ONLINE = Base.get_extension(P_ONLINE, :PreWarmupHMCReactiveKernelMethodsExt)
+            # For long autocorrelation sequences the FFT must give the same lag products as direct sums,
+            # including odd sizes, spare storage and different chain means.
+            for (m, n) in ((1, 128), (3, 257))
+                z = [sin(i / n) + k for k in 1:m for i in 1:n]
+                append!(z, fill(NaN, 7))
+                means = EXT_ONLINE.online_chain_variances(z, m, n)[3]
+                ac = EXT_ONLINE.online_autocovariances(z, m, n, means)
+                direct = [EXT_ONLINE.online_mean_autocovariance(z, m, n, means, lag) for lag in 0:n-1]
+                @test ac[1:n] ≈ direct rtol = 1e-12
+            end
+            # the same calls with a store of 8 draws a chain: thinned evenly, every chain's store at most full
             KS8, stored8, stride8 = zeros(length(t.names), 8 * 4), zeros(Int, 4), 1
             for (kept, X, chains) in pushes
                 KS8, stored8, stride8 = EXT_ONLINE.online_store_push(KS8, stored8, stride8, kept, X, chains, length(chains))

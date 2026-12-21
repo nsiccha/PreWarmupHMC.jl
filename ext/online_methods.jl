@@ -926,36 +926,35 @@ end
 
 @traceable online_cache_slots(m) = m <= 128 ? 8 : (m <= 256 ? 2 : 0)
 
-# Varying-scale path: group identical `LS` columns (contiguous or stride-interleaved) up to `G_max = 64`,
-# share an adaptive orthonormal basis `(Qt, PQt)` plus Level-1 and fixed-slot Level-2 Cholesky factors per group.
-@traceable function online_refit_varying(xc, glik, LS, is_const_all, e_lo_all, e_hi_all, Xv, centre, scale, W,
-                                         wv, live, w_live, exp_lv, Pt, use_pt, max_r, grid, levels, lam,
-                                         d_in, beta_in, rho_in, loss_in)
-    J = size(xc, 2)
-    p = length(centre)
-    n = length(grid)
-    m = p + 1
-    nr = length(wv)
-    M = div(m * (m + 1), 2)
-    d = copy(d_in)
-    beta = copy(beta_in)
-    rho = copy(rho_in)
-    loss = copy(loss_in)
-
-    first_live = minimum(ifelse.(live, 1:nr, nr + 1))
-    last_live = maximum(ifelse.(live, 1:nr, 0))
-    mid_live = div(first_live + last_live, 2)
-    has_live = (first_live <= nr) & (last_live >= 1)
-    idx1 = has_live ? first_live : 1
-    idx2 = has_live ? last_live : 1
-    idx3 = has_live ? mid_live : 1
+# Group varying scales before both the refit and the split into thread blocks.
+# The three keys only filter candidates. Like the full comparison, they must
+# ignore zero-weight rows, including gaps between the first and last live rows.
+@traceable function online_group_varying_effects(LS, live, is_const_all)
+    nr = length(live)
+    J = size(LS, 2)
+    idx1 = 1
+    idx2 = 1
+    has_live = false
+    for b in 1:nr
+        if live[b]
+            if !has_live
+                idx1 = b
+            end
+            idx2 = b
+            has_live = true
+        end
+    end
+    idx3 = div(idx1 + idx2, 2)
+    use_mid = has_live ? live[idx3] : false
 
     G_max = 64
     grp_rep = zeros(Int, G_max)
     grp_k1 = zeros(G_max)
     grp_k2 = zeros(G_max)
     grp_k3 = zeros(G_max)
-    grp_cnt = zeros(Int, G_max)
+    # The overflow slot orders uncached effects last. Its count stays zero
+    # so even consecutive overflow columns never share a factorization.
+    grp_cnt = zeros(Int, G_max + 1)
     n_grp = 0
     eff_grp = zeros(Int, J)
     n_var = 0
@@ -964,7 +963,7 @@ end
             n_var = n_var + 1
             k1 = has_live ? LS[idx1, j] : 0.0
             k2 = has_live ? LS[idx2, j] : 0.0
-            k3 = has_live ? LS[idx3, j] : 0.0
+            k3 = use_mid ? LS[idx3, j] : 0.0
             found = 0
             for g in 1:n_grp
                 if (found == 0) & (grp_k1[g] == k1) & (grp_k2[g] == k2) & (grp_k3[g] == k3)
@@ -997,15 +996,14 @@ end
         end
     end
 
-    grp_off = zeros(Int, G_max + 2)
+    grp_cur = zeros(Int, G_max + 1)
     acc = 0
     for g in 1:n_grp
-        grp_off[g] = acc
+        grp_cur[g] = acc
         acc = acc + grp_cnt[g]
     end
-    grp_off[G_max + 1] = acc
+    grp_cur[G_max + 1] = acc
     order = zeros(Int, J)
-    grp_cur = copy(grp_off)
     for j in 1:J
         g = eff_grp[j]
         if g > 0
@@ -1014,6 +1012,28 @@ end
             order[pos] = j
         end
     end
+    (order, n_var, eff_grp, grp_cnt)
+end
+
+# Varying-scale path: group identical `LS` columns (contiguous or stride-interleaved) up to `G_max = 64`,
+# share an adaptive orthonormal basis `(Qt, PQt)` plus Level-1 and fixed-slot Level-2 Cholesky factors per group.
+@traceable function online_refit_varying(xc, glik, LS, is_const_all, e_lo_all, e_hi_all, Xv, centre, scale, W,
+                                         wv, live, w_live, exp_lv, Pt, use_pt, max_r, grid, levels, lam,
+                                         d_in, beta_in, rho_in, loss_in)
+    p = length(centre)
+    n = length(grid)
+    m = p + 1
+    nr = length(wv)
+    M = div(m * (m + 1), 2)
+    d = copy(d_in)
+    beta = copy(beta_in)
+    rho = copy(rho_in)
+    loss = copy(loss_in)
+    groups = online_group_varying_effects(LS, live, is_const_all)
+    order = groups[1]
+    n_var = groups[2]
+    eff_grp = groups[3]
+    grp_cnt = groups[4]
 
     K_l2 = online_cache_slots(m)
     Qt = zeros(max_r, nr)
@@ -1032,8 +1052,8 @@ end
     for idx_o in 1:n_var
         j = order[idx_o]
         g = eff_grp[j]
-        same_grp = (g <= n_grp) & (g == prev_grp)
-        is_multi = (g <= n_grp) & (grp_cnt[g] > 1)
+        is_multi = grp_cnt[g] > 1
+        same_grp = is_multi & (g == prev_grp)
         if !same_grp
             prev_grp = g
             r_used = 0
@@ -1339,80 +1359,10 @@ end
     (d, beta, rho, loss)
 end
 
-# Group varying effect indices by identical `LS` columns (up to `G_max = 64`) before partitioning across threads,
-# so stride-interleaved cells keep their group locality inside each thread's slice.
+# Only the varying prefix of the fixed-size order is split across threads.
 function online_order_varying_effects(LS, live, is_const_all)
-    nr = length(live)
-    J = size(LS, 2)
-    first_live = something(findfirst(live), 1)
-    last_live = something(findlast(live), 1)
-    mid_live = div(first_live + last_live, 2)
-    has_live = any(live)
-    G_max = 64
-    grp_rep = zeros(Int, G_max)
-    grp_k1 = zeros(G_max)
-    grp_k2 = zeros(G_max)
-    grp_k3 = zeros(G_max)
-    grp_cnt = zeros(Int, G_max)
-    n_grp = 0
-    eff_grp = zeros(Int, J)
-    n_var = 0
-    for j in 1:J
-        is_const_all[j] && continue
-        n_var += 1
-        k1 = has_live ? LS[first_live, j] : 0.0
-        k2 = has_live ? LS[last_live, j] : 0.0
-        k3 = has_live ? LS[mid_live, j] : 0.0
-        found = 0
-        for g in 1:n_grp
-            if grp_k1[g] == k1 && grp_k2[g] == k2 && grp_k3[g] == k3
-                rep = grp_rep[g]
-                eq = true
-                for b in 1:nr
-                    if live[b] && LS[b, j] != LS[b, rep]
-                        eq = false
-                        break
-                    end
-                end
-                if eq
-                    found = g
-                    break
-                end
-            end
-        end
-        if found > 0
-            eff_grp[j] = found
-            grp_cnt[found] += 1
-        elseif n_grp < G_max
-            n_grp += 1
-            grp_rep[n_grp] = j
-            grp_k1[n_grp] = k1
-            grp_k2[n_grp] = k2
-            grp_k3[n_grp] = k3
-            grp_cnt[n_grp] = 1
-            eff_grp[j] = n_grp
-        else
-            eff_grp[j] = G_max + 1
-        end
-    end
-    grp_off = zeros(Int, G_max + 2)
-    acc = 0
-    for g in 1:n_grp
-        grp_off[g] = acc
-        acc += grp_cnt[g]
-    end
-    grp_off[G_max + 1] = acc
-    order = zeros(Int, n_var)
-    grp_cur = copy(grp_off)
-    for j in 1:J
-        g = eff_grp[j]
-        if g > 0
-            pos = grp_cur[g] + 1
-            grp_cur[g] = pos
-            order[pos] = j
-        end
-    end
-    order
+    order, n_var, _, _ = online_group_varying_effects(LS, live, is_const_all)
+    resize!(order, n_var)
 end
 
 # Native multi-threaded wrapper around the single-source `@traceable` `online_refit_const` / `online_refit_varying`:
@@ -1468,11 +1418,12 @@ function online_refit_effects_threaded(xc, glik, LS, lambda, theta, w, grid, lev
                 blk = order[i1:i2]
                 Threads.@spawn begin
                     kb = length(blk)
-                    rv = online_refit_varying(xc[:, blk], glik[:, blk], LS[:, blk], fill(false, kb),
-                                              e_lo_all[blk], e_hi_all[blk], Xv, centre, scale, W,
-                                              wv, live, w_live, exp_lv, Pt, use_pt, max_r, grid, levels, lam,
-                                              zeros(kb), zeros(kb, p), zeros(kb), zeros(kb))
-                    (blk, rv)
+                    # Keep the worker's result separate from the collector's rv.
+                    fit = online_refit_varying(xc[:, blk], glik[:, blk], LS[:, blk], fill(false, kb),
+                                               e_lo_all[blk], e_hi_all[blk], Xv, centre, scale, W,
+                                               wv, live, w_live, exp_lv, Pt, use_pt, max_r, grid, levels, lam,
+                                               zeros(kb), zeros(kb, p), zeros(kb), zeros(kb))
+                    (blk, fit)
                 end
             end
             for job in jobs
