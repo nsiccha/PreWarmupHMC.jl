@@ -469,6 +469,21 @@ to inspect a live state tree. The observer receives immutable named tuples synch
   `online_lockstep_gradient_calls` covers chart learning and sampling, excluding initialization and result
   evaluation. The remaining fields follow `online_step`'s `look_row`. `rhat_all` measures agreement across chains
   with enough draws, and `z_agree` measures agreement with carried estimates. An unevaluated diagnostic is `NaN`.
+- `look.divergences` (0.1.67) counts the kept draws that diverged, over two sets. `common` holds the first `cut` draws
+  of each counted chain (`chains`), which the results would hold if the run ended there: `n_divergent` of `n_draws`,
+  and `divergent` by counted chain. `all` holds every kept draw: `n_divergent` of `n_draws`, with `divergent` and `kept`
+  by chain. A chain that runs ahead of the others weighs more in `all`. In `common` every chain has `cut` draws.
+
+The tree shows both sets in its `divergences` line after every sampling call, not only at checks:
+
+```
+divergences: — common cut 9 of 60 (15.0%): first 20 draws of 3 counted chains, 2 to 4 a chain, median 3 · all kept 9 of 75 (12.0%): 10.0% to 16.0% a chain, median 10.0%
+```
+
+A high median means the chains share the problem. A high maximum over a low median points to single chains. A resumed
+run shows the line for its saved draws before its first call. A chain counts once it has kept 8 draws and at least half
+the median chain's number. Until then the line says there is no common cut. Both the cut and the counted chains can
+change between calls. The line does not stop the run: use `stop_requested` with `on_progress` for that.
 
 The sampler ignores observer return values and propagates observer errors. Keep observers quick. To request an
 early stop, use `stop_requested = () -> ...`, polled before each online step after setup. A Treebars interrupt
@@ -543,7 +558,7 @@ continues it. A save from before 0.1.61 has no account, so it starts after
 
 A run on a fleet host has no terminal. Follow its tree from another shell with Treebars'
 `snapshot_progress(parent, "fit.progress") do ... end` around the call with `progress = parent`.
-The file keeps the last `learning`, `warming` and `time` lines after a kill. `on_progress`
+The file keeps the last `learning`, `warming`, `divergences` and `time` lines after a kill. `on_progress`
 receives only phases and draw checks. A logger that drops events within a minute can leave
 `:building_entries` as the last line of a resumed run that has been learning for hours.
 

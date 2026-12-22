@@ -177,8 +177,9 @@ end
             @test occursin("last check", live[end - 1]) && occursin("bulk", live[end - 1])
             @test Treebars.is_finished(only(root.children))
             # the window, four lines preparing the target's programs (0.1.60), the first stage, learning, warming, time
-            # (0.1.61), the stream, the last check, lockstep gradients, ESS and R hat, the results and their gradients
-            @test length(only(root.children).children) <= 16
+            # (0.1.61), the stream and its divergences, the last check, lockstep gradients, ESS and R hat, the results
+            # and their gradients
+            @test length(only(root.children).children) <= 17
             Treebars.finalize_progress!(root)
             checks = filter(e -> e.look !== nothing, events)
             @test !isempty(checks) && length(checks) == length(looks)
@@ -189,6 +190,16 @@ end
                                l.rhat, l.rhat_all, l.z_agree], values)
             end
             @test events[end - 1].look.cut == c.cut
+            # every check's divergences cover its own cut and counted chains; the last check's are the results'
+            for (l, d) in ((e.look, e.look.divergences) for e in checks)
+                @test d.common.cut == l.cut && length(d.common.chains) == l.n_counted
+                @test d.common.n_draws == l.cut * l.n_counted <= d.all.n_draws == sum(d.all.kept)
+            end
+            d = events[end - 1].look.divergences
+            @test collect(d.common.chains) == c.completed_chain_indices
+            @test collect(d.common.divergent) == map(r -> r.n_divergent_samples, out.results)
+            @test (d.common.n_divergent, d.common.n_draws) == (c.n_divergent_samples, c.n_samples)
+            @test collect(d.all.kept) == map(ch -> ch.kept_draws, c.chains)
             row = last(looks)[1]
             @test findall(s.counted) == c.completed_chain_indices && s.cut == c.cut
             @test c.online_lockstep_gradient_calls == Int(row[3])    # as the look that ended the run counted them
@@ -891,18 +902,47 @@ end
             events = []
             root = Treebars.initialize_progress!(:state)
             p = ext.ChartProgress(root, event -> push!(events, event))
+            rkm = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
             state = (; rounds = 40, warming = [0.0, 0.0, 1.0], kept = [10, 8, 0])
+            div = [[trues(3); falses(7)], falses(8), falses(0)]
             row = [8.0, 2, 300, 5, 6, NaN, NaN, NaN]
-            ext.report_step!(p, false, state, (; look_row = row))
+            ext.report_step!(p, rkm, false, state, (; look_row = row), div)
             labels = length(root.children)
             fill!(row, NaN)
             for _ in 1:50
-                ext.report_step!(p, false, state, (; look_row = row))
+                ext.report_step!(p, rkm, false, state, (; look_row = row), div)
             end
             look = only(events).look
             @test look.cut == 8 && look.n_warming == 1 && isnan(look.rhat)
             @test length(root.children) == labels && occursin("8 draws per chain", Treebars.render_text(root))
             Treebars.finalize_progress!(root)
+        end
+
+        @testset "live divergences: the common cut beside all kept draws" begin
+            driver = Base.get_extension(PreWarmupHMC, :PreWarmupHMCWarmupHMCExt)
+            ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
+            flags(n, k) = [i <= k for i in 1:n]    # the first k of n draws diverged
+            status(div) = driver.divergence_status(ext, div)
+            text(div) = driver.divergence_text(status(div))
+            # four chains, the last with no draw: it does not count and has no share of its own
+            div = [flags(20, 2), flags(25, 4), flags(30, 3), Bool[]]
+            d = status(div)
+            @test d.common == (; cut = 20, chains = (1, 2, 3), divergent = (2, 4, 3), n_divergent = 9, n_draws = 60)
+            @test d.all == (; kept = (20, 25, 30, 0), divergent = (2, 4, 3, 0), n_divergent = 9, n_draws = 75)
+            @test text(div) == "common cut 9 of 60 (15.0%): first 20 draws of 3 counted chains, 2 to 4 a chain, median 3 · " *
+                               "all kept 9 of 75 (12.0%): 10.0% to 16.0% a chain, median 10.0%"
+            # a chain that runs ahead and diverges at every further draw moves only the second set
+            ahead = [div[1], div[2], [div[3]; trues(300)], div[4]]
+            @test status(ahead).common == d.common
+            @test status(ahead).all.n_divergent == 309 && status(ahead).all.n_draws == 375
+            # one bad chain and a problem all chains share, with equal totals: the range and median tell them apart
+            one, every = [flags(40, 40), flags(40, 0), flags(40, 0), flags(40, 0)], [flags(40, 10) for _ in 1:4]
+            @test status(one).common.n_divergent == status(every).common.n_divergent == 40
+            @test occursin("0 to 40 a chain, median 0", text(one)) && occursin("10 to 10 a chain, median 10", text(every))
+            # below eight draws no chain counts; before the first draw there is nothing to divide
+            @test text([flags(7, 1), flags(5, 0)]) ==
+                  "no common cut yet · all kept 1 of 12 (8.33%): 0.0% to 14.3% a chain, median 7.14%"
+            @test text([Bool[], Bool[]]) == "no kept draws yet"
         end
 
         @testset "the observer's exception fails only the sampler node" begin
@@ -997,6 +1037,45 @@ end
             @test out_s.completion.checks == out_w.completion.checks
             @test out_s.completion.divergent_fraction == out_w.completion.divergent_fraction
             @test map(r -> r.posterior_position, out_s.results) == map(r -> r.posterior_position, out_w.results)
+
+            # The live divergence line through a stop, a resume and the finished save: it always describes the draws
+            # kept so far, and at each end the ones the outcome holds.
+            driver = Base.get_extension(PreWarmupHMC, :PreWarmupHMCWarmupHMCExt)
+            dir = mktempdir()
+            function watched(; checks_before_stop = typemax(Int), kw...)
+                root, looks, at_stream = Treebars.initialize_progress!(:state), Any[], Ref("")
+                observe(e) = e.look !== nothing ? push!(looks, e.look.divergences) :
+                             e.phase === :stream ? (at_stream[] = Treebars.render_text(root)) : nothing
+                run() = complete([Xoshiro(i) for i in 1:4], tw; adaptation = :chart, checkpoint_dir = dir, progress = root,
+                                 warn_divergent_fraction = 1.0, on_progress = observe,
+                                 stop_requested = () -> length(looks) >= checks_before_stop, kw...)
+                outcome = try
+                    run()
+                catch e
+                    e isa WarmupHMC.CompletionQuorumError || rethrow()
+                    e.outcome
+                end
+                shown = Treebars.render_text(root)
+                Treebars.finalize_progress!(root)
+                (; outcome, looks, at_stream = at_stream[], shown)
+            end
+            line(d) = driver.divergence_text(d)
+            stopped = watched(; checks_before_stop = 1, init = pool_w, settings = s_low)
+            cs, ds = stopped.outcome.completion, last(stopped.looks)
+            @test cs.stop_reason === :stopped && cs.n_divergent_samples > 0
+            @test !occursin("divergences", stopped.at_stream)    # a fresh stream has made no call yet
+            @test occursin(line(ds), stopped.shown)
+            @test (ds.common.n_divergent, ds.common.n_draws, ds.common.cut) == (cs.n_divergent_samples, cs.n_samples, cs.cut)
+            @test [n / k for (n, k) in zip(ds.all.divergent, ds.all.kept)] == map(ch -> ch.divergent_fraction, cs.chains)
+            # the resume shows the saved draws before its first call, then goes on from them
+            resumed = watched(; resume = true)
+            cr, dr = resumed.outcome.completion, last(resumed.looks)
+            @test occursin(line(ds), resumed.at_stream) && occursin(line(dr), resumed.shown)
+            @test cr.quorum_met && dr.all.n_draws > ds.all.n_draws
+            @test (dr.common.n_divergent, dr.common.n_draws) == (cr.n_divergent_samples, cr.n_samples) ==
+                  (out_w.completion.n_divergent_samples, out_w.completion.n_samples)
+            reopened = watched(; resume = true)
+            @test isempty(reopened.looks) && occursin(line(dr), reopened.shown)
         end
     end
 end

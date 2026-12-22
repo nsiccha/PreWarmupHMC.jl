@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.67
+
+- Chart completion shows its divergences while it samples. The Treebars `divergences` line and `look.divergences` in
+  `on_progress` give the divergent draws, the number of draws and each chain's part for two sets: the common cut, which
+  is what the results would hold if the run ended now, and all kept draws, in which a chain that is ahead weighs more.
+  The range and median over the chains tell one bad chain from a problem they all share. A resumed run shows its saved
+  draws before its first call, and the line stays after a stop, a kill or on reopening a finished save. Draws, checks,
+  saves and the end-of-run warning are unchanged.
+
 ## 0.1.66
 
 - Sampling with a chart whose cells have centre features no longer spends most of its time checking arrays for shared

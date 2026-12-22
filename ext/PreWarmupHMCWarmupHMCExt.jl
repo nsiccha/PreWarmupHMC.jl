@@ -11,6 +11,7 @@ using PreWarmupHMC: PreWarmupHMC, Target, default_family, default_settings, wind
 using WarmupHMC: WarmupHMC
 using Treebars: ProgressNode, with_progress, update_progress!
 using Serialization: serialize, deserialize
+using Statistics: median
 
 function WarmupHMC.completion_warmup_mcmc(rngs::AbstractVector, t::Target; adaptation = nothing, kwargs...)
     adaptation === :chart ||
@@ -613,9 +614,46 @@ function show_warmup!(node, w)
     update_progress!(node, nothing; learning = learning_text(w.learning), warming = warming_text(w))
 end
 
+# The kept draws that diverged so far, over two sets. `common` holds the first `cut` kept draws of each chain that
+# counts now: what the results would hold if the run ended here, with the same denominator for every chain. `all`
+# holds every kept draw of every chain, so a chain that is ahead of the others weighs more in it. `div[c]` are chain
+# c's flags in order, `chains` the counted chains, `divergent` and `kept` one number a chain.
+function divergence_status(ext, div)
+    kept = map(length, div)
+    counted, cut, _ = ext.online_counted(kept)
+    chains = findall(counted)
+    common = [count(view(div[c], 1:cut)) for c in chains]
+    each = map(count, div)
+    (; common = (; cut = Int(cut), chains = Tuple(chains), divergent = Tuple(common), n_divergent = sum(common; init = 0),
+                   n_draws = Int(cut) * length(chains)),
+       all = (; kept = Tuple(kept), divergent = Tuple(each), n_divergent = sum(each; init = 0), n_draws = sum(kept; init = 0)))
+end
+
+# Both sets on one line. The chains' range and median tell one bad chain from a problem all of them share: as counts in
+# the common cut, whose chains hold equally many draws, and as shares of each chain's own draws in all kept draws.
+function divergence_text(d)
+    (; common, all) = d
+    all.n_draws == 0 && return "no kept draws yet"
+    percent(x) = "$(round(100 * x; sigdigits = 3))%"
+    share(n, total) = "$n of $total ($(percent(n / total)))"
+    spread(xs, show) = "$(show(minimum(xs))) to $(show(maximum(xs))) a chain, median $(show(median(xs)))"
+    whole(x) = isinteger(x) ? string(Int(x)) : string(x)
+    first_part = common.n_draws == 0 ? "no common cut yet" :
+        "common cut $(share(common.n_divergent, common.n_draws)): first $(common.cut) draws of " *
+        "$(length(common.chains)) counted chains, $(spread(common.divergent, whole))"
+    shares = [n / k for (n, k) in zip(all.divergent, all.kept) if k > 0]
+    "$first_part · all kept $(share(all.n_divergent, all.n_draws)): $(spread(shares, percent))"
+end
+
+function show_stream!(node, s, divergences)
+    update_progress!(node, nothing; stream = "round $(Int(s.rounds)), $(Int(sum(s.kept))) draws kept",
+                     divergences = divergence_text(divergences))
+end
+
 # online_look_row is new only on a check. Read the cut (always present then), not a diagnostic that may be NaN.
 # The final step can carry a check too. Its counted set is the look's, even before the run has finished.
-function report_step!(p, learning, s, r)
+# `div` already holds this step's kept draws, so the divergences and the check read the same draws.
+function report_step!(p, ext, learning, s, r, div)
     row = r.look_row
     if learning
         s.phase == 3 && phase!(p, :stream, "Sampling")
@@ -623,13 +661,12 @@ function report_step!(p, learning, s, r)
     end
     p.node === nothing && isnan(row[1]) && return
     warming = count(>(0.5), s.warming)
-    if p.node !== nothing
-        update_progress!(p.node, nothing; stream = "round $(Int(s.rounds)), $(Int(sum(s.kept))) draws kept")
-    end
+    divergences = divergence_status(ext, div)
+    p.node === nothing || show_stream!(p.node, s, divergences)
     isnan(row[1]) && return
     look = (; cut = Int(row[1]), n_counted = Int(row[2]), n_warming = warming,
             online_lockstep_gradient_calls = Int(row[3]), ess_bulk = row[4], ess_tail = row[5],
-            rhat = row[6], rhat_all = row[7], z_agree = row[8])
+            rhat = row[6], rhat_all = row[7], z_agree = row[8], divergences)
     if p.node !== nothing
         all_chains = isnan(look.rhat_all) ? "" : ", all $(round(look.rhat_all; sigdigits = 5))"
         update_progress!(p.node, nothing;
@@ -749,6 +786,8 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
     if !finished
         stepping = chain_steps(ext, E, targets, groups)
         p.node === nothing || show_warmup!(p.node, warmup_status(ext, run, s, warmup_members))
+        # a resumed stream shows its saved draws before its first call, which can compile for minutes
+        p.node === nothing || s.phase < 2 || show_stream!(p.node, s, divergence_status(ext, div))
         s.phase < 2 ? phase!(p, :learning, "Learning the chart") : phase!(p, :stream, "Sampling")
         unsaved, first_call = false, true
         while true
@@ -768,14 +807,14 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
             if p.node !== nothing && (learning || before !== nothing)
                 show_warmup!(p.node, warmup_status(ext, run, s, warmup_members))
             end
-            if p.node !== nothing || p.observer !== nothing
-                report_step!(p, learning, s, r)
-            end
             for k in 1:r.kept_count
                 c = r.kept_chain[k]
                 push!(X[c], r.kept_X[:, k])
                 push!(div[c], r.kept_div[k] != 0)
                 push!(steps[c], Int(r.kept_steps[k]))
+            end
+            if p.node !== nothing || p.observer !== nothing
+                report_step!(p, ext, learning, s, r, div)
             end
             checks = record_check(checks, s, r, run.settings)
             if r.finished
@@ -814,7 +853,10 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
         evidence = chart_evidence(ext, X, s.kept, s.kstride, settings)
     end
     warmup = warmup_status(ext, run, s, warmup_members)
-    finished && p.node !== nothing && show_warmup!(p.node, warmup)
+    if finished && p.node !== nothing
+        show_warmup!(p.node, warmup)
+        show_stream!(p.node, s, divergence_status(ext, div))
+    end
     show_time!(p.node, clock)
     chart_outcome(p, ext, t, run, s, X, div, steps, checks, validation, evidence; min_completed, warmup,
                   warn_divergent_fraction, began, saves, resumed = saved !== nothing, targets, groups, memory,
