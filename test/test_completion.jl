@@ -64,6 +64,33 @@ function expected_checks(rows, settings)
        waiting_for_rhat_all = count(row -> enough(row) && row[6] < settings.rhat && !(row[7] < settings.rhat), rows))
 end
 
+# Count flag reads independently of timing and compiler optimizations.
+mutable struct TrackedFlags <: AbstractVector{Bool}
+    flags::Vector{Bool}
+    reads::Int
+end
+Base.size(v::TrackedFlags) = size(v.flags)
+function Base.getindex(v::TrackedFlags, i::Int)
+    v.reads += 1
+    v.flags[i]
+end
+
+function divergence_state(div)
+    kept_divergent = count.(div)
+    (; kept = length.(div), kept_divergent, n_kept_divergent = sum(kept_divergent))
+end
+
+# Read the two sets directly from the flags, including earlier looks in a saved run.
+function scanned_divergences(ext, div, kept = length.(div))
+    counted, cut, _ = ext.online_counted(kept)
+    chains = findall(counted)
+    common = [count(view(div[c], 1:cut)) for c in chains]
+    each = [count(view(div[c], 1:kept[c])) for c in eachindex(div)]
+    (; common = (; cut, chains = Tuple(chains), divergent = Tuple(common), n_divergent = sum(common; init = 0),
+                   n_draws = cut * length(chains)),
+       all = (; kept = Tuple(kept), divergent = Tuple(each), n_divergent = sum(each), n_draws = sum(kept)))
+end
+
 refusal(f) = try
     f()
     nothing
@@ -881,15 +908,20 @@ end
             driver.show_time!(root, clock)
             # one more line, updated in place from then on
             @test length(root.children) == labels + 1 && occursin("nothing timed yet", Treebars.render_text(root))
-            for (kind, seconds) in ((:rounds, 2.0), (:rounds, 2.0), (:segment_ends, 30.0))
-                driver.timed!(clock, kind, time_ns() - round(UInt64, 1e9 * seconds))
-            end
-            driver.show_time!(root, clock)
+            # Use fixed totals for rounding. A live call can include a scheduler delay.
+            fixed = driver.ChartTime((; rounds = (; calls = 2, seconds = 4.0),
+                                       segment_ends = (; calls = 1, seconds = 30.0)))
+            driver.show_time!(root, fixed)
             shown = Treebars.render_text(root)
             @test occursin("batches of rounds 2 × 2.0 s", shown) && occursin("segment ends 30 s", shown)
             @test length(root.children) == labels + 1 && !occursin("nothing timed yet", shown)
+            for (kind, seconds) in ((:rounds, 2.0), (:rounds, 2.0), (:segment_ends, 30.0))
+                driver.timed!(clock, kind, time_ns() - round(UInt64, 1e9 * seconds))
+            end
             report = driver.time_report(clock)
-            @test report.rounds.calls == 2 && report.segment_ends.calls == 1 && report.stream == (; calls = 0, seconds = 0.0)
+            @test report.rounds.calls == 2 && report.rounds.seconds >= 4.0
+            @test report.segment_ends.calls == 1 && report.segment_ends.seconds >= 30.0
+            @test report.stream == (; calls = 0, seconds = 0.0)
             @test driver.time_report(driver.ChartTime(report)) == report
             # a saved account without a kind starts that kind at zero
             fewer = driver.time_report(driver.ChartTime(Base.structdiff(report, NamedTuple{(:rounds,)})))
@@ -903,14 +935,15 @@ end
             root = Treebars.initialize_progress!(:state)
             p = ext.ChartProgress(root, event -> push!(events, event))
             rkm = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
-            state = (; rounds = 40, warming = [0.0, 0.0, 1.0], kept = [10, 8, 0])
             div = [[trues(3); falses(7)], falses(8), falses(0)]
+            state = (; rounds = 40, warming = [0.0, 0.0, 1.0], divergence_state(div)...)
+            blocks = ext.divergence_index(div)
             row = [8.0, 2, 300, 5, 6, NaN, NaN, NaN]
-            ext.report_step!(p, rkm, false, state, (; look_row = row), div)
+            ext.report_step!(p, rkm, false, state, (; look_row = row), div, blocks)
             labels = length(root.children)
             fill!(row, NaN)
             for _ in 1:50
-                ext.report_step!(p, rkm, false, state, (; look_row = row), div)
+                ext.report_step!(p, rkm, false, state, (; look_row = row), div, blocks)
             end
             look = only(events).look
             @test look.cut == 8 && look.n_warming == 1 && isnan(look.rhat)
@@ -922,7 +955,7 @@ end
             driver = Base.get_extension(PreWarmupHMC, :PreWarmupHMCWarmupHMCExt)
             ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
             flags(n, k) = [i <= k for i in 1:n]    # the first k of n draws diverged
-            status(div) = driver.divergence_status(ext, div)
+            status(div) = driver.divergence_status(ext, divergence_state(div), div, driver.divergence_index(div))
             text(div) = driver.divergence_text(status(div))
             # four chains, the last with no draw: it does not count and has no share of its own
             div = [flags(20, 2), flags(25, 4), flags(30, 3), Bool[]]
@@ -943,6 +976,32 @@ end
             @test text([flags(7, 1), flags(5, 0)]) ==
                   "no common cut yet · all kept 1 of 12 (8.33%): 0.0% to 14.3% a chain, median 7.14%"
             @test text([Bool[], Bool[]]) == "no kept draws yet"
+        end
+
+        @testset "live divergences follow a moving cut and changing membership" begin
+            driver = Base.get_extension(PreWarmupHMC, :PreWarmupHMCWarmupHMCExt)
+            ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
+            B = driver.DIVERGENCE_BLOCK
+            div = [Bool[] for _ in 1:5]
+            flags = [TrackedFlags(v, 0) for v in div]
+            blocks = driver.divergence_index(flags)
+            # Chain five joins, falls behind, then rejoins. The cut crosses complete blocks both ways.
+            for lengths in ((0, 0, 0, 0, 0), (B-1, B+5, B+17, 3B+37, 7), (B, B+5, B+17, 3B+37, 7),
+                            (B+1, B+5, B+17, 3B+37, 7), (3B+9, 3B+5, 3B+17, 4B, 7),
+                            (3B+9, 3B+5, 3B+17, 4B, 2B-1), (3B+9, 3B+5, 3B+17, 4B, 2B),
+                            (6B, 6B+1, 6B+2, 6B+3, 2B+1), (6B, 6B+1, 6B+2, 6B+3, 3B+1))
+                for c in eachindex(div)
+                    append!(div[c], (i % (c + 1) == 0 || i % B == 1 for i in length(div[c])+1:lengths[c]))
+                end
+                driver.index_divergences!(blocks, flags)
+                @test [v.reads for v in flags] == [n ÷ B * B for n in lengths]
+                @test blocks == driver.divergence_index(div)   # rebuild from these flags on resume
+                state = divergence_state(div)
+                query = [TrackedFlags(v, 0) for v in div]
+                d = driver.divergence_status(ext, state, query, blocks)
+                @test d == scanned_divergences(ext, div)
+                @test all(v -> v.reads < B, query)
+            end
         end
 
         @testset "the observer's exception fails only the sampler node" begin
@@ -1042,6 +1101,18 @@ end
             # kept so far, and at each end the ones the outcome holds.
             driver = Base.get_extension(PreWarmupHMC, :PreWarmupHMCWarmupHMCExt)
             dir = mktempdir()
+            ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
+            function check_saved(looks, finished)
+                saved = driver.deserialize(joinpath(dir, driver.CHECKPOINT))
+                @test saved.schema == 3 && saved.finished == finished
+                @test saved.div isa Vector{Vector{Bool}}
+                @test saved.state.kept == length.(saved.div)
+                @test saved.state.kept_divergent == count.(saved.div)
+                for d in looks
+                    @test d == scanned_divergences(ext, saved.div, d.all.kept)
+                end
+                scanned_divergences(ext, saved.div)
+            end
             function watched(; checks_before_stop = typemax(Int), kw...)
                 root, looks, at_stream = Treebars.initialize_progress!(:state), Any[], Ref("")
                 observe(e) = e.look !== nothing ? push!(looks, e.look.divergences) :
@@ -1062,6 +1133,7 @@ end
             line(d) = driver.divergence_text(d)
             stopped = watched(; checks_before_stop = 1, init = pool_w, settings = s_low)
             cs, ds = stopped.outcome.completion, last(stopped.looks)
+            @test ds == check_saved(stopped.looks, false)
             @test cs.stop_reason === :stopped && cs.n_divergent_samples > 0
             @test !occursin("divergences", stopped.at_stream)    # a fresh stream has made no call yet
             @test occursin(line(ds), stopped.shown)
@@ -1070,12 +1142,15 @@ end
             # the resume shows the saved draws before its first call, then goes on from them
             resumed = watched(; resume = true)
             cr, dr = resumed.outcome.completion, last(resumed.looks)
+            @test dr == check_saved(resumed.looks, true)
+            same_run(resumed.outcome, out_s)
             @test occursin(line(ds), resumed.at_stream) && occursin(line(dr), resumed.shown)
             @test cr.quorum_met && dr.all.n_draws > ds.all.n_draws
             @test (dr.common.n_divergent, dr.common.n_draws) == (cr.n_divergent_samples, cr.n_samples) ==
                   (out_w.completion.n_divergent_samples, out_w.completion.n_samples)
             reopened = watched(; resume = true)
-            @test isempty(reopened.looks) && occursin(line(dr), reopened.shown)
+            @test isempty(reopened.looks) && occursin(line(check_saved(reopened.looks, true)), reopened.shown)
+            same_run(reopened.outcome, out_s)
         end
     end
 end

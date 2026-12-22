@@ -614,19 +614,45 @@ function show_warmup!(node, w)
     update_progress!(node, nothing; learning = learning_text(w.learning), warming = warming_text(w))
 end
 
+# A chain can leave or join the counted set, moving the cut in either direction. Keep the cumulative
+# count at each block boundary, starting at draw zero. Only observed runs build this index. The flags
+# alone suffice to rebuild it on resume, and each complete block is indexed just once.
+const DIVERGENCE_BLOCK = 256
+
+function index_divergences!(blocks, div)
+    for c in eachindex(div)
+        prefix, flags = blocks[c], div[c]
+        for b in length(prefix):length(flags) ÷ DIVERGENCE_BLOCK
+            stop = b * DIVERGENCE_BLOCK
+            push!(prefix, last(prefix) + count(view(flags, stop - DIVERGENCE_BLOCK + 1:stop)))
+        end
+    end
+    blocks
+end
+
+divergence_index(div) = index_divergences!([[0] for _ in div], div)
+
+function divergences_through(s, div, blocks, c, cut)
+    cut == s.kept[c] && return s.kept_divergent[c]
+    # Without live reports only the result needs this prefix, once.
+    blocks === nothing && return count(view(div[c], 1:cut))
+    b = cut ÷ DIVERGENCE_BLOCK
+    blocks[c][b + 1] + count(view(div[c], b * DIVERGENCE_BLOCK + 1:cut))
+end
+
 # The kept draws that diverged so far, over two sets. `common` holds the first `cut` kept draws of each chain that
 # counts now: what the results would hold if the run ended here, with the same denominator for every chain. `all`
 # holds every kept draw of every chain, so a chain that is ahead of the others weighs more in it. `div[c]` are chain
 # c's flags in order, `chains` the counted chains, `divergent` and `kept` one number a chain.
-function divergence_status(ext, div)
-    kept = map(length, div)
+function divergence_status(ext, s, div, blocks)
+    (; kept, kept_divergent, n_kept_divergent) = s
     counted, cut, _ = ext.online_counted(kept)
     chains = findall(counted)
-    common = [count(view(div[c], 1:cut)) for c in chains]
-    each = map(count, div)
+    common = [divergences_through(s, div, blocks, c, cut) for c in chains]
     (; common = (; cut = Int(cut), chains = Tuple(chains), divergent = Tuple(common), n_divergent = sum(common; init = 0),
                    n_draws = Int(cut) * length(chains)),
-       all = (; kept = Tuple(kept), divergent = Tuple(each), n_divergent = sum(each; init = 0), n_draws = sum(kept; init = 0)))
+       all = (; kept = Tuple(kept), divergent = Tuple(kept_divergent), n_divergent = n_kept_divergent,
+                n_draws = sum(kept; init = 0)))
 end
 
 # Both sets on one line. The chains' range and median tell one bad chain from a problem all of them share: as counts in
@@ -653,7 +679,7 @@ end
 # online_look_row is new only on a check. Read the cut (always present then), not a diagnostic that may be NaN.
 # The final step can carry a check too. Its counted set is the look's, even before the run has finished.
 # `div` already holds this step's kept draws, so the divergences and the check read the same draws.
-function report_step!(p, ext, learning, s, r, div)
+function report_step!(p, ext, learning, s, r, div, blocks)
     row = r.look_row
     if learning
         s.phase == 3 && phase!(p, :stream, "Sampling")
@@ -661,7 +687,7 @@ function report_step!(p, ext, learning, s, r, div)
     end
     p.node === nothing && isnan(row[1]) && return
     warming = count(>(0.5), s.warming)
-    divergences = divergence_status(ext, div)
+    divergences = divergence_status(ext, s, div, blocks)
     p.node === nothing || show_stream!(p.node, s, divergences)
     isnan(row[1]) && return
     look = (; cut = Int(row[1]), n_counted = Int(row[2]), n_warming = warming,
@@ -783,11 +809,13 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
         foreach(f -> f == CHECKPOINT || rm(joinpath(plan.dir, f)), plan.discard)
         save!(saves, run, began, s, X, div, steps, checks, validation, warmup_members, clock)
     end
+    observed = p.node !== nothing || (!finished && p.observer !== nothing)
+    blocks = observed ? divergence_index(div) : nothing
     if !finished
         stepping = chain_steps(ext, E, targets, groups)
         p.node === nothing || show_warmup!(p.node, warmup_status(ext, run, s, warmup_members))
         # a resumed stream shows its saved draws before its first call, which can compile for minutes
-        p.node === nothing || s.phase < 2 || show_stream!(p.node, s, divergence_status(ext, div))
+        p.node === nothing || s.phase < 2 || show_stream!(p.node, s, divergence_status(ext, s, div, blocks))
         s.phase < 2 ? phase!(p, :learning, "Learning the chart") : phase!(p, :stream, "Sampling")
         unsaved, first_call = false, true
         while true
@@ -813,8 +841,10 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
                 push!(div[c], r.kept_div[k] != 0)
                 push!(steps[c], Int(r.kept_steps[k]))
             end
-            if p.node !== nothing || p.observer !== nothing
-                report_step!(p, ext, learning, s, r, div)
+            if blocks !== nothing
+                # Advance even between checks when only the callback is watching.
+                r.kept_count > 0 && index_divergences!(blocks, div)
+                report_step!(p, ext, learning, s, r, div, blocks)
             end
             checks = record_check(checks, s, r, run.settings)
             if r.finished
@@ -855,10 +885,10 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
     warmup = warmup_status(ext, run, s, warmup_members)
     if finished && p.node !== nothing
         show_warmup!(p.node, warmup)
-        show_stream!(p.node, s, divergence_status(ext, div))
+        show_stream!(p.node, s, divergence_status(ext, s, div, blocks))
     end
     show_time!(p.node, clock)
-    chart_outcome(p, ext, t, run, s, X, div, steps, checks, validation, evidence; min_completed, warmup,
+    chart_outcome(p, ext, t, run, s, X, div, blocks, steps, checks, validation, evidence; min_completed, warmup,
                   warn_divergent_fraction, began, saves, resumed = saved !== nothing, targets, groups, memory,
                   time = time_report(clock))
 end
@@ -939,7 +969,7 @@ end
 # The result of a run that has finished (on its evidence, stopped, or failed): each counted chain's draws, with their
 # log densities, gradients and ESS evaluated here, and the completion WarmupHMC's quorum sampler reports. Throws
 # `WarmupHMC.CompletionQuorumError` with that outcome when the quorum is not met.
-function chart_outcome(p, ext, t::Target, run, s, X, div, steps, checks, validation, evidence;
+function chart_outcome(p, ext, t::Target, run, s, X, div, blocks, steps, checks, validation, evidence;
                        min_completed, warmup, warn_divergent_fraction, began, saves, resumed, targets, groups, memory,
                        time)
     phase!(p, :results, "Preparing results")
@@ -971,7 +1001,7 @@ function chart_outcome(p, ext, t::Target, run, s, X, div, steps, checks, validat
             lock(() -> update_progress!(p.node, nothing; results = "$index of $(length(counted)) chains"), reported)
         sampling = costs.retained[i]
         (; posterior_position = P, posterior_gradient = G, posterior_log_density = lp, ess,
-         stepsize = Float64(s.step[i]), n_divergent_samples = count(div[i][1:cut]),
+         stepsize = Float64(s.step[i]), n_divergent_samples = divergences_through(s, div, blocks, i, cut),
          total_evaluation_counter = nothing, sampling_evaluation_counter = sampling, chain_index = i, n_samples = cut)
     end
     result_gradients = cut * length(counted)
@@ -984,7 +1014,7 @@ function chart_outcome(p, ext, t::Target, run, s, X, div, steps, checks, validat
         sampling = costs.all[i]   # every kept draw of the chain, those beyond `cut` and an omitted chain's included
         base = (; chain_index = i, status = s.counted[i] ? :completed : :stuck, n_samples = length(X[i]),
                 n_retained_samples = used, kept_draws = length(X[i]), stepsize = Float64(s.step[i]),
-                divergent_fraction = isempty(div[i]) ? nothing : count(div[i]) / length(div[i]),
+                divergent_fraction = iszero(s.kept[i]) ? nothing : s.kept_divergent[i] / s.kept[i],
                 # the route counts its gradients for the run, not by chain, except the first stage's lane (none
                 # from draws: their gradients are the chart's, not a chain's)
                 gradient_calls = nothing,
