@@ -2489,3 +2489,48 @@ end
         end
     end
 end
+
+# A model, its entries and its sampling in one function, called directly: a method defined while the function runs
+# would be too new for it (Julia's world age). Returns the model's own values too, for the gradient checks.
+function build_and_sample(model, n, cell)
+    plan = model(; n) | (; y = collect(1:n))
+    m = P_ONLINE.online_rkppl_model(build_kernel(plan), plan;
+        cells = (; theta = merge((; location = :mu, log_scale = :log_tau, target = 1.0), cell)))
+    d = length(m.names)
+    x = collect(range(-0.4, 0.5; length = d))
+    cmu, cls = collect(range(-1.0, 1.0; length = n)), collect(range(0.3, 0.9; length = n))
+    lp, g = m.density.prepared(x, m.data)
+    checked = (; x, lp, g, cmu, cls, density = numerical_gradient(u -> first(m.density.prepared(u, m.data)), x),
+                 back = m.pullback.prepared(x, cmu, cls, 0.0, m.data), rows = m.prior_rows.prepared(reshape(x, 1, d), m.data))
+    entries = P_ONLINE.online_entries(m; chains = 2,
+        settings = P_ONLINE.default_settings(m; chains = 2, cap = 40, draws = 8, window = 60))
+    s = P_ONLINE.online_start(entries, 0.3 .* randn(Xoshiro(7), d, 2))
+    finished, steps = false, 0
+    while !finished && steps < 2000
+        s, r = P_ONLINE.online_step(entries, Int64[11, 12], s)
+        finished, steps = r.finished, steps + 1
+    end
+    (; checked..., finished, steps)
+end
+
+@testset "one function builds a model and samples it" begin
+    if Base.find_package("ReactiveKernelMethods") === nothing
+        @test_skip "needs ReactiveKernelMethods"
+    else
+        model = @rkppl begin
+            mu ~ Normal(0.0, 5.0)
+            log_tau ~ Normal(0.0, 1.0)
+            bend = 0.1 * mu * mu
+            theta[1:n] .~ Normal(mu, exp(log_tau))
+            y .~ Poisson.(exp.(theta .+ bend))
+        end
+        for (n, cell) in ((5, (;)), (7, (;)), (5, (; coupled = true, centre_features = (:bend,), centre_candidates = :none)))
+            got = build_and_sample(model, n, cell)
+            @test got.finished
+            @test got.g ≈ got.density rtol = 1e-6
+            mu, log_tau = got.x[1], got.x[2]
+            @test got.back ≈ [sum(got.cmu); sum(got.cls); zeros(n)]
+            @test vec(got.rows[1]) ≈ fill(mu, n) && vec(got.rows[2]) ≈ fill(log_tau, n)
+        end
+    end
+end

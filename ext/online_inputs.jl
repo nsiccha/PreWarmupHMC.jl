@@ -66,7 +66,7 @@ function online_inputs_entry(layout::PureKernel, family::ChartFamily, settings::
         "a model's `layout` is a pure kernel `data -> (effects, shared, form)`; got $(layout.have) -> $(layout.want)"))
     bindings = (; layout, sizes = online_sizes_kernel(family))
     # the locals' exemplars, the exemplar's own (no size is written into the entry)
-    r = online_inputs_record(Base.invokelatest(layout.prepared, data)..., family, settings)
+    r = online_inputs_record(layout.prepared(data)..., family, settings)
     hints = (; lay = (r.effects, r.shared, r.form), r.effects, r.shared, r.form, J = 0, p = 0,
                sz = (r.default_control, r.min_rows, r.band, r.bulk_band, r.log_first_step), r.default_control,
                r.min_rows, r.band, r.bulk_band, r.log_first_step)

@@ -354,9 +354,9 @@ function chart_closed(method, bindings, before::Tuple, outputs; record, valid = 
     length(given) == length(inputs) || throw(ArgumentError(
         "the chart gives this method $(Tuple(keys(given))), but it takes $(inputs)"))
     K = ReactiveKernelMethods.resolved_kernel(method; bindings, outputs)
-    kname = define_constant(:online_chart_kernel, K)
+    kname = RuntimeValue(:online_chart_kernel, K)
     have = (before..., :fc)
-    body = Any[:(chart = $(nameof(record))(fc.control, $((:(fc.$f) for f in FRAME_FIELDS)...)))]
+    body = Any[:(chart = $(called(record))(fc.control, $((:(fc.$f) for f in FRAME_FIELDS)...)))]
     for (a, helper) in after
         push!(body, :($a = $helper()))
     end

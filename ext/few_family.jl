@@ -201,15 +201,9 @@ end
 # The declared number of feature slots is model structure. Keeping it in the
 # binding (rather than reading a changing control value as an array size)
 # lets JAX retain fixed shapes through every chart update.
-const FEW_RECORDS = Dict{Int,Any}()
-
-function few_record_for_width(F)
-    F == 0 && return few_record
-    get!(FEW_RECORDS, F) do
-        defined(define_traceable(:few_record_features, (:control, :effects, :shared, :form, :data),
-                                 Any[:(few_record_features(control, effects, shared, form, data, $F))]))
-    end
-end
+few_record_for_width(F) = F == 0 ? few_record :
+    runtime_function(:few_record_width, (:control, :effects, :shared, :form, :data),
+                     Any[:(few_record_features(control, effects, shared, form, data, $F))]).value
 
 # A usable chart in L levels: as `few_control_valid_features`, with up to L J columns in `UF`, a block a level.
 @traceable function few_control_valid_levels(control, J, p, F, L)
@@ -911,7 +905,7 @@ function online_closed_chart_bindings(@nospecialize(t::Target), family::FewChart
                                    :out_numbers => (methods.candidates ?
                                        :(few_refit_trace_picks(res.ec, res.picks)) :
                                        :(few_refit_trace(res.ec)))))
-    (; record = Base.invokelatest(record, online_default_control(t, family), effects, shared, form, data),
+    (; record = record(online_default_control(t, family), effects, shared, form, data),
        unpack = record,
        vg_frame = closed_frame_target(methods.frame, frame_bindings),
        model_rows = chart_closed(method(:model_rows), row_bindings, (:RR, :GR, :FR), MAPS_OUTPUTS.model_rows;

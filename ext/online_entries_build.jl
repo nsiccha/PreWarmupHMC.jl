@@ -228,7 +228,7 @@ end
 # size of `online_refit_sizes(N)`, chosen by `online_refit_size` (the local `fit_rows`, computed once), the whole window
 # last.
 function closed_metric_fit(frame_rows::PureKernel, N::Integer)
-    fname = define_constant(:online_frame_rows_kernel, frame_rows.spec)
+    fname = RuntimeValue(:online_frame_rows_kernel, frame_rows.spec)
     call = metric_fit_expr(fname, nothing)
     for n in reverse(online_refit_sizes(N)[1:end-1])
         call = :(fit_rows == $n ? $(metric_fit_expr(fname, n)) : $call)
@@ -561,7 +561,7 @@ end
 # The positions of each level's effects (`centre_levels`) under the model's exemplar data: one level of every effect
 # unless the model's `chart_levels` kernel says otherwise.
 model_chart_levels(model::NamedTuple) = PreWarmupHMC.centre_level_count(model) == 1 ? [collect(1:length(model.effects))] :
-    collect(Vector{Int}, Base.invokelatest(model.chart_levels.prepared, get(model, :data, NamedTuple())))
+    collect(Vector{Int}, model.chart_levels.prepared(get(model, :data, NamedTuple())))
 
 function PreWarmupHMC.online_entries(@nospecialize(t::Target); chains::Integer,
                                      settings::OnlineSettings = PreWarmupHMC.default_settings(t; chains),
@@ -621,7 +621,7 @@ function PreWarmupHMC.online_entries(@nospecialize(t::Target); chains::Integer,
         entry_inputs, entry_inputs_bindings = online_inputs_entry(layout, family, settings, data)
         if prepare
             entry_inputs_prepared = online_inputs_prepared(entry_inputs, entry_inputs_bindings)
-            got = Base.invokelatest(entry_inputs_prepared, data, Float64(settings.bulk))
+            got = entry_inputs_prepared(data, Float64(settings.bulk))
             all(k -> isequal(got[k], sized[k]), ONLINE_INPUTS) || throw(ArgumentError(
                 "the model's `layout` on the exemplar data gives $(NamedTuple{ONLINE_INPUTS}(got)), but the target's " *
                 "inputs are $sized"))
@@ -1241,8 +1241,7 @@ function PreWarmupHMC.online_entry_inputs(model::NamedTuple, settings::OnlineSet
         return PreWarmupHMC.online_entry_inputs(layout_only_target(model), settings; data, family)
     end
     entry, bindings = online_inputs_entry(layout, family, settings, data)
-    online_entry_inputs_of(Base.invokelatest(online_inputs_prepared(entry, bindings), data, Float64(settings.bulk)),
-                           data)
+    online_entry_inputs_of(online_inputs_prepared(entry, bindings)(data, Float64(settings.bulk)), data)
 end
 function PreWarmupHMC.online_entry_inputs(E::OnlineEntries; data::NamedTuple = E.inputs.data,
                                           bulk::Real = E.entry_inputs === nothing ? NaN : E.entry_inputs.inputs.bulk)
@@ -1251,7 +1250,7 @@ function PreWarmupHMC.online_entry_inputs(E::OnlineEntries; data::NamedTuple = E
         "record with one (`online_rkppl_model`) or pass `layout` to `online_entries`"))
     prepared = E.entry_inputs_prepared === nothing ? online_inputs_prepared(E.entry_inputs, E.entry_inputs_bindings) :
                E.entry_inputs_prepared
-    online_entry_inputs_of(Base.invokelatest(prepared, data, Float64(bulk)), data)
+    online_entry_inputs_of(prepared(data, Float64(bulk)), data)
 end
 
 # ------------------------------------------------------------------------------------------------ closed bindings
@@ -1272,13 +1271,13 @@ tupled(K, have, ::Symbol) = PureKernel(K; have, want = :result)
 # A kernel whose one result is a record of `outputs` (as `tupled` makes it), called with the entries' record
 # (`online_frame_control`) in the place of its argument `control`, which takes the chart family's own record: that is
 # `unpack(control, FRAME_FIELDS...)` of the entries' record, made once per call.
-unpacking(K, have, outputs, unpack::Symbol) =
+unpacking(K, have, outputs, unpack) =
     closed_call(:online_unpacking, K, have, outputs; args = map(h -> h === :control ? :family_control : h, have),
                 before = (:(family_control = $unpack(control.control, $((:(control.$f) for f in FRAME_FIELDS)...))),))
 
 # The one-step NUTS `K` (`ADVANCE_ARGUMENTS`) as the entries call it (`LEAF_ARGUMENTS`): its `control` is made from chain
 # `chain`'s column of the pinned ones by `record`, the entries' own (`online_frame_control`) or the family's `unpack`.
-leaf_kernel(K, record::Symbol) =
+leaf_kernel(K, record) =
     closed_call(:online_leaf, K, LEAF_ARGUMENTS, ADVANCE_RESULT; args = ADVANCE_ARGUMENTS,
                 before = (:(pinned_control = online_column(pinned, chain)),
                           :(control = $record(pinned_control, $(FRAME_FIELDS...)))))
@@ -1292,8 +1291,8 @@ function adapt_data_kernel(k::PureKernel, expected_have::Tuple, has_data::Bool, 
         has_data && throw(ArgumentError(
             "`model.$role` takes $(k.have), which has no trailing `:data` input, but `data` is non-empty"))
         wants = k.want isa Symbol ? (k.want,) : k.want
-        sub = define_constant(Symbol(:online_legacy_kernel_, role),
-                              ReactiveKernels.extract(k.spec; have = short_have, want = wants))
+        sub = RuntimeValue(Symbol(:online_legacy_kernel_, role),
+                           ReactiveKernels.extract(k.spec; have = short_have, want = wants))
         outputs = k.want isa Symbol ? k.want : Expr(:tuple, k.want...)
         return closed_kernel(Symbol(:online_legacy_wrap_, role), expected_have,
                              Any[:($outputs = $sub($(short_have...)))]; k.want)
@@ -1309,8 +1308,8 @@ function closed_model_target(density::PureKernel)
         "`model.density` must have inputs `(:x, :data)`, got $(density.have)"))
     density.want isa Tuple && length(density.want) == 2 || throw(ArgumentError(
         "`model.density` must return two outputs `(lp, gx)`, got $(density.want)"))
-    sub = define_constant(:online_density_kernel,
-                          ReactiveKernels.extract(density.spec; have = (:x, :data), want = density.want))
+    sub = RuntimeValue(:online_density_kernel,
+                       ReactiveKernels.extract(density.spec; have = (:x, :data), want = density.want))
     closed_kernel(:online_model_target, (:position, :control),
                   Any[:((logdensity, gradient) = $sub(position, control.data))]; want = (:logdensity, :gradient))
 end
@@ -1362,7 +1361,7 @@ function PreWarmupHMC.online_closed_bindings(@nospecialize(t::Target), model; ch
     # the entries' record, which the model's target takes (reading only its `data`), and the family's, which the
     # frame's takes
     fc = online_frame_control(online_default_control(t, family), effects, shared, form, data)
-    unpack = nameof(chart.unpack)
+    unpack = called(chart.unpack)
     # The one-step NUTS's portable entry (ReactiveKernelMethods' `nuts_advance_kernel`, online_tree.jl): one leapfrog
     # step of a chain's tree a call. Its result is one record; the entries read it as a tuple, so `tupled` wraps the
     # kernel's specification.

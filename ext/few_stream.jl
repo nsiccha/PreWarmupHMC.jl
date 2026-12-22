@@ -84,7 +84,7 @@ end
 end
 
 # For a native method these calls reference ordinary Julia functions.
-# Closed entries substitute the model's point kernels at graph construction.
+# Closed entries bind the same names to the model's point kernels (`few_closed_stream`).
 function few_stream_definitions(names, features, pullback, width)
     (; panel, pick, gather, fit, point, rows, back, reverse_rows) = names
     (
@@ -252,15 +252,14 @@ function few_stream_bindings(b, width)
 end
 
 function few_closed_stream(model, width)
-    names = map(gensym, STREAM_NAMES)
-    features = define_constant(:values, model.features.spec)
-    pullback = define_constant(:pullback, model.feature_pullback.spec)
-    foreach(define_traceable, few_stream_definitions(names, features, pullback, width))
+    scope = runtime_functions(few_stream_definitions(STREAM_NAMES, :few_stream_query, :few_stream_pullback, width),
+                              (; few_stream_query = model.features.spec, few_stream_pullback = model.feature_pullback.spec))
+    fns = map(name -> RuntimeValue(name, scope[name]), STREAM_NAMES)
     binding(fn, args...) = closed_kernel(:stream, args, Any[:(out = $fn($(args...)))]; want = :out)
-    merge(model, (; features = binding(names.point, :q, :DF, :data),
-                    feature_rows = binding(names.rows, :X, :DF, :data),
-                    feature_pullback = binding(names.back, :q, :C, :DF, :data),
-                    feature_pullback_rows = binding(names.reverse_rows, :X, :C, :DF, :data),
-                    candidate_fit = binding(names.fit, :acc, :X, :Z, :G, :S, :T, :w, :Kb, :idx, :offset, :chains,
+    merge(model, (; features = binding(fns.point, :q, :DF, :data),
+                    feature_rows = binding(fns.rows, :X, :DF, :data),
+                    feature_pullback = binding(fns.back, :q, :C, :DF, :data),
+                    feature_pullback_rows = binding(fns.reverse_rows, :X, :C, :DF, :data),
+                    candidate_fit = binding(fns.fit, :acc, :X, :Z, :G, :S, :T, :w, :Kb, :idx, :offset, :chains,
                                             :cells, :counts, :declared, :slots, :W, :ridge, :omega, :data)))
 end

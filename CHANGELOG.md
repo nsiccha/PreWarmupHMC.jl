@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.70
+
+- Requires ReactiveKernels 0.2.247. With 0.1.69 and an older ReactiveKernels, the JAX code emitted for a model's row
+  kernels copied each row one element at a time, which is slow on a GPU. It copies whole rows again.
+
+## 0.1.69
+
+- One function can now build a model with `online_rkppl_model`, prepare its entries with `online_entries` and sample it.
+  Until now this failed with Julia's "method too new to be called from this world context", unless the caller went
+  through `Base.invokelatest`: every model defined Julia functions of its own while it was built. The model's kernels
+  are now values and define nothing. Callers that use `Base.invokelatest` keep working and can drop it.
+  The arithmetic is the same, but the gradient of centre features can differ in its last digit: a seeded run of a model
+  record with centre features may not repeat the draws of 0.1.68. Runs of a `Target` and of records without centre
+  features do.
+
 ## 0.1.68
 
 - A chart without centre features adds no allocation to a warmed gradient call during sampling, as long as the model,

@@ -149,8 +149,7 @@ const FEW_LEVEL_KERNELS = Dict{Tuple{Int,Bool},Any}()
 # `few_effects_fit_features` level by level: the refit's kernel starts with `few_level_start` and adds one level a
 # call (`few_level_fit_put`), each level's effects `idx` (positions among the effects) getting min(Kb, n) directions
 # from their own range finder (`few_omega(n, ...)`, the same fixed key), in their block of Kb columns of `UF` from
-# `offset` on, which has L Kb. These are written here, not generated with the kernels: a fit makes the kernels on
-# first use, while its own function runs, and a function defined then is too new for that function to call.
+# `offset` on, which has L Kb.
 @traceable function few_level_start(Z, T, F, KL)
     J = size(Z, 2)
     nf = div(size(F, 2), J)
@@ -215,7 +214,7 @@ function few_level_kernel(label, args, body, compact = false)
             end
         end
     end
-    defined(define_kernel(label, args, body))
+    runtime_kernel(label, args, body).value
 end
 
 function few_level_frame_kernel(L, compact)

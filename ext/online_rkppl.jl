@@ -95,12 +95,13 @@ ModelGraph(built, plan, data::NamedTuple) =
 _rkppl_cut(g::ModelGraph, wants::Tuple) = g.record === nothing ?
     ReactiveKernels.extract(g.built.spec; have = (:unconstrained,), want = wants) :
     ReactiveKernelsPPL.entry_kernel(g.built, g.plan; want = wants, record = g.record)
-_rkppl_call(g::ModelGraph, kernel::Symbol, q::Symbol) = g.record === nothing ? :($kernel($q)) : :($kernel($q, data))
+_rkppl_call(g::ModelGraph, kernel::RuntimeValue, q::Symbol) =
+    g.record === nothing ? :($kernel($q)) : :($kernel($q, data))
 
 # The statement of such a body that reads the model values `wants` at the draw `q` into the locals `names`.
 function _rkppl_read(g::ModelGraph, label::Symbol, wants::Tuple, names, q::Symbol)
     lhs = length(names) == 1 ? only(names) : Expr(:tuple, names...)
-    :($lhs = $(_rkppl_call(g, define_constant(label, _rkppl_cut(g, wants)), q)))
+    :($lhs = $(_rkppl_call(g, RuntimeValue(label, _rkppl_cut(g, wants)), q)))
 end
 
 # Runtime packed length specification for one cell's `owned` coordinates in `built.layout`.
@@ -253,10 +254,10 @@ function _rkppl_layout_kernel(graph::ModelGraph, cell_runs, targets, total)
             shared[s] = i
         end
     end), :((effects, shared, form)))
-    fn = define_traceable(:online_rkppl_layout_fn, (:data,), body)
+    fn = runtime_function(:online_rkppl_layout_fn, (:data,), body)
     closed_kernel(:online_rkppl_layout, (:data,),
                   Any[:(lay = $fn(data)), :(effects = lay[1]), :(shared = lay[2]), :(form = lay[3])];
-                  want = (:effects, :shared, :form)), defined(fn)
+                  want = (:effects, :shared, :form)), fn.value
 end
 
 function PreWarmupHMC.online_rkppl_model(built::NamedTuple, plan; cells::Union{Nothing,NamedTuple},
@@ -290,7 +291,7 @@ function PreWarmupHMC.online_rkppl_model(built::NamedTuple, plan; cells::Union{N
     if all(!isnothing, cell_runs) && (!(total isa Symbol) || haskey(built.spec.ports, total))
         layout_kernel, layout_fn =
             _rkppl_layout_kernel(graph, cell_runs, [rec.target for rec in cell_records], total)
-        got = Base.invokelatest(layout_fn, data)
+        got = layout_fn(data)
         got == (effects, shared, form) || error(
             "online_rkppl_model: the runtime layout it derived from ReactiveKernelsPPL's gives $got on the exemplar's " *
             "data, not the model's (effects, shared, form) = $((effects, shared, form)); please report this")
@@ -299,10 +300,10 @@ function PreWarmupHMC.online_rkppl_model(built::NamedTuple, plan; cells::Union{N
     # 1. Closed runtime-data density kernel via AD over RKPPL's public `entry_kernel`.
     # The kernel calls the ADValueAndGradientKernel const by its bare name (ReactiveKernels >= 0.1.587).
     lp_port = R.workflow_wants(:sampler)
-    vg_sym = define_constant(:online_rkppl_vg, ReactiveKernels.ad_value_and_gradient_kernel(
+    vg_kernel = RuntimeValue(:online_rkppl_vg, ReactiveKernels.ad_value_and_gradient_kernel(
         _rkppl_cut(graph, (lp_port,)), backend; active = :unconstrained, want = lp_port))
     density = closed_kernel(:online_rkppl_density, (:x, :data),
-                            Any[:(res = $(_rkppl_call(graph, vg_sym, :x))), :(lp = res[1]), :(gx = res[2])];
+                            Any[:(res = $(_rkppl_call(graph, vg_kernel, :x))), :(lp = res[1]), :(gx = res[2])];
                             want = (:lp, :gx))
 
     # 2. Closed runtime-data prior & prior_rows kernels.
@@ -339,13 +340,13 @@ function PreWarmupHMC.online_rkppl_model(built::NamedTuple, plan; cells::Union{N
     push!(pack_body, :((mu, ls, $lam_ex)))
 
     pack_args = isempty(prior_wants) ? [:q] : arg_syms
-    pack_fn_sym = define_traceable(:online_rkppl_pack_prior, pack_args, pack_body)
+    pack_fn = runtime_function(:online_rkppl_pack_prior, pack_args, pack_body)
     prior = closed_kernel(:online_rkppl_prior, (:q, :data),
-                          Any[reads..., :(pr = $pack_fn_sym($(pack_args...))), :(mu = pr[1]), :(ls = pr[2]),
+                          Any[reads..., :(pr = $pack_fn($(pack_args...))), :(mu = pr[1]), :(ls = pr[2]),
                               :(lambda = pr[3])]; want = (:mu, :ls, :lambda))
-    prior_spec = prior.spec
+    prior_kernel = RuntimeValue(:online_rkppl_prior, prior.spec)
 
-    prior_rows_fn_sym = define_traceable(:online_rkppl_prior_rows_fn, (:X, :data), quote
+    prior_rows_fn = runtime_function(:online_rkppl_prior_rows_fn, (:X, :data), quote
         N = size(X, 1)
         d = size(X, 2)
         q0 = zeros(d)
@@ -354,7 +355,7 @@ function PreWarmupHMC.online_rkppl_model(built::NamedTuple, plan; cells::Union{N
                 q0[i] = X[1, i]
             end
         end
-        p0 = $prior_spec(q0, data)
+        p0 = $prior_kernel(q0, data)
         J = length(p0[1])
         MU = zeros(N, J)
         LS = zeros(N, J)
@@ -364,7 +365,7 @@ function PreWarmupHMC.online_rkppl_model(built::NamedTuple, plan; cells::Union{N
             for i in 1:d
                 q[i] = X[b, i]
             end
-            pr = $prior_spec(q, data)
+            pr = $prior_kernel(q, data)
             mu = pr[1]
             ls = pr[2]
             for j in 1:J
@@ -376,7 +377,7 @@ function PreWarmupHMC.online_rkppl_model(built::NamedTuple, plan; cells::Union{N
         (MU, LS, LAMBDA)
     end)
     prior_rows = closed_kernel(:online_rkppl_prior_rows, (:X, :data),
-                               Any[:(pr = $prior_rows_fn_sym(X, data)), :(MU = pr[1]), :(LS = pr[2]),
+                               Any[:(pr = $prior_rows_fn(X, data)), :(MU = pr[1]), :(LS = pr[2]),
                                    :(LAMBDA = pr[3])];
                                want = (:MU, :LS, :LAMBDA))
 
@@ -410,13 +411,13 @@ function PreWarmupHMC.online_rkppl_model(built::NamedTuple, plan; cells::Union{N
             push!(inner_body, :(offset = offset + $lsym))
         end
         push!(inner_body, :h)
-        inner_fn_sym = define_traceable(:online_rkppl_inner_fn, (:cmu, :cls, :clambda, arg_syms...), inner_body)
-        h_k_sym = define_kernel(:online_rkppl_h_kernel, (:q, :cmu, :cls, :clambda, :data),
-                                Any[reads..., :(h = $inner_fn_sym(cmu, cls, clambda, $(arg_syms...)))])
-        pb_vg_sym = define_constant(:online_rkppl_pb_vg, ReactiveKernels.ad_value_and_gradient_kernel(
-            defined(h_k_sym), backend; active = :q, want = :h))
-        pb_body = Any[:(res = $pb_vg_sym(q, cmu, cls, clambda, data)), :(out = res[2])]
-        pb_rows_fn_sym = define_traceable(:online_rkppl_pb_rows_fn, (:X, :CMU, :CLS, :CL, :data), quote
+        inner_fn = runtime_function(:online_rkppl_inner_fn, (:cmu, :cls, :clambda, arg_syms...), inner_body)
+        inner_kernel = runtime_kernel(:online_rkppl_h_kernel, (:q, :cmu, :cls, :clambda, :data),
+                                      Any[reads..., :(h = $inner_fn(cmu, cls, clambda, $(arg_syms...)))])
+        pullback_vg = RuntimeValue(:online_rkppl_pb_vg, ReactiveKernels.ad_value_and_gradient_kernel(
+            inner_kernel.value, backend; active = :q, want = :h))
+        pb_body = Any[:(res = $pullback_vg(q, cmu, cls, clambda, data)), :(out = res[2])]
+        pb_rows_fn = runtime_function(:online_rkppl_pb_rows_fn, (:X, :CMU, :CLS, :CL, :data), quote
             N = size(X, 1)
             d = size(X, 2)
             J = size(CMU, 2)
@@ -432,7 +433,7 @@ function PreWarmupHMC.online_rkppl_model(built::NamedTuple, plan; cells::Union{N
                     cmu[j] = CMU[b, j]
                     cls[j] = CLS[b, j]
                 end
-                res = $pb_vg_sym(q, cmu, cls, CL[b], data)
+                res = $pullback_vg(q, cmu, cls, CL[b], data)
                 g = res[2]
                 for i in 1:d
                     OUT[b, i] = g[i]
@@ -440,7 +441,7 @@ function PreWarmupHMC.online_rkppl_model(built::NamedTuple, plan; cells::Union{N
             end
             OUT
         end)
-        pb_rows_body = Any[:(OUT = $pb_rows_fn_sym(X, CMU, CLS, CL, data))]
+        pb_rows_body = Any[:(OUT = $pb_rows_fn(X, CMU, CLS, CL, data))]
     end
     pullback = closed_kernel(:online_rkppl_pullback, (:q, :cmu, :cls, :clambda, :data), pb_body; want = :out)
     pullback_rows = closed_kernel(:online_rkppl_pullback_rows, (:X, :CMU, :CLS, :CL, :data), pb_rows_body; want = :OUT)
@@ -521,7 +522,7 @@ function _rkppl_centres(graph::ModelGraph, centre_plan, records, size_ports, bac
     args = Dict(w => a for (w, a) in zip(wants, arg_syms))
     levels = layout.levels
     if width == 0
-        spec_name = define_kernel(:centre_features, (:q, :data), Any[:(features = zeros(0, 0))])
+        features_kernel = runtime_kernel(:centre_features, (:q, :data), Any[:(features = zeros(0, 0))])
         pb_body = Any[:(out = online_zero_pullback(q))]
     else
         index = _rkppl_centre_indices(records, groups, args)
@@ -540,14 +541,15 @@ function _rkppl_centres(graph::ModelGraph, centre_plan, records, size_ports, bac
             end
         end
         push!(body, :F)
-        pack_name = define_traceable(:pack_features, arg_syms, body)
+        pack_fn = runtime_function(:pack_features, arg_syms, body)
         read = _rkppl_read(graph, :feature_cut, wants, arg_syms, :q)
-        spec_name = define_kernel(:centre_features, (:q, :data), Any[read, :(features = $pack_name($(arg_syms...)))])
-        h_name = define_kernel(:feature_inner, (:q, :C, :data),
-                               Any[:(F = $spec_name(q, data)), :(h = online_feature_inner(F, C))])
-        vg_name = define_constant(:feature_vg, ReactiveKernels.ad_value_and_gradient_kernel(
-            defined(h_name), backend; active = :q, want = :h))
-        pb_body = Any[:(result = $vg_name(q, C, data)), :(out = result[2])]
+        features_kernel = runtime_kernel(:centre_features, (:q, :data),
+                                         Any[read, :(features = $pack_fn($(arg_syms...)))])
+        inner_kernel = runtime_kernel(:feature_inner, (:q, :C, :data),
+                                      Any[:(F = $features_kernel(q, data)), :(h = online_feature_inner(F, C))])
+        vg_kernel = RuntimeValue(:feature_vg, ReactiveKernels.ad_value_and_gradient_kernel(
+            inner_kernel.value, backend; active = :q, want = :h))
+        pb_body = Any[:(result = $vg_kernel(q, C, data)), :(out = result[2])]
         if !isempty(pool)
             # Each effect's cell (its position among the cells) where the cell names candidates, else 0, from the cells'
             # lengths under the data (read at the first row, as every row has the same).
@@ -563,25 +565,25 @@ function _rkppl_centres(graph::ModelGraph, centre_plan, records, size_ports, bac
                 push!(cells_body, :(counts[$i] = $(counts[i])))
             end
             push!(cells_body, :((out, counts)))
-            cells_fn = define_traceable(:candidate_cells_fn, arg_syms, cells_body)
+            cells_fn = runtime_function(:candidate_cells_fn, arg_syms, cells_body)
             candidate_cells = closed_kernel(:candidate_cells, (:X, :data),
                                             Any[:(q = few_row(X, 1)), read, :(out = $cells_fn($(arg_syms...)))];
                                             want = :out)
         end
     end
-    pb_name = define_kernel(:feature_pullback, (:q, :C, :data), pb_body)
-    rows_fn = define_traceable(:feature_rows_fn, (:X, :data), quote
+    pullback_kernel = runtime_kernel(:feature_pullback, (:q, :C, :data), pb_body)
+    rows_fn = runtime_function(:feature_rows_fn, (:X, :data), quote
         N = size(X, 1)
         d = size(X, 2)
         q = zeros(d)
         if N > 0
             q = few_row(X, 1)
         end
-        F0 = $spec_name(q, data)
+        F0 = $features_kernel(q, data)
         J = size(F0, 1)
         out = zeros(N, J * $width)
         for b in 1:N
-            F = $spec_name(few_row(X, b), data)
+            F = $features_kernel(few_row(X, b), data)
             for k in 1:$width
                 for j in 1:J
                     out[b, (k - 1) * J + j] = F[j, k]
@@ -590,7 +592,7 @@ function _rkppl_centres(graph::ModelGraph, centre_plan, records, size_ports, bac
         end
         out
     end)
-    pb_rows_fn = define_traceable(:feature_pb_rows_fn, (:X, :C, :data), quote
+    pb_rows_fn = runtime_function(:feature_pb_rows_fn, (:X, :C, :data), quote
         N = size(X, 1)
         d = size(X, 2)
         J = div(size(C, 2), max(1, $width))
@@ -602,7 +604,7 @@ function _rkppl_centres(graph::ModelGraph, centre_plan, records, size_ports, bac
                     cot[j, k] = C[b, (k - 1) * J + j]
                 end
             end
-            g = $pb_name(few_row(X, b), cot, data)
+            g = $pullback_kernel(few_row(X, b), cot, data)
             for i in 1:d
                 out[b, i] = g[i]
             end
@@ -613,14 +615,14 @@ function _rkppl_centres(graph::ModelGraph, centre_plan, records, size_ports, bac
         (; centre_declared = declared, centre_maximum = layout.maximum, centre_candidates = pool, centre_cells = layout.cells,
            centre_sites = layout.sites, centre_counts = counts, candidate_cells)
     chart = (; centre_width = width, cells_part...,
-       features = PureKernel(defined(spec_name); have = (:q, :data), want = :features),
-       feature_pullback = PureKernel(defined(pb_name); have = (:q, :C, :data), want = :out),
+       features = PureKernel(features_kernel.value; have = (:q, :data), want = :features),
+       feature_pullback = PureKernel(pullback_kernel.value; have = (:q, :C, :data), want = :out),
        feature_rows = closed_kernel(:feature_rows, (:X, :data), Any[:(out = $rows_fn(X, data))]; want = :out),
        feature_pullback_rows = closed_kernel(:feature_pullback_rows, (:X, :C, :data),
                                              Any[:(out = $pb_rows_fn(X, C, data))]; want = :out))
     maximum(levels; init = 1) == 1 && return chart
     kernel, fn = _rkppl_chart_levels(graph, records, groups, levels, ports)
-    got = Base.invokelatest(fn, ReactiveKernelsPPL.entry_data(graph.plan))
+    got = fn(ReactiveKernelsPPL.entry_data(graph.plan))
     expected = Tuple(PreWarmupHMC.centre_level_positions(levels, blocks))
     got == expected || error("online_rkppl_model: the chart's levels it derived from ReactiveKernelsPPL's layout give " *
                              "$got on the exemplar's data, not the cells' $expected; please report this")
@@ -652,6 +654,6 @@ function _rkppl_chart_levels(graph::ModelGraph, records, groups, levels, ports)
         end
     end
     push!(body, Expr(:tuple, outs...))
-    fn = define_traceable(:online_rkppl_levels_fn, (:data,), body)
-    closed_kernel(:online_rkppl_levels, (:data,), Any[:(levels = $fn(data))]; want = :levels), defined(fn)
+    fn = runtime_function(:online_rkppl_levels_fn, (:data,), body)
+    closed_kernel(:online_rkppl_levels, (:data,), Any[:(levels = $fn(data))]; want = :levels), fn.value
 end
