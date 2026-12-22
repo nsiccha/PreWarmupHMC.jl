@@ -206,11 +206,8 @@ const FEW_RECORDS = Dict{Int,Any}()
 function few_record_for_width(F)
     F == 0 && return few_record
     get!(FEW_RECORDS, F) do
-        name = gensym(:few_record_features)
-        Core.eval(@__MODULE__, :(ReactiveKernels.@traceable function $name(control, effects, shared, form, data)
-            few_record_features(control, effects, shared, form, data, $F)
-        end))
-        getfield(@__MODULE__, name)
+        defined(define_traceable(:few_record_features, (:control, :effects, :shared, :form, :data),
+                                 Any[:(few_record_features(control, effects, shared, form, data, $F))]))
     end
 end
 
@@ -531,48 +528,30 @@ function few_map_method(@nospecialize(t::Target), bindings, kind::Symbol, N::Int
     J, p, d = length(t.effects), length(t.shared), dimension(t)
     compact = PreWarmupHMC.compact_centres(t)
     compact && (bindings = few_stream_bindings(bindings, PreWarmupHMC.centre_width(t)))
-    effects, shared, form = collect(Int, t.effects), collect(Int, t.shared), collect(Float64, t.form)
-    chart = few_method_chart((; J, K, p, nf))
     M, NJ, Np, v = zeros(N, d), zeros(N, J), zeros(N, p), zeros(N)
     pr = (NJ, NJ, v)
     feature_values = zeros(N, J * nf)
-    feature_pulled = M
     parts = (M, M, NJ, NJ, Np, v, v, feature_values)
-    rowbind = (; prior_rows = bindings.prior_rows, pullback_rows = bindings.pullback_rows,
-                feature_rows = bindings.feature_rows, feature_pullback_rows = bindings.feature_pullback_rows)
-    priorbind = (; prior_rows = bindings.prior_rows, feature_rows = bindings.feature_rows)
-    make(kernel, inputs, b, hints) = compile_state_transition(kernel, online_evaluate!, inputs; bindings = b, hints,
-                                                              outputs = MAPS_OUTPUTS[kind])
+    kernel, hints =
+        kind === :model_rows ? (few_model_rows_point,
+                                (; Q = M, pr, GQ = M, parts, X = M, pulled = M, feature_values, feature_pulled = M,
+                                   GX = M, LP = v)) :
+        kind === :frame_rows ? (few_frame_rows_point,
+                                (; pr, parts, R = M, pulled = M, feature_values, feature_pulled = M, G = M, F = v)) :
+        kind === :sits ? (few_sits_point,
+                          (; pr, into = (M, v), R = M, Q = M, pr2 = pr, feature_values,
+                             feature_values2 = feature_values, BACK = M, sits = false)) :
+        kind === :model_points ? (few_model_points_point, (; Q = M, pr, feature_values, X = M)) :
+        throw(ArgumentError("no map $kind"))
+    reads = kind in (:model_rows, :frame_rows) ? (:prior_rows, :pullback_rows, :feature_rows, :feature_pullback_rows) :
+            (:prior_rows, :feature_rows)
     L = PreWarmupHMC.centre_level_count(t)
     if L > 1 || compact
         # the same inputs, bindings and exemplars, with the kernels of L passes (few_levels.jl)
-        kernels = few_level_kernels(L, compact)
-        level(inputs, b, hints) = make(getproperty(kernels, kind), inputs, b,
-                                       few_level_map_hints(L, kind, hints, N, d, J, nf))
-        return kind === :model_rows ? level((; RR = M, GR = M, FR = v, chart..., effects, shared, form, data),
-                                            rowbind, (; Q = M, pr, GQ = M, parts, X = M, pulled = M, feature_values,
-                                                        feature_pulled, GX = M, LP = v)) :
-               kind === :frame_rows ? level((; X = M, GX = M, LP = v, chart..., effects, shared, form, data),
-                                            rowbind, (; pr, parts, R = M, pulled = M, feature_values, feature_pulled,
-                                                        G = M, F = v)) :
-               kind === :sits ? level((; X = M, chart..., effects, shared, form, data), priorbind,
-                                      (; pr, into = (M, v), R = M, Q = M, pr2 = pr, feature_values,
-                                         feature_values2 = feature_values, BACK = M, sits = false)) :
-               kind === :model_points ? level((; RR = M, chart..., effects, shared, form, data), priorbind,
-                                              (; Q = M, pr, feature_values, X = M)) :
-               throw(ArgumentError("no map $kind"))
+        kernel = getproperty(few_level_kernels(L, compact), kind)
+        hints = few_level_map_hints(L, kind, hints, N, d, J, nf)
     end
-    kind === :model_rows ? make(few_model_rows_point, (; RR = M, GR = M, FR = v, chart..., effects, shared, form, data),
-                                rowbind, (; Q = M, pr, GQ = M, parts, X = M, pulled = M, feature_values, feature_pulled,
-                                            GX = M, LP = v)) :
-    kind === :frame_rows ? make(few_frame_rows_point, (; X = M, GX = M, LP = v, chart..., effects, shared, form, data),
-                                rowbind, (; pr, parts, R = M, pulled = M, feature_values, feature_pulled, G = M, F = v)) :
-    kind === :sits ? make(few_sits_point, (; X = M, chart..., effects, shared, form, data), priorbind,
-                          (; pr, into = (M, v), R = M, Q = M, pr2 = pr, feature_values, feature_values2 = feature_values,
-                             BACK = M, sits = false)) :
-    kind === :model_points ? make(few_model_points_point, (; RR = M, chart..., effects, shared, form, data), priorbind,
-                                  (; Q = M, pr, feature_values, X = M)) :
-    throw(ArgumentError("no map $kind"))
+    chart_map_method(kernel, t, kind, N, few_method_chart((; J, K, p, nf)), NamedTuple{reads}(bindings), hints, data)
 end
 
 # ---------------------------------------------------------------- the family, natively
@@ -603,7 +582,6 @@ end
     (control, few_training_rows(J, directions, Fr))
 end
 @traceable few_chart_feature_sizes(J, p, directions, F, Fr) = few_chart_level_sizes(J, p, directions, F, Fr, 1)
-@traceable few_chart_sizes(J, p, directions) = few_chart_feature_sizes(J, p, directions, 0, 0)
 online_chart_rule(family::FewChartFamily) = family.levels == 1 ?
     (few_chart_feature_sizes, (family.directions, family.centre_width, family.centre_read)) :
     (few_chart_level_sizes, (family.directions, family.centre_width, family.centre_read, family.levels))

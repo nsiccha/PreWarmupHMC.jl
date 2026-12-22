@@ -336,6 +336,7 @@ _endpoint_count(v::Real) = 1
 _endpoint_count(v::AbstractArray{<:Real}) = length(v)
 _endpoint_count(v::AbstractVector{<:AbstractArray{<:Real}}) = sum(length, v; init = 0)
 
+# How the closed kernels read an endpoint (`online_rkppl_model`).
 _endpoint_kind(::Real) = :scalar
 _endpoint_kind(::AbstractVector{<:Real}) = :vector
 _endpoint_kind(::AbstractArray{<:Real}) = :array
@@ -372,14 +373,14 @@ function _cell_member_dims(built, plan, owned, u0)
     Base.invokelatest(q, u0)
 end
 
-# Validate a cell endpoint (location, log scale, or explicit centre feature/candidate) and return its kind:
-# `:scalar`, `:vector`, `:array`, or `:plate`.
+# Refuse a cell endpoint (location, log scale, or explicit centre feature/candidate) that does not fit the cell's `n`
+# effects.
 function _validate_cell_endpoint(v, name::Symbol, site::Symbol, n::Int, member_dims = nothing)
-    v isa Real && return :scalar
+    v isa Real && return nothing
     if v isa AbstractArray{<:Real}
         length(v) == n || throw(ArgumentError(
             "the model value `$name` has $(length(v)) entries, but cell `$site` has $n effects"))
-        return v isa AbstractVector ? :vector : :array
+        return nothing
     end
     if v isa AbstractVector{<:AbstractArray{<:Real}}
         total = _endpoint_count(v)
@@ -394,7 +395,7 @@ function _validate_cell_endpoint(v, name::Symbol, site::Symbol, n::Int, member_d
                     "the model value `$name` has member shapes $(size.(v)), " *
                     "which do not match cell `$site`'s member shapes $(collect(member_dims))"))
         end
-        return _endpoint_kind(v)
+        return nothing
     end
     throw(ArgumentError(
         "the model value `$name` has unsupported type $(typeof(v)) for cell `$site`; " *
@@ -888,8 +889,9 @@ function Target(built, plan; cells::Union{Nothing,NamedTuple}, noise_log_scale::
     t
 end
 
-# What every target of one model shares: the coordinates, the cells' effects and endpoints, and the centre layout,
-# all validated once. It also keeps the queries the validation prepared, which the first target uses.
+# What the targets and the closed model record (`online_rkppl_model`) of one model share: the coordinates, the cells'
+# effects and endpoints, and the centre layout, all validated once. It also keeps the queries the validation prepared,
+# which the first target uses, and the values they gave (`exemplar`, one per `wanted`).
 function target_analysis(built, plan, cells::NamedTuple, noise_log_scale)
     R = ReactiveKernelsPPL
     layout = built.layout
@@ -905,8 +907,6 @@ function target_analysis(built, plan, cells::NamedTuple, noise_log_scale)
     end
     effects, form, coupled = Int[], Float64[], Bool[]
     blocks = UnitRange{Int}[]               # each cell's effects, as positions in `effects`
-    sites = Symbol[]
-    owned_per_cell = Vector{Int}[]
     locations, log_scales = Endpoint[], Endpoint[]
     for (site, cell) in pairs(cells)
         for key in (:location, :log_scale, :target)
@@ -914,13 +914,11 @@ function target_analysis(built, plan, cells::NamedTuple, noise_log_scale)
         end
         target_val = Float64(cell.target)
         (target_val == 0.0 || target_val == 1.0) || throw(ArgumentError(
-            "a cell's target is 1.0 (the model writes the effect centered) or 0.0 (noncentered)"))
+            "cell $site: `target` is 1.0 (the model writes the effect centered) or 0.0 (noncentered); got $(cell.target)"))
         is_coupled = cell_coupled(site, cell)
         owned = collect(Int, R.factor_coordinates(R.select_factors(catalogue; kind = :prior, site)))
         isempty(owned) && throw(ArgumentError("cell $site: the model has no prior statement for a parameter of that name"))
         push!(blocks, length(effects) .+ (1:length(owned)))
-        push!(sites, site)
-        push!(owned_per_cell, owned)
         append!(effects, owned)
         append!(form, fill(target_val, length(owned)))
         append!(coupled, fill(is_coupled, length(owned)))
@@ -941,17 +939,17 @@ function target_analysis(built, plan, cells::NamedTuple, noise_log_scale)
     if !isempty(wanted)
         query = R.prepare_query(built, plan, selection)
         exemplar = _query_values(query, single, u0)
-        for (b, block) in enumerate(blocks)
+        for (site, block, location, log_scale) in zip(keys(cells), blocks, locations, log_scales)
             member_dims = nothing
             dims_loaded = false
-            for e in (locations[b], log_scales[b])
+            for e in (location, log_scale)
                 e isa Int || continue
                 v = exemplar[e]
                 if v isa AbstractVector{<:AbstractArray{<:Real}} && !dims_loaded
-                    member_dims = _cell_member_dims(built, plan, owned_per_cell[b], u0)
+                    member_dims = _cell_member_dims(built, plan, effects[block], u0)
                     dims_loaded = true
                 end
-                _validate_cell_endpoint(v, wanted[e], sites[b], length(block), member_dims)
+                _validate_cell_endpoint(v, wanted[e], site, length(block), member_dims)
             end
         end
         if noise !== nothing && !(exemplar[noise] isa Real)

@@ -253,17 +253,10 @@ end
 
 function few_closed_stream(model, width)
     names = map(gensym, STREAM_NAMES)
-    features, pullback = gensym(:values), gensym(:pullback)
-    Core.eval(@__MODULE__, :(const $features = $(model.features.spec)))
-    Core.eval(@__MODULE__, :(const $pullback = $(model.feature_pullback.spec)))
-    for definition in few_stream_definitions(names, features, pullback, width)
-        Core.eval(@__MODULE__, :(ReactiveKernels.@traceable $definition))
-    end
-    function binding(fn, args...)
-        name = gensym(:stream)
-        spec = few_level_kernel(name, args, Any[:(out = $fn($(args...)))])
-        PureKernel(spec; have = args, want = :out)
-    end
+    features = define_constant(:values, model.features.spec)
+    pullback = define_constant(:pullback, model.feature_pullback.spec)
+    foreach(define_traceable, few_stream_definitions(names, features, pullback, width))
+    binding(fn, args...) = closed_kernel(:stream, args, Any[:(out = $fn($(args...)))]; want = :out)
     merge(model, (; features = binding(names.point, :q, :DF, :data),
                     feature_rows = binding(names.rows, :X, :DF, :data),
                     feature_pullback = binding(names.back, :q, :C, :DF, :data),

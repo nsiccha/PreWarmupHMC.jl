@@ -498,11 +498,9 @@ end
     (beta, gamma)
 end
 
-# _diagonal: the diagonal of the L-BFGS inverse Hessian, alpha where it is not finite and positive.
-@traceable function first_diagonal(alpha, S, Z)
-    f = first_factors(alpha, S, Z)
-    beta = f[1]
-    gamma = f[2]
+# The diagonal of the metric diag(alpha) + beta gamma beta' (`first_factors`) where that is finite (`ok`), else of
+# diag(alpha); alpha where it is not finite and positive.
+@traceable function first_draw_diagonal(alpha, beta, gamma, ok)
     d = length(alpha)
     K = size(gamma, 1)
     a = zeros(d)
@@ -515,10 +513,16 @@ end
             end
             q = q + beta[i, j] * v
         end
-        ai = alpha[i] + q
+        ai = alpha[i] + (ok ? q : 0.0)
         a[i] = (isfinite(ai) & (ai > 0.0)) ? ai : alpha[i]
     end
     a
+end
+
+# The probe's diagonal, from the curvature memory.
+@traceable function first_diagonal(alpha, S, Z)
+    f = first_factors(alpha, S, Z)
+    first_draw_diagonal(alpha, f[1], f[2], true)
 end
 
 # The MALA proposal from x: x + (h/2) a g + sqrt(h a) xi.
@@ -730,27 +734,6 @@ end
     (beta, gamma, ra, Qo, Lo, ok)
 end
 
-# The probe's diagonal under the draws' metric: alpha plus the diagonal of beta gamma beta' where the metric is
-# finite, alpha where the sum is not finite and positive.
-@traceable function first_draw_diagonal(alpha, beta, gamma, ok)
-    d = length(alpha)
-    K = size(gamma, 1)
-    a = zeros(d)
-    for i in 1:d
-        q = 0.0
-        for j in 1:K
-            v = 0.0
-            for k in 1:K
-                v = v + gamma[j, k] * beta[i, k]
-            end
-            q = q + beta[i, j] * v
-        end
-        ai = alpha[i] + (ok ? q : 0.0)
-        a[i] = (isfinite(ai) & (ai > 0.0)) ? ai : alpha[i]
-    end
-    a
-end
-
 # The draw from x: x + t H g + sqrt(t) H^(1/2) xi under the metric.
 @traceable function first_draw_proposal(x, g, alpha, beta, gamma, ra, Q, Lc, ok, t, xi)
     d = length(x)
@@ -853,17 +836,6 @@ end
 
 const FIRST_DRAW_OUTPUTS = (:next_x, :next_lp, :next_g, :next_alpha, :next_S, :next_Z, :next_t, :wild, :a, :shift, :change)
 
-# A draws lane's first state at x with log density lp and gradient g, without curvature memory: the first metric
-# 1 / |g| between 1e-8 and 100.
-@traceable function first_draw_alpha(g)
-    d = length(g)
-    alpha = zeros(d)
-    for i in 1:d
-        alpha[i] = min(max(1.0 / abs(g[i]), 1e-8), 1e2)
-    end
-    alpha
-end
-
 # The draws step as a method for dimension d, the coordinates `pop` (1-based) and a model `density(x) -> (lp, gradient)`.
 function first_draws(d::Integer, pop::AbstractVector{<:Integer}, density)
     v, J = zeros(d), FIRST_PAIRS
@@ -910,7 +882,6 @@ end
 
 const FIRST_MEMORY = 10
 const FIRST_LANE_SCALARS = 48
-const FIRST_MAXLS = 20
 
 # MINPACK-2's dcstep (lbfgsb.c): the safeguarded step of the Moré–Thuente line search. Returns stx, fx, dx, sty, fy,
 # dy, the new step and brackt.

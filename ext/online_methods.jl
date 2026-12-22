@@ -11,9 +11,8 @@
 # `log_density`, and `constrain` with `jax.vjp` for the pullback).
 #
 # The arithmetic is that of src/online/, written out on fixed shapes: loops over effects, rows and grid points with
-# scalar writes, a small linear solve by Gaussian elimination with partial pivoting, a symmetric eigendecomposition by
-# cyclic Jacobi rotations, a Cholesky factor and triangular solves. Every matrix is p x p or (p + 1) x (p + 1) for p
-# shared parameters, or has one row per draw of the window.
+# scalar writes, a symmetric eigendecomposition by cyclic Jacobi rotations, a Cholesky factor and triangular solves.
+# Every matrix is p x p or (p + 1) x (p + 1) for p shared parameters, or has one row per draw of the window.
 #
 # All of it also emits to ReactiveKernels' portable C++ (and from there to C) when the model is bound as RK graphs
 # (bench/online_cpp_check.jl). For that the helpers read and write single elements: no slices of a matrix, and no
@@ -24,47 +23,6 @@ using PreWarmupHMC: online_implied, online_own_next, online_chart_steps
 using LinearAlgebra: I
 
 # ---------------------------------------------------------------- small dense linear algebra, written out
-
-# A \ c by Gaussian elimination with partial pivoting (LAPACK's getf2 and getrs for a small matrix); NaN where a pivot
-# is zero.
-@traceable function online_solve(A, c)
-    m = length(c)
-    M = copy(A)
-    b = copy(c)
-    for k in 1:m
-        best = k
-        for i in k+1:m
-            if abs(M[i, k]) > abs(M[best, k])
-                best = i
-            end
-        end
-        for l in 1:m
-            tmp = M[k, l]
-            M[k, l] = M[best, l]
-            M[best, l] = tmp
-        end
-        tmp = b[k]
-        b[k] = b[best]
-        b[best] = tmp
-        for i in k+1:m
-            factor = M[i, k] / M[k, k]
-            for l in k+1:m
-                M[i, l] = M[i, l] - factor * M[k, l]
-            end
-            b[i] = b[i] - factor * b[k]
-        end
-    end
-    x = zeros(m)
-    for kk in 1:m
-        k = m + 1 - kk
-        s = b[k]
-        for l in k+1:m
-            s = s - M[k, l] * x[l]
-        end
-        x[k] = s / M[k, k]
-    end
-    x
-end
 
 # Eigenvalues and eigenvectors (columns) of a symmetric matrix by cyclic Jacobi rotations, until every off-diagonal
 # entry is below 1e-15 of the largest diagonal one or 60 sweeps have run.
@@ -396,37 +354,18 @@ end
     (L, ok)
 end
 
-# Column-major right-looking Cholesky of symmetric matrix `A`. Returns `(L, ok)`.
-@traceable function online_chol_mat(A)
+# The lower triangle of the symmetric `A`, packed by columns as the only column `online_chol_packed` reads.
+@traceable function online_pack_lower(A)
     m = size(A, 1)
-    L = zeros(m, m)
+    AP = zeros(div(m * (m + 1), 2), 1)
+    idx = 0
     for j in 1:m
         for i in j:m
-            L[i, j] = A[i, j]
+            idx = idx + 1
+            AP[idx, 1] = A[i, j]
         end
     end
-    ok = true
-    for j in 1:m
-        d = L[j, j]
-        if (d > 0.0) & isfinite(d)
-            s = sqrt(d)
-            L[j, j] = s
-            invs = 1.0 / s
-            for i in j+1:m
-                L[i, j] = L[i, j] * invs
-            end
-            for k in j+1:m
-                lkj = L[k, j]
-                for i in k:m
-                    L[i, k] = L[i, k] - lkj * L[i, j]
-                end
-            end
-        else
-            ok = false
-            L[j, j] = NaN
-        end
-    end
-    (L, ok)
+    AP
 end
 
 # `‖L \ CC[:, c]‖²` by column-oriented forward substitution (loss reduction during zoom levels without backward solve).
@@ -829,13 +768,7 @@ end
     rho = zeros(J)
     loss = zeros(J)
     A0_base = transpose(Xv .* w_live) * Xv
-    A_base = copy(A0_base)
-    if lam > 0.0
-        for k in 2:m
-            A_base[k, k] = A_base[k, k] + lam * W
-        end
-    end
-    ch_base = online_chol_mat(A_base)
+    ch_base = online_chol_packed(online_pack_lower(A0_base), 1, m, lam > 0.0 ? lam * W : 0.0)
     L_base = ch_base[1]
     ok_base = ch_base[2]
     Sg_all = w_live .* glik[rows, :]
@@ -1725,31 +1658,17 @@ end
 end
 
 # Statistics.median: the middle number, or the mean of the two middle ones as `x / 2 + y / 2`; NaN if any is NaN. The
-# numbers are put in order by exchanges of neighbours.
+# order is online_ess.jl's heap sort of indices, `n log n`: `v` holds a number per chain or per effect.
 @traceable function online_median(v)
     n = length(v)
-    s = copy(v)
     bad = false
     for i in 1:n
-        bad = bad | isnan(s[i])
+        bad = bad | isnan(v[i])
     end
-    for i in 1:n-1
-        for j in 1:n-i
-            if s[j] > s[j+1]
-                tmp = s[j]
-                s[j] = s[j+1]
-                s[j+1] = tmp
-            end
-        end
-    end
-    lo = 0
-    for i in 1:n
-        if 2 * i <= n
-            lo = i
-        end
-    end
-    a = s[max(lo, 1)]
-    b = s[lo+1]
+    o = online_sort_order(v, n)
+    lo = div(n, 2)
+    a = v[o[max(lo, 1)]]
+    b = v[o[lo+1]]
     m = 2 * lo == n ? a / 2 + b / 2 : b
     bad ? NaN : m
 end

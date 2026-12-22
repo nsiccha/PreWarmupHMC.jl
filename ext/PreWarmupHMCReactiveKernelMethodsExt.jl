@@ -527,6 +527,8 @@ end
 # model, also one of other array lengths, as the emitted C++ and wasm modules do.
 prepare_with_data(method) = prepare_julia(method; data = (:data,))
 
+# Where a kernel built for one model or chart is defined.
+include("runtime_kernels.jl")
 # The warm-up that learns its chart: ReactiveKernelMethods' NUTS on its frame density.
 include("online_nuts.jl")
 # Its pieces as methods that can be emitted.

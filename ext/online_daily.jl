@@ -72,6 +72,25 @@ end
     (k_out, sigma_out)
 end
 
+# Log weights `lw[1:n]` normalized (to sum 1), `-Inf` after `n`.
+@traceable function online_daily_normalized(lw, n)
+    N = length(lw)
+    top = -Inf
+    for i in 1:n
+        top = max(top, lw[i])
+    end
+    z = 0.0
+    for i in 1:n
+        z = z + exp(lw[i] - top)
+    end
+    lz = top + log(z)
+    out = zeros(N)
+    for i in 1:N
+        out[i] = ifelse(i <= n, lw[i] - lz, -Inf)
+    end
+    out
+end
+
 # PSIS of the log importance ratios `lr[1:n]` (r_eff 1; arviz-stats 1.3 `psislw` on `-(lr - max)`):
 # the largest `online_psis_tail(n)` ratios are replaced by the expected order statistics
 # of the generalized Pareto fitted to their excess over the largest ratio below them (no larger than the largest ratio),
@@ -116,20 +135,7 @@ end
             end
         end
     end
-    top2 = -Inf
-    for i in 1:n
-        top2 = max(top2, a[i])
-    end
-    z = 0.0
-    for i in 1:n
-        z = z + exp(a[i] - top2)
-    end
-    lz = top2 + log(z)
-    lw = zeros(N)
-    for i in 1:N
-        lw[i] = ifelse(i <= n, a[i] - lz, -Inf)
-    end
-    (lw, k)
+    (online_daily_normalized(a, n), k)
 end
 
 # Kish's effective size `1 / sum w^2` of normalized log weights `lw[1:n]`.
@@ -157,25 +163,6 @@ end
         lr[i] = ifelse(ok, r, -Inf)
     end
     lr
-end
-
-# Log weights `lw[1:n]` normalized (to sum 1), `-Inf` after `n`.
-@traceable function online_daily_normalized(lw, n)
-    N = length(lw)
-    top = -Inf
-    for i in 1:n
-        top = max(top, lw[i])
-    end
-    z = 0.0
-    for i in 1:n
-        z = z + exp(lw[i] - top)
-    end
-    lz = top + log(z)
-    out = zeros(N)
-    for i in 1:N
-        out[i] = ifelse(i <= n, lw[i] - lz, -Inf)
-    end
-    out
 end
 
 # The draws that keep weight: normalized log weights `lw[1:n]` above `log(prune / n)` (a draw below `prune / n` of

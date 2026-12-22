@@ -91,37 +91,9 @@ const ONLINE_REPORTS = (:finished, :progress, :learning, :trace, :kept_count, :k
     chains = size(X0, 2)
 end
 
-@eval @kernel online_start!(s, rows, default_control, effects, shared, form, flat_segments, trace_length, buffer,
-                             learn_slots, capacity, metric_rank, fit_initial, max_depth, data) = begin
-    starts = s.X0
-    C = size(starts, 2)
-    dim = size(starts, 1)
-    control = online_zeros(length(default_control))
-    next_control = online_copy(control)
-    fc = online_frame_control(default_control, effects, shared, form, data)
-    R = online_copy(starts)
-    G = online_zeros_matrix(dim, C)
-    F = online_zeros(C)
-    for c in 1:C
-        x0c = online_column(starts, c)
-        at = vg_model(x0c, fc)
-        F = online_with_entry(F, c, at[1])
-        G = online_with_column(G, c, at[2])
-    end
-    # The starting metric uses the gradients already evaluated above.
-    initial = online_start_metric(starts, F, G, metric_rank, fit_initial)
-    uncharted_centre = online_copy(initial[1])
-    uncharted_var = online_copy(initial[2])
-    uncharted_rows = initial[5] + 0
-    inverse_mass = online_copy(initial[2])
-    metric_directions = online_copy(initial[3])
-    metric_variances = online_copy(initial[4])
-    phase = 0
-    X = online_copy(R)
-    LP = online_copy(F)
-    GX = online_copy(G)
-    log_step = online_zeros(C)
-    in_chart = online_bools(C, true)
+# What a run starts from besides its chains' points, their frame, metric and first chart: an empty window, learning
+# buffer, stream and store, and the first call's empty reports. Both start entries splice it.
+const START_REST = quote
     next_t = online_int_zeros(C)
     WX = online_zeros_matrix(rows, dim)
     WGX = online_zeros_matrix(rows, dim)
@@ -141,7 +113,6 @@ end
     last_move = -1.0
     held = 0.0
     held_since = 0.0
-    learned = false
     transitions = 0
     segments = 0
     LX = online_nan_matrix(dim, learn_slots * C)
@@ -199,7 +170,6 @@ end
     status = 0
     finished = false
     progress = 0.0
-    learning = 0.0
     trace = online_nan_fill(trace_length)
     kept_count = 0
     kept_X = online_zeros_matrix(dim, buffer)
@@ -216,20 +186,46 @@ end
     ess_tail = online_nan(0.0)
     rhat = online_nan(0.0)
     stopped = false
-    metric_applied = 0
     look_row = online_nan_fill(8)
+end
+
+@eval @kernel online_start!(s, rows, default_control, effects, shared, form, flat_segments, trace_length, buffer,
+                             learn_slots, capacity, metric_rank, fit_initial, max_depth, data) = begin
+    starts = s.X0
+    C = size(starts, 2)
+    dim = size(starts, 1)
+    control = online_zeros(length(default_control))
+    next_control = online_copy(control)
+    fc = online_frame_control(default_control, effects, shared, form, data)
+    R = online_copy(starts)
+    G = online_zeros_matrix(dim, C)
+    F = online_zeros(C)
+    for c in 1:C
+        x0c = online_column(starts, c)
+        at = vg_model(x0c, fc)
+        F = online_with_entry(F, c, at[1])
+        G = online_with_column(G, c, at[2])
+    end
+    # The starting metric uses the gradients already evaluated above.
+    initial = online_start_metric(starts, F, G, metric_rank, fit_initial)
+    uncharted_centre = online_copy(initial[1])
+    uncharted_var = online_copy(initial[2])
+    uncharted_rows = initial[5] + 0
+    inverse_mass = online_copy(initial[2])
+    metric_directions = online_copy(initial[3])
+    metric_variances = online_copy(initial[4])
+    phase = 0
+    X = online_copy(R)
+    LP = online_copy(F)
+    GX = online_copy(G)
+    log_step = online_zeros(C)
+    in_chart = online_bools(C, true)
+    learned = false
+    learning = 0.0
+    metric_applied = 0
+    $(START_REST.args...)
     $(TREE_INIT.args...)
-    return phase, R, F, G, X, LP, GX, in_chart, log_step, next_t, control, next_control, uncharted_centre, uncharted_var,
-           uncharted_rows, inverse_mass, metric_directions, metric_variances, WX, WGX, WS, WLP, WC, wnext, wfilled,
-           lp_now, learning_reference, refit_at, in_since, ring, losses, mark, since, last_move, held, held_since, learned, transitions, segments, LX, LGX, LLP,
-           Lcount, Lacc, Lsteps, Ldiv, learned_at, n_nuts, n_first_step,
-           n_model_evaluations, n_divergent, n_kept_divergent, n_kept_nuts, step, pool_count, metric_since, step_count, step_weight,
-           inverse_step, pool_log_step, step_lag, step_since, own_reports, own_steps, own_metric_since, own_step_since,
-           own_start, completed, own_step, anchor, pool_settled, warming, pool_change, pool_error, settled_pooled, start, PR, PF, PG,
-           Pacc, Pn, Pdiv, $(TREE_STATE...), ended_round, kept, kept_divergent, records, first_batch, rounds, pool_round, counted, cut, status, KS,
-           kstored, kstride, look_mark, ess_bulk, ess_tail, rhat, stopped, metric_applied,
-           finished, progress, learning, trace,
-           kept_count, kept_X, kept_chain, kept_round, kept_acc, kept_steps, kept_div, look_row
+    return $(ONLINE_STATE...), $(ONLINE_REPORTS...)
 end
 
 # Carried-chart start: validates a carried `control` against `X0`, maps `(X0, LP, GX)` into the carried frame without
@@ -326,111 +322,9 @@ end
     metric_directions = online_copy(initial[3])
     metric_variances = online_copy(initial[4])
     next_control = online_copy(control)
-    next_t = online_int_zeros(C)
-    WX = online_zeros_matrix(rows, dim)
-    WGX = online_zeros_matrix(rows, dim)
-    WS = online_zeros(rows)
-    WLP = online_zeros(rows)
-    WC = online_zeros(rows)
-    wnext = 0
-    wfilled = 0
-    lp_now = online_lowest_fill(C)
-    learning_reference = online_zeros_matrix(C, 4 * length(shared) + 1)
-    refit_at = 0.0
-    in_since = -1.0
-    ring = online_zeros(flat_segments)
-    losses = 0.0
-    mark = 0.0
-    since = -1.0
-    last_move = -1.0
-    held = 0.0
-    held_since = 0.0
-    transitions = 0
-    segments = 0
-    LX = online_nan_matrix(dim, learn_slots * C)
-    LGX = online_nan_matrix(dim, learn_slots * C)
-    LLP = online_nan_fill(learn_slots * C)
-    Lcount = online_int_zeros(C)
-    Lacc = online_zeros(C)
-    Lsteps = online_int_zeros(C)
-    Ldiv = online_int_zeros(C)
-    learned_at = 0
-    n_nuts = 0
-    n_first_step = 0
-    n_model_evaluations = C + 0
-    n_divergent = 0
-    n_kept_divergent = 0
-    n_kept_nuts = 0
-    step = online_zeros(C)
-    pool_count = 0.0
-    metric_since = 0.0
-    step_count = 0.0
-    step_weight = 0.0
-    inverse_step = 0.0
-    pool_log_step = 0.0
-    step_lag = 0.0
-    step_since = 0.0
-    own_reports = online_zeros(C)
-    own_steps = online_zeros(C)
-    own_metric_since = online_zeros(C)
-    own_step_since = online_zeros(C)
-    own_start = online_zeros(C)
-    completed = online_zeros(C)
-    own_step = online_zeros(C)
-    anchor = 0.0
-    pool_settled = false
-    warming = online_fill(C, 1.0)
-    pool_change = online_nan(0.0)
-    pool_error = online_nan(0.0)
-    settled_pooled = online_zeros(C)
-    start = online_int_zeros(C)
-    PR = online_zeros_matrix(dim, C)
-    PF = online_zeros(C)
-    PG = online_zeros_matrix(dim, C)
-    Pacc = online_zeros(C)
-    Pn = online_int_zeros(C)
-    Pdiv = online_bools(C, false)
-    ended_round = online_int_zeros(C)
-    kept = online_int_zeros(C)
-    kept_divergent = online_int_zeros(C)
-    records = 0
-    first_batch = true
-    rounds = 0
-    pool_round = 0
-    counted = online_bools(C, false)
-    cut = 0
-    status = 0
-    finished = false
-    progress = 0.0
-    trace = online_nan_fill(trace_length)
-    kept_count = 0
-    kept_X = online_zeros_matrix(dim, buffer)
-    kept_chain = online_int_zeros(buffer)
-    kept_round = online_int_zeros(buffer)
-    kept_acc = online_zeros(buffer)
-    kept_steps = online_int_zeros(buffer)
-    kept_div = online_bools(buffer, false)
-    KS = online_zeros_matrix(dim, capacity * C)
-    kstored = online_int_zeros(C)
-    kstride = 1
-    look_mark = 0.0
-    ess_bulk = online_nan(0.0)
-    ess_tail = online_nan(0.0)
-    rhat = online_nan(0.0)
-    stopped = false
-    look_row = online_nan_fill(8)
+    $(START_REST.args...)
     $(TREE_INIT.args...)
-    return phase, R, F, G, X, LP, GX, in_chart, log_step, next_t, control, next_control, uncharted_centre, uncharted_var,
-           uncharted_rows, inverse_mass, metric_directions, metric_variances, WX, WGX, WS, WLP, WC, wnext, wfilled,
-           lp_now, learning_reference, refit_at, in_since, ring, losses, mark, since, last_move, held, held_since, learned, transitions, segments, LX, LGX, LLP,
-           Lcount, Lacc, Lsteps, Ldiv, learned_at, n_nuts, n_first_step,
-           n_model_evaluations, n_divergent, n_kept_divergent, n_kept_nuts, step, pool_count, metric_since, step_count, step_weight,
-           inverse_step, pool_log_step, step_lag, step_since, own_reports, own_steps, own_metric_since, own_step_since,
-           own_start, completed, own_step, anchor, pool_settled, warming, pool_change, pool_error, settled_pooled, start, PR, PF, PG,
-           Pacc, Pn, Pdiv, $(TREE_STATE...), ended_round, kept, kept_divergent, records, first_batch, rounds, pool_round, counted, cut, status, KS,
-           kstored, kstride, look_mark, ess_bulk, ess_tail, rhat, stopped, metric_applied,
-           finished, progress, learning, trace,
-           kept_count, kept_X, kept_chain, kept_round, kept_acc, kept_steps, kept_div, look_row
+    return $(ONLINE_STATE...), $(ONLINE_REPORTS...)
 end
 
 # A chart fitted from carried draws, for `carried` to start from: the draws `D` (one a column, in today's
@@ -685,6 +579,15 @@ const SEGMENT_HEAD = quote
     fc = online_frame_control(control, effects, shared, form, data)
     threshold = 1000.0
 end
+# Chain c starts its next trajectory from where the one that just ended left it.
+const TAKE_END = quote
+    new_R = online_column(PR, c)
+    R[:, c] = new_R
+    new_F = PF[c]
+    F[c] = new_F
+    new_G = online_column(PG, c)
+    G[:, c] = new_G
+end
 const LEARN_ROUNDS = quote
     next_batch = rounds + rounds_per_batch - rounds % rounds_per_batch
     now_round = rounds + 0
@@ -698,12 +601,7 @@ const LEARN_ROUNDS = quote
         for c in 1:C
             if done[c]
                 land!(c)
-                new_R = online_column(PR, c)
-                R[:, c] = new_R
-                new_F = PF[c]
-                F[c] = new_F
-                new_G = online_column(PG, c)
-                G[:, c] = new_G
+                $(TAKE_END.args...)
                 one_R = online_column_rows(PR, c)
                 one_G = online_column_rows(PG, c)
                 one_F = online_entry_vector(PF, c)
@@ -1218,9 +1116,15 @@ const ROUTINE_BARRIER = :(barrier!(b) = begin
     first_batch = first_batch & !(online_count_positive(kept) > 0)
 end)
 
-# The pooled step size's results after a round's reports (`book_pooled`, POOLED_OUTPUTS), and the chains pooled in the
-# round the pool settles.
-const POOL_TAKE = quote
+# A round's reports to the pooled step size (`book_pooled`, POOLED_OUTPUTS): the trajectories `ended_mask` of the warming
+# chains, their acceptances `ended_acc`, and the step sizes each ran at, in the local `steps`. Then the chains pooled in
+# the round the pool settles.
+pool_reports(steps::Symbol) = online_statements(quote
+    was_settled = pool_settled & true
+    pooled = book_pooled(ended_mask, ended_acc, $steps, pool_count, metric_since, step_count, step_weight, inverse_step,
+                         pool_log_step, step_lag, step_since, own_reports, own_steps, own_metric_since, own_step_since,
+                         own_start, completed, own_step, anchor, pool_settled, warming, nobody_arrived, member,
+                         own_gain, tolerance, target, growth)
     pool_count = pooled[1] + 0.0
     metric_since = pooled[2] + 0.0
     step_count = pooled[3] + 0.0
@@ -1244,7 +1148,7 @@ const POOL_TAKE = quote
     if pool_settled & !was_settled
         settled_pooled = online_copy(pooled[22])
     end
-end
+end)
 
 # A kept draw: chain c's ended trajectory in model coordinates (`new_kept_X`, its gradient `new_kept_G` and its log
 # density `new_kept_F`), from the chart `fc` if there is one (`charted`). Each draw is mapped alone, where its trajectory
@@ -1426,12 +1330,7 @@ const GROUP_STREAM = quote
         done = online_tree_done(Ttree)
         for c in 1:C
             if done[c]
-                new_R = online_column(PR, c)
-                R[:, c] = new_R
-                new_F = PF[c]
-                F[c] = new_F
-                new_G = online_column(PG, c)
-                G[:, c] = new_G
+                $(TAKE_END.args...)
                 if warming[c] > 0.5
                     new_w = w_div[c] + ifelse(Pdiv[c], 1, 0)
                     w_div[c] = new_w
@@ -1469,6 +1368,36 @@ const GROUP_STREAM = quote
                 begin!(c, next_round)
             end
         end
+    end
+end
+
+# What the step and the coordinator do alike before the stream. Asked to stop before it has started, nothing is kept, `X`
+# holds the chains' model positions and `next_control` the chart learned so far.
+const EARLY_STOP = quote
+    if (phase < 3) & stop
+        if phase == 1
+            n_nuts = n_nuts + online_int_sum(Lsteps) + online_int_sum(Pn)
+        end
+        phase = 4
+        stopped = true
+        status = 1
+        next_control = online_copy(control)
+    end
+end
+# The first call searches every chain's first step size and starts their first trajectories in round 1.
+const LEARN_START = quote
+    if phase == 0
+        log_step = online_fill(C, log_first_step)
+        everyone = online_bools(C, true)
+        search!(everyone)
+        phase = 1
+        first_round = 1
+        for c in 1:C
+            new_step = exp(log_step[c])
+            step[c] = new_step
+            begin!(c, first_round)
+        end
+        rounds = 0
     end
 end
 
@@ -1524,21 +1453,11 @@ end
             if online_any(ended)
                 ended_mask = online_mask_float(ended)
                 ended_acc = online_ended_acceptance(ended, Pacc)
-                was_settled = pool_settled & true
-                pooled = book_pooled(ended_mask, ended_acc, step, pool_count, metric_since, step_count, step_weight,
-                                     inverse_step, pool_log_step, step_lag, step_since, own_reports, own_steps,
-                                     own_metric_since, own_step_since, own_start, completed, own_step, anchor,
-                                     pool_settled, warming, nobody_arrived, member, own_gain, tolerance, target, growth)
-                $(online_statements(POOL_TAKE)...)
+                $(pool_reports(:step)...)
             end
             for c in 1:C
                 if done[c]
-                    new_R = online_column(PR, c)
-                    R[:, c] = new_R
-                    new_F = PF[c]
-                    F[c] = new_F
-                    new_G = online_column(PG, c)
-                    G[:, c] = new_G
+                    $(TAKE_END.args...)
                     if was_warming[c] > 0.5
                         n_divergent = n_divergent + ifelse(Pdiv[c], 1, 0)
                     else
@@ -1582,33 +1501,11 @@ end
 
     step!() = begin
         chains_checked = $(online_chains_checked(STEP_PARAMS))
+        C = length(seeds)
         kept_count = 0
         look_row = online_nan_fill(8)
-        # asked to stop before the stream has started: nothing is kept, `X` holds the chains' model positions and
-        # `next_control` the chart learned so far
-        if (phase < 3) & stop
-            if phase == 1
-                n_nuts = n_nuts + online_int_sum(Lsteps) + online_int_sum(Pn)
-            end
-            phase = 4
-            stopped = true
-            status = 1
-            next_control = online_copy(control)
-        end
-        if phase == 0
-            C = length(seeds)
-            log_step = online_fill(C, log_first_step)
-            everyone = online_bools(C, true)
-            search!(everyone)
-            phase = 1
-            first_round = 1
-            for c in 1:C
-                new_step = exp(log_step[c])
-                step[c] = new_step
-                begin!(c, first_round)
-            end
-            rounds = 0
-        end
+        $(EARLY_STOP.args...)
+        $(LEARN_START.args...)
         if phase == 1
             learn!()
             # the call in which learning ends starts the stream, as the coordinator's does, so that both return the same
@@ -1699,12 +1596,7 @@ end
                 ended_acc = online_copy(at[2])
                 step_at = online_copy(at[3])
                 r_used = online_copy(at[5])
-                was_settled = pool_settled & true
-                pooled = book_pooled(ended_mask, ended_acc, step_at, pool_count, metric_since, step_count, step_weight,
-                                     inverse_step, pool_log_step, step_lag, step_since, own_reports, own_steps,
-                                     own_metric_since, own_step_since, own_start, completed, own_step, anchor,
-                                     pool_settled, warming, nobody_arrived, member, own_gain, tolerance, target, growth)
-                $(online_statements(POOL_TAKE)...)
+                $(pool_reports(:step_at)...)
             end
         end
         n_divergent = n_divergent + online_int_sum(w_div)
@@ -1734,16 +1626,7 @@ end
         kept_count = 0
         look_row = online_nan_fill(8)
         all_ran = online_all(ran)
-        # asked to stop before the stream has started: as `step`
-        if (phase < 3) & stop
-            if phase == 1
-                n_nuts = n_nuts + online_int_sum(Lsteps) + online_int_sum(Pn)
-            end
-            phase = 4
-            stopped = true
-            status = 1
-            next_control = online_copy(control)
-        end
+        $(EARLY_STOP.args...)
         if phase == 1
             if all_ran
                 learn_barrier!()
@@ -1766,19 +1649,7 @@ end
             end
         end
         ran = online_bools(C, false)
-        if phase == 0
-            log_step = online_fill(C, log_first_step)
-            everyone = online_bools(C, true)
-            search!(everyone)
-            phase = 1
-            first_round = 1
-            for c in 1:C
-                new_step = exp(log_step[c])
-                step[c] = new_step
-                begin!(c, first_round)
-            end
-            rounds = 0
-        end
+        $(LEARN_START.args...)
         if phase == 2
             stream_start!()
         end

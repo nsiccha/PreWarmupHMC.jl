@@ -1688,37 +1688,25 @@ end
 end
 
 # The frame position `r` of model point `x` under the chart, and its chart position `q` (the shared values not whitened).
-@kernel few_inverse_point(x, dl, UF, e, B, DF, cm, cL, effects, shared, form, data, prior, features) = begin
-    theta = online_theta(x, shared)
-    pr = prior(x, data)
-    mu = pr[1]
-    ls = pr[2]
-    sf = few_scales(ls, form)
-    F = features(x, data)
-    ef = few_feature_location(e, DF, F)
-    parts = few_parts(sf[1], theta, dl, UF, ef, B)
-    q = few_from_model(x, mu, sf[2], form, parts[8], parts[2], parts[4], parts[5], effects)
-    r = few_whiten(q, cm, cL, shared)
+# With compact centres the features are read at the control's slots, in `DF`.
+for (name, slots) in ((:few_inverse_point, ()), (:few_inverse_compact, (:DF,)))
+    @eval @kernel $name(x, dl, UF, e, B, DF, cm, cL, effects, shared, form, data, prior, features) = begin
+        theta = online_theta(x, shared)
+        pr = prior(x, data)
+        mu = pr[1]
+        ls = pr[2]
+        sf = few_scales(ls, form)
+        F = features(x, $(slots...), data)
+        ef = few_feature_location(e, DF, F)
+        parts = few_parts(sf[1], theta, dl, UF, ef, B)
+        q = few_from_model(x, mu, sf[2], form, parts[8], parts[2], parts[4], parts[5], effects)
+        r = few_whiten(q, cm, cL, shared)
+    end
 end
 
-@kernel few_inverse_compact(x, dl, UF, e, B, DF, cm, cL, effects, shared, form, data, prior, features) = begin
-    theta = online_theta(x, shared)
-    pr = prior(x, data)
-    mu = pr[1]
-    ls = pr[2]
-    sf = few_scales(ls, form)
-    F = features(x, DF, data)
-    ef = few_feature_location(e, DF, F)
-    parts = few_parts(sf[1], theta, dl, UF, ef, B)
-    q = few_from_model(x, mu, sf[2], form, parts[8], parts[2], parts[4], parts[5], effects)
-    r = few_whiten(q, cm, cL, shared)
-end
-
-# The chart fitted on the rows `X` (model points), `GX` (the model's gradients) with weights `w`:
-# the effects' part by `few_effects_fit` with the range finder's random matrix `omega`, as many directions as the old
-# chart `oUF` has, then the shared values' Gaussian from their gradients in that chart.
-@kernel few_refit_point(X, GX, w, omega, oUF, effects, shared, form, data, prior_rows, pullback_rows,
-                        feature_rows, feature_pullback_rows) = begin
+# What the refits below do before and after the effects' fit `fit`: the rows with the shared values' predictors, then the
+# chart's numbers and the shared values' Gaussian.
+const REFIT_ROWS = quote
     pr = prior_rows(X, data)
     MU = pr[1]
     LS = pr[2]
@@ -1727,10 +1715,8 @@ end
     P = few_projection(T, GX, shared, packed[2], packed[3], w)
     predictors = few_design(T, P)
     F = feature_rows(X, data)
-    # the rows' support for the shared values' slopes and Gaussian, besides 1 + F + K regressors an effect
-    sigma = online_support(w, size(predictors, 2), 1.0 + div(size(F, 2), max(size(packed[1], 2), 1)) + size(oUF, 2))
-    ridge = online_ridge(sigma)
-    fit = few_effects_fit_features(packed[1], packed[2], packed[3], predictors, F, w, omega, size(oUF, 2), ridge)
+end
+const REFIT_CHART = quote
     dl = fit[1]
     UF = fit[2]
     e = fit[3]
@@ -1744,6 +1730,19 @@ end
     gauss = few_shared_fit(T, Gt, w, sigma)
     m = gauss[1]
     Lp = gauss[2]
+end
+
+# The chart fitted on the rows `X` (model points), `GX` (the model's gradients) with weights `w`:
+# the effects' part by `few_effects_fit` with the range finder's random matrix `omega`, as many directions as the old
+# chart `oUF` has, then the shared values' Gaussian from their gradients in that chart.
+@eval @kernel few_refit_point(X, GX, w, omega, oUF, effects, shared, form, data, prior_rows, pullback_rows,
+                              feature_rows, feature_pullback_rows) = begin
+    $(REFIT_ROWS.args...)
+    # the rows' support for the shared values' slopes and Gaussian, besides 1 + F + K regressors an effect
+    sigma = online_support(w, size(predictors, 2), 1.0 + div(size(F, 2), max(size(packed[1], 2), 1)) + size(oUF, 2))
+    ridge = online_ridge(sigma)
+    fit = few_effects_fit_features(packed[1], packed[2], packed[3], predictors, F, w, omega, size(oUF, 2), ridge)
+    $(REFIT_CHART.args...)
 end
 
 # The refit for a target whose cells offer centre candidates: few_refit_point's, the effects' fit picking each cell's
@@ -1751,38 +1750,19 @@ end
 # target's and the family's, and the model's `candidate_cells` gives each effect's cell (few_centre_pick), from the
 # cells' lengths under `data`.
 # The support uses the same per-cell slot count as the first-fit threshold.
-@kernel few_refit_candidates_point(X, GX, w, chains, omega, oUF, declared, slots, readable, effects, shared, form, data,
-                                   prior_rows, pullback_rows, feature_rows, feature_pullback_rows,
-                                   candidate_cells) = begin
+@eval @kernel few_refit_candidates_point(X, GX, w, chains, omega, oUF, declared, slots, readable, effects, shared,
+                                         form, data, prior_rows, pullback_rows, feature_rows,
+                                         feature_pullback_rows, candidate_cells) = begin
     layout = candidate_cells(X, data)
     cells = layout[1]
     counts = layout[2]
-    pr = prior_rows(X, data)
-    MU = pr[1]
-    LS = pr[2]
-    packed = few_pack(X, GX, MU, LS, effects, shared, form)
-    T = packed[4]
-    P = few_projection(T, GX, shared, packed[2], packed[3], w)
-    predictors = few_design(T, P)
-    F = feature_rows(X, data)
+    $(REFIT_ROWS.args...)
     sigma = online_support(w, size(predictors, 2), 1.0 + readable + size(oUF, 2))
     ridge = online_ridge(sigma)
     fit = few_effects_fit_candidates(packed[1], packed[2], packed[3], predictors, F, w, chains, cells, counts, declared, slots,
                                      omega, size(oUF, 2), ridge)
     picks = fit[7]
-    dl = fit[1]
-    UF = fit[2]
-    e = fit[3]
-    B = few_slopes(fit[4], P)
-    ec = fit[5]
-    DF = fit[6]
-    rows = few_rows_cotangents(X, GX, MU, LS, T, F, dl, UF, e, B, DF, effects, shared, form)
-    pulled = pullback_rows(X, rows[1], rows[2], rows[4], data)
-    feature_pulled = feature_pullback_rows(X, rows[5], data)
-    Gt = few_shared_gradient(GX, pulled .+ feature_pulled, rows[3], shared)
-    gauss = few_shared_fit(T, Gt, w, sigma)
-    m = gauss[1]
-    Lp = gauss[2]
+    $(REFIT_CHART.args...)
 end
 
 const FEW_REFIT_OUTPUTS = (:dl, :UF, :e, :B, :m, :Lp, :ec, :DF)

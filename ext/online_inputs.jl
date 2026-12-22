@@ -51,18 +51,11 @@ end
 # settings' `bulk` is its input.
 function online_sizes_kernel(family::ChartFamily)
     rule, constants = online_chart_rule(family)
-    name = gensym(:online_sizes)
-    Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $name(J, p, bulk) = begin
-        rules = $(nameof(rule))(J, p, $(constants...))
-        default_control = rules[1]
-        min_rows = rules[2]
-        sized = online_sized(J + p, bulk)
-        band = sized[1]
-        bulk_band = sized[2]
-        log_first_step = sized[3]
-    end))
-    PureKernel(getfield(@__MODULE__, name); have = (:J, :p, :bulk),
-               want = (:default_control, :min_rows, :band, :bulk_band, :log_first_step))
+    closed_kernel(:online_sizes, (:J, :p, :bulk),
+                  Any[:(rules = $(nameof(rule))(J, p, $(constants...))), :(default_control = rules[1]),
+                      :(min_rows = rules[2]), :(sized = online_sized(J + p, bulk)), :(band = sized[1]),
+                      :(bulk_band = sized[2]), :(log_first_step = sized[3])];
+                  want = (:default_control, :min_rows, :band, :bulk_band, :log_first_step))
 end
 
 # The inputs entry for a model's `layout` (a pure kernel `data -> (effects, shared, form)`) and a chart family,

@@ -26,30 +26,40 @@ struct OnlineMapMethods
     data::Any
 end
 
-# One map of the chart (`kind`) compiled for `N` points.
+# One map (`kind`) of a chart family's compiled for `N` points, from its kernel, the chart's inputs `chart`, the `bindings`
+# it reads and the exemplars `hints` of its locals: frame positions with their frame gradients and densities, or model
+# points with the model's.
+function chart_map_method(kernel, @nospecialize(t::Target), kind::Symbol, N::Int, chart::NamedTuple, bindings, hints, data)
+    M, v = zeros(N, dimension(t)), zeros(N)
+    rows = kind === :model_rows ? (; RR = M, GR = M, FR = v) :
+           kind === :frame_rows ? (; X = M, GX = M, LP = v) :
+           kind === :sits ? (; X = M) : (; RR = M)
+    compile_state_transition(kernel, online_evaluate!,
+        (; rows..., chart..., effects = collect(Int, t.effects), shared = collect(Int, t.shared),
+           form = collect(Float64, t.form), data); bindings, hints, outputs = MAPS_OUTPUTS[kind])
+end
+
+# One map of the effects chart compiled for `N` points.
 function online_map_method(@nospecialize(t::Target), bindings, kind::Symbol, N::Int, data::NamedTuple = NamedTuple())
     J, p, d = length(t.effects), length(t.shared), dimension(t)
-    effects, shared, form = collect(Int, t.effects), collect(Int, t.shared), collect(Float64, t.form)
     chart = (; cd = zeros(J), cbeta = zeros(J, p), crho = zeros(J), cm = zeros(p), cL = Matrix{Float64}(I, p, p))
     # exemplars of every value a helper or a bound function computes: they give the layouts
     M, NJ, v = zeros(N, d), zeros(N, J), zeros(N)
     pr, theta, parts = (NJ, NJ, v), zeros(N, p), (NJ, NJ, NJ, NJ)
-    rowbind = (; prior_rows = bindings.prior_rows, pullback_rows = bindings.pullback_rows)
-    priorbind = (; prior_rows = bindings.prior_rows)
-    make(kernel, inputs, b, hints) = compile_state_transition(kernel, online_evaluate!, inputs; bindings = b, hints,
-                                                              outputs = MAPS_OUTPUTS[kind])
-    kind === :model_rows ? make(online_model_rows_point, (; RR = M, GR = M, FR = v, chart..., effects, shared, form, data),
-                                rowbind, (; Q = M, pr, theta, parts, X = M, GQ = M, cot = (NJ, NJ, NJ, v, zeros(N, p)),
-                                          pulled = M, GX = M, logvol = v)) :
-    kind === :frame_rows ? make(online_frame_rows_point, (; X = M, GX = M, LP = v, chart..., effects, shared, form, data),
-                                rowbind, (; pr, theta, rows = (NJ, NJ, NJ, NJ, v, zeros(N, p)), pulled = M, parts,
-                                          frame = (M, v, M))) :
-    kind === :sits ? make(online_sits_point, (; X = M, chart..., effects, shared, form, data), priorbind,
+    kernel, hints =
+        kind === :model_rows ? (online_model_rows_point,
+                                (; Q = M, pr, theta, parts, X = M, GQ = M, cot = (NJ, NJ, NJ, v, zeros(N, p)),
+                                   pulled = M, GX = M, logvol = v)) :
+        kind === :frame_rows ? (online_frame_rows_point,
+                                (; pr, theta, rows = (NJ, NJ, NJ, NJ, v, zeros(N, p)), pulled = M, parts,
+                                   frame = (M, v, M))) :
+        kind === :sits ? (online_sits_point,
                           (; pr, theta, parts, FROM = M, R = M, Q2 = M, pr2 = pr, theta2 = theta, parts2 = parts,
                              BACK = M, sits = false)) :
-    kind === :model_points ? make(online_model_points_point, (; RR = M, chart..., effects, shared, form, data), priorbind,
-                                  (; Q = M, pr, theta, parts, X = M)) :
-    throw(ArgumentError("no map $kind"))
+        kind === :model_points ? (online_model_points_point, (; Q = M, pr, theta, parts, X = M)) :
+        throw(ArgumentError("no map $kind"))
+    reads = kind in (:model_rows, :frame_rows) ? (:prior_rows, :pullback_rows) : (:prior_rows,)
+    chart_map_method(kernel, t, kind, N, chart, NamedTuple{reads}(bindings), hints, data)
 end
 
 function online_map_methods(@nospecialize(t::Target); bindings = online_bindings(t), data::NamedTuple = NamedTuple())
@@ -218,19 +228,15 @@ end
 # size of `online_refit_sizes(N)`, chosen by `online_refit_size` (the local `fit_rows`, computed once), the whole window
 # last.
 function closed_metric_fit(frame_rows::PureKernel, N::Integer)
-    fname, name = gensym(:online_frame_rows_kernel), gensym(:online_metric_fit)
-    Core.eval(@__MODULE__, :(const $fname = $(frame_rows.spec)))
+    fname = define_constant(:online_frame_rows_kernel, frame_rows.spec)
     call = metric_fit_expr(fname, nothing)
     for n in reverse(online_refit_sizes(N)[1:end-1])
         call = :(fit_rows == $n ? $(metric_fit_expr(fname, n)) : $call)
     end
     wants = Tuple(Symbol(:out_, o) for o in METRIC_FIT_OUTPUTS)
-    Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $name($(METRIC_FIT_ARGUMENTS...)) = begin
-        fit_rows = online_refit_size(online_count_positive(w), $(Int(N)))
-        fit = $call
-        $((:($w = fit[$i]) for (i, w) in enumerate(wants))...)
-    end))
-    PureKernel(getfield(@__MODULE__, name); have = METRIC_FIT_ARGUMENTS, want = wants)
+    closed_kernel(:online_metric_fit, METRIC_FIT_ARGUMENTS,
+                  Any[:(fit_rows = online_refit_size(online_count_positive(w), $(Int(N)))), :(fit = $call),
+                      (:($w = fit[$i]) for (i, w) in enumerate(wants))...]; want = wants)
 end
 
 """
@@ -729,6 +735,11 @@ function build_entry_part(E::OnlineEntries, kind::Symbol, ::Val{:prepared})
     kind in (:weigh, :result) ? prepare_julia(entry) : prepare_with_data(entry)
 end
 
+# A prepared entry `online_entries` returns, refused where the entries only emit.
+runnable(prepared) = prepared
+runnable(::Nothing) = throw(ArgumentError("these entries were built with `prepare = false` (for emission only); " *
+                                          "rebuild with `prepare = true` to run natively"))
+
 # The cold start's state at the origin: run on the prepared start entry, or its layout with `prepare = false`; the
 # empty reports, the numbers the cold start returns in them, made without it.
 function build_entry_part(E::OnlineEntries, kind::Symbol, ::Val{:value})
@@ -866,8 +877,7 @@ some lanes are still travelling. Use the same `metric_rank` in both stages.
 """
 function PreWarmupHMC.online_start(E::OnlineEntries, X0::AbstractMatrix; metric = nothing,
                                   data::NamedTuple = E.start_inputs.data)
-    E.start_prepared === nothing && throw(ArgumentError(
-        "these entries were built with `prepare = false` (for emission only); rebuild with `prepare = true` to run natively"))
+    runnable(E.start_prepared)
     seed = metric === nothing ? nothing : online_metric_seed(metric, size(X0, 1), E.start_inputs.metric_rank)
     state = outputs_of(transition!(E.start_prepared; X0 = collect(Float64, X0), fit_initial = seed === nothing, data),
                        (ONLINE_STATE..., ONLINE_REPORTS...))
@@ -896,8 +906,7 @@ function PreWarmupHMC.carried_start(E::OnlineEntries, fit::NamedTuple, log_step 
 end
 
 function start_with_metric(E, X0, control, log_step, saved_mass, saved_valid, data)
-    E.carried_prepared === nothing && throw(ArgumentError(
-        "these entries were built with `prepare = false` (for emission only); rebuild with `prepare = true` to run natively"))
+    runnable(E.carried_prepared)
     # The emitted entry starts cold from a control of another length; natively its prepared shape cannot take one.
     L = length(E.carried_inputs.control)
     length(control) == L || throw(DimensionMismatch(
@@ -932,8 +941,7 @@ function PreWarmupHMC.draws_chart(E::OnlineEntries, D::AbstractMatrix, GD::Abstr
     tasks >= 1 || throw(ArgumentError("tasks must be at least 1, got $tasks"))
     diagonal = PreWarmupHMC.draws_metric(metric) === :diagonal
     prepared = diagonal ? E.scaled_draws_prepared : E.draws_prepared
-    prepared === nothing && throw(ArgumentError(
-        "these entries were built with `prepare = false` (for emission only); rebuild with `prepare = true` to run natively"))
+    runnable(prepared)
     size(GD) == size(D) || throw(DimensionMismatch("the gradients GD are $(size(GD)), the draws D $(size(D))"))
     length(logw) == size(D, 2) || throw(DimensionMismatch("$(length(logw)) log weights for $(size(D, 2)) draws"))
     d, M, N = size(E.draws_inputs.D, 1), size(D, 2), E.rows
@@ -957,8 +965,7 @@ function PreWarmupHMC.daily_weigh(E::Union{OnlineEntries,NamedTuple}, X::Abstrac
                                    lp1::AbstractVector; ess_prev::Real, u::Real = 0.5,
                                    daily::PreWarmupHMC.DailySettings = PreWarmupHMC.DailySettings(),
                                    ess_target::Real = E.weigh_inputs.ess_target)
-    E.weigh_prepared === nothing && throw(ArgumentError(
-        "these entries were built with `prepare = false` (for emission only); rebuild with `prepare = true` to run natively"))
+    runnable(E.weigh_prepared)
     d, M, N = size(E.weigh_inputs.X, 1), size(X, 2), E.rows
     size(X, 1) == d || throw(DimensionMismatch("the carried draws have $(size(X, 1)) coordinates, the model $d"))
     length(lw0) == length(lp0) == length(lp1) == M || throw(DimensionMismatch(
@@ -981,8 +988,7 @@ end
 
 function PreWarmupHMC.daily_result(E::OnlineEntries, X::AbstractMatrix, lp1::AbstractVector, weighed::NamedTuple,
                                     state::Union{NamedTuple,Nothing} = nothing)
-    E.result_prepared === nothing && throw(ArgumentError(
-        "these entries were built with `prepare = false` (for emission only); rebuild with `prepare = true` to run natively"))
+    runnable(E.result_prepared)
     d, M, N = size(E.result_inputs.X, 1), size(X, 2), E.rows
     size(X, 1) == d || throw(DimensionMismatch("the carried draws have $(size(X, 1)) coordinates, the model $d"))
     length(lp1) == length(weighed.lw) == M || throw(DimensionMismatch(
@@ -1101,8 +1107,7 @@ The step entry: from `state` to the next report point, with the chains' `seeds` 
 function PreWarmupHMC.online_step(E::OnlineEntries, seeds::AbstractVector{<:Integer}, state::NamedTuple;
                                   stop::Bool = false, defer_thinned::Bool = false,
                                   data::NamedTuple = E.inputs.data, carried = nothing)
-    E.step_prepared === nothing && throw(ArgumentError(
-        "these entries were built with `prepare = false` (for emission only); rebuild with `prepare = true` to run natively"))
+    runnable(E.step_prepared)
     # a state from `online_start` or with a call's reports carries its reports; one without takes the empty ones
     record = merge(E.reports0, state)
     names = (ONLINE_STATE..., ONLINE_REPORTS...)
@@ -1129,8 +1134,7 @@ end
 function online_grouped(E::OnlineEntries)
     E.groups === nothing && throw(ArgumentError(
         "these entries were built without the group entries; rebuild them with `groups = true`"))
-    E.groups.coordinate_prepared === nothing && throw(ArgumentError(
-        "these entries were built with `prepare = false` (for emission only); rebuild with `prepare = true` to run natively"))
+    runnable(E.groups.coordinate_prepared)
     E.groups
 end
 
@@ -1262,57 +1266,22 @@ end
 
 # A kernel whose one result is a record of `outputs` (a resolved method's), as a pure kernel giving them as a tuple
 # in that order (the entries read a binding's result by position); one output stays bare.
-function tupled(K, have, outputs)
-    outputs isa Symbol && return PureKernel(K; have, want = :result)
-    kname, name = gensym(:online_closed_kernel), gensym(:online_closed_tuple)
-    Core.eval(@__MODULE__, :(const $kname = $K))
-    wants = Tuple(Symbol(:out_, o) for o in outputs)
-    body = Any[:(res = $kname($(have...)))]
-    for (w, o) in zip(wants, outputs)
-        push!(body, :($w = res.$o))
-    end
-    Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $name($(have...)) = begin
-        $(body...)
-    end))
-    PureKernel(getfield(@__MODULE__, name); have, want = wants)
-end
+tupled(K, have, outputs) = closed_call(:online_closed, K, have, outputs)
+tupled(K, have, ::Symbol) = PureKernel(K; have, want = :result)
 
 # A kernel whose one result is a record of `outputs` (as `tupled` makes it), called with the entries' record
 # (`online_frame_control`) in the place of its argument `control`, which takes the chart family's own record: that is
 # `unpack(control, FRAME_FIELDS...)` of the entries' record, made once per call.
-function unpacking(K, have, outputs, unpack::Symbol)
-    kname, name = gensym(:online_unpacking_kernel), gensym(:online_unpacking)
-    Core.eval(@__MODULE__, :(const $kname = $K))
-    wants = Tuple(Symbol(:out_, o) for o in outputs)
-    args = map(h -> h === :control ? :family_control : h, have)
-    body = Any[:(family_control = $unpack(control.control, $((:(control.$f) for f in FRAME_FIELDS)...))),
-               :(res = $kname($(args...)))]
-    for (w, o) in zip(wants, outputs)
-        push!(body, :($w = res.$o))
-    end
-    Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $name($(have...)) = begin
-        $(body...)
-    end))
-    PureKernel(getfield(@__MODULE__, name); have, want = wants)
-end
+unpacking(K, have, outputs, unpack::Symbol) =
+    closed_call(:online_unpacking, K, have, outputs; args = map(h -> h === :control ? :family_control : h, have),
+                before = (:(family_control = $unpack(control.control, $((:(control.$f) for f in FRAME_FIELDS)...))),))
 
 # The one-step NUTS `K` (`ADVANCE_ARGUMENTS`) as the entries call it (`LEAF_ARGUMENTS`): its `control` is made from chain
 # `chain`'s column of the pinned ones by `record`, the entries' own (`online_frame_control`) or the family's `unpack`.
-function leaf_kernel(K, record::Symbol)
-    kname, name = gensym(:online_leaf_kernel), gensym(:online_leaf)
-    Core.eval(@__MODULE__, :(const $kname = $K))
-    wants = Tuple(Symbol(:out_, o) for o in ADVANCE_RESULT)
-    body = Any[:(pinned_control = online_column(pinned, chain)),
-               :(control = $record(pinned_control, $(FRAME_FIELDS...))),
-               :(res = $kname($(ADVANCE_ARGUMENTS...)))]
-    for (w, o) in zip(wants, ADVANCE_RESULT)
-        push!(body, :($w = res.$o))
-    end
-    Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $name($(LEAF_ARGUMENTS...)) = begin
-        $(body...)
-    end))
-    PureKernel(getfield(@__MODULE__, name); have = LEAF_ARGUMENTS, want = wants)
-end
+leaf_kernel(K, record::Symbol) =
+    closed_call(:online_leaf, K, LEAF_ARGUMENTS, ADVANCE_RESULT; args = ADVANCE_ARGUMENTS,
+                before = (:(pinned_control = online_column(pinned, chain)),
+                          :(control = $record(pinned_control, $(FRAME_FIELDS...)))))
 
 # Adapt a model kernel `k` to accept a trailing `data` input when the caller passed a legacy data-free kernel
 # (`has_data == false` and `k.have` omits `:data`).
@@ -1323,20 +1292,11 @@ function adapt_data_kernel(k::PureKernel, expected_have::Tuple, has_data::Bool, 
         has_data && throw(ArgumentError(
             "`model.$role` takes $(k.have), which has no trailing `:data` input, but `data` is non-empty"))
         wants = k.want isa Symbol ? (k.want,) : k.want
-        sub = ReactiveKernels.extract(k.spec; have = short_have, want = wants)
-        kname, name = gensym(Symbol(:online_legacy_kernel_, role)), gensym(Symbol(:online_legacy_wrap_, role))
-        Core.eval(@__MODULE__, :(const $kname = $sub))
-        if k.want isa Symbol
-            Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $name($(expected_have...)) = begin
-                $(k.want) = $kname($(short_have...))
-            end))
-            return PureKernel(getfield(@__MODULE__, name); have = expected_have, want = k.want)
-        else
-            Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $name($(expected_have...)) = begin
-                ($(k.want...),) = $kname($(short_have...))
-            end))
-            return PureKernel(getfield(@__MODULE__, name); have = expected_have, want = k.want)
-        end
+        sub = define_constant(Symbol(:online_legacy_kernel_, role),
+                              ReactiveKernels.extract(k.spec; have = short_have, want = wants))
+        outputs = k.want isa Symbol ? k.want : Expr(:tuple, k.want...)
+        return closed_kernel(Symbol(:online_legacy_wrap_, role), expected_have,
+                             Any[:($outputs = $sub($(short_have...)))]; k.want)
     end
     throw(ArgumentError("`model.$role` must have inputs $(expected_have)" *
                         (has_data ? "" : " (or data-free $(short_have))") * ", got $(k.have)"))
@@ -1349,13 +1309,10 @@ function closed_model_target(density::PureKernel)
         "`model.density` must have inputs `(:x, :data)`, got $(density.have)"))
     density.want isa Tuple && length(density.want) == 2 || throw(ArgumentError(
         "`model.density` must return two outputs `(lp, gx)`, got $(density.want)"))
-    sub = ReactiveKernels.extract(density.spec; have = (:x, :data), want = density.want)
-    kname, name = gensym(:online_density_kernel), gensym(:online_model_target)
-    Core.eval(@__MODULE__, :(const $kname = $sub))
-    Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $name(position, control) = begin
-        (logdensity, gradient) = $kname(position, control.data)
-    end))
-    PureKernel(getfield(@__MODULE__, name); have = (:position, :control), want = (:logdensity, :gradient))
+    sub = define_constant(:online_density_kernel,
+                          ReactiveKernels.extract(density.spec; have = (:x, :data), want = density.want))
+    closed_kernel(:online_model_target, (:position, :control),
+                  Any[:((logdensity, gradient) = $sub(position, control.data))]; want = (:logdensity, :gradient))
 end
 
 # The frame density of `frame` (a chart family's frame method, its inputs the position and then fields of the family's
@@ -1363,15 +1320,9 @@ end
 # (`online_effect_record`, `few_record`), the runtime `data` among its fields.
 function closed_frame_target(frame, bindings)
     K = ReactiveKernelMethods.resolved_kernel(frame; bindings, outputs = (:f, :g))
-    kname, name = gensym(:online_frame_kernel), gensym(:online_frame_target)
     fields = Tuple(frame.program.inputs)[2:end]               # after the position, the chart record's fields by name
-    Core.eval(@__MODULE__, :(const $kname = $K))
-    Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $name(position, control) = begin
-        out = $kname(position, $((:(control.$f) for f in fields)...))
-        logdensity = out.f
-        gradient = out.g
-    end))
-    PureKernel(getfield(@__MODULE__, name); have = (:position, :control), want = (:logdensity, :gradient))
+    closed_call(:online_frame_target, K, (:position, :control), (:f, :g); want = (:logdensity, :gradient),
+                args = (:position, (:(control.$f) for f in fields)...))
 end
 
 """

@@ -324,7 +324,33 @@ end
            taken, pool_at, ruled, round_level, round_has, round_lp, refit_last, finished
 end
 
-@kernel first_step_point(
+# The level (`first_level_update`) after the proposals of the lanes `has`, at the lanes' log densities `lps`, both locals
+# of the step.
+level_update(lps::Symbol, has::Symbol; last = false, two_sided = false) = online_statements(quote
+    up = first_level_update(k * 1.0, $lps, shift, $has, $last, $two_sided, false, running, stop, lo, hi, pool_x, pool_y,
+                            pool_n, level, added, min_points, min_above)
+    pool_x = online_copy(up[1])
+    pool_y = online_copy(up[2])
+    pool_n = up[3] + 0
+    level = up[4] + 0.0
+    added = up[5]
+    lo = online_copy(up[6])
+    hi = online_copy(up[7])
+    stop = online_copy(up[8])
+    running = online_copy(up[9])
+end)
+
+# Lane i's next number, whose normals the local `xi` takes.
+next_normals(xi::Symbol) = online_statements(quote
+    seed_i = seeds[i]
+    first_i = next_t[i]
+    tape = variates(seed_i, first_i, one_count, dim, no_depth)
+    $xi = online_column(tape[1], 1)
+    next_i = first_i + 1
+    next_t[i] = next_i
+end)
+
+@eval @kernel first_step_point(
         # the same on every call
         pop, h, loss, width, judge, again, min_points, min_above, max_steps,
         # each lane's seed, the host's new starting points (the first `pool_size` columns of `pool`), how many
@@ -397,12 +423,7 @@ end
                     take_pair = wc[8] > 0.5
                     memory = first_with_pair(wc[4], wc[5], wc[6], wc[1], wc[3], ox, oglp, take_pair)
                     a = first_diagonal(memory[1], memory[2], memory[3])
-                    seed_i = seeds[i]
-                    first_i = next_t[i]
-                    tape = variates(seed_i, first_i, one_count, dim, no_depth)
-                    xi_i = online_column(tape[1], 1)
-                    next_i = first_i + 1
-                    next_t[i] = next_i
+                    $(next_normals(:xi_i)...)
                     xq = first_mala_point(ox, oglp, a, h, xi_i)
                     probed = density(xq, data)
                     weighed = first_mala_weigh(ox, lpk, oglp, a, h, xq, probed[1], probed[2], pop)
@@ -426,17 +447,7 @@ end
         if added
             lps_end = first_walker_lps(W, dim)
             none = online_zeros(n)
-            up_end = first_level_update(k * 1.0, lps_end, shift, none, true, false, false, running, stop, lo, hi,
-                                        pool_x, pool_y, pool_n, level, added, min_points, min_above)
-            pool_x = online_copy(up_end[1])
-            pool_y = online_copy(up_end[2])
-            pool_n = up_end[3] + 0
-            level = up_end[4] + 0.0
-            added = up_end[5]
-            lo = online_copy(up_end[6])
-            hi = online_copy(up_end[7])
-            stop = online_copy(up_end[8])
-            running = online_copy(up_end[9])
+            $(level_update(:lps_end, :none; last = true)...)
             refit_last = true
         end
         opt_level = level + 0.0
@@ -470,17 +481,7 @@ end
             if any_has
                 lps = first_walker_lps(W, dim)
                 round_lp = online_copy(lps)
-                up = first_level_update(k * 1.0, lps, shift, round_has, false, false, false, running, stop, lo, hi,
-                                        pool_x, pool_y, pool_n, level, added, min_points, min_above)
-                pool_x = online_copy(up[1])
-                pool_y = online_copy(up[2])
-                pool_n = up[3] + 0
-                level = up[4] + 0.0
-                added = up[5]
-                lo = online_copy(up[6])
-                hi = online_copy(up[7])
-                stop = online_copy(up[8])
-                running = online_copy(up[9])
+                $(level_update(:lps, :round_has)...)
                 ruled = true
                 round_level = level + 0.0
                 for i in 1:n
@@ -513,12 +514,7 @@ end
             if (running[i] > 0.5) & (renewed[i] < 0.5)
                 wm = first_walker_get(W, i, dim, J)
                 mmetric = first_draw_metric(wm[4], wm[5], wm[6])
-                seed_i = seeds[i]
-                first_i = next_t[i]
-                tape = variates(seed_i, first_i, one_count, dim, no_depth)
-                xiz_i = online_column(tape[1], 1)
-                next_i = first_i + 1
-                next_t[i] = next_i
+                $(next_normals(:xiz_i)...)
                 mxp = first_draw_proposal(wm[1], wm[3], wm[4], mmetric[1], mmetric[2], mmetric[3], mmetric[4],
                                           mmetric[5], mmetric[6], wm[7], xiz_i)
                 drawn = density(mxp, data)
@@ -588,12 +584,7 @@ end
                     wd = first_walker_get(W, i, dim, J)
                     dmetric = first_draw_metric(wd[4], wd[5], wd[6])
                     da = first_draw_diagonal(wd[4], dmetric[1], dmetric[2], dmetric[6])
-                    seed_i = seeds[i]
-                    first_i = next_t[i]
-                    tape = variates(seed_i, first_i, one_count, dim, no_depth)
-                    xiq_i = online_column(tape[1], 1)
-                    next_i = first_i + 1
-                    next_t[i] = next_i
+                    $(next_normals(:xiq_i)...)
                     dxq = first_mala_point(wd[1], wd[3], da, h, xiq_i)
                     dprobed = density(dxq, data)
                     dweighed = first_mala_weigh(wd[1], wd[2], wd[3], da, h, dxq, dprobed[1], dprobed[2], pop)
@@ -608,17 +599,7 @@ end
             lps = first_walker_lps(W, dim)
             round_lp = online_copy(lps)
             H = first_history_push(H, k, begun, lps, live_now)
-            up = first_level_update(k * 1.0, lps, shift, live_now, false, true, false, running, stop, lo, hi, pool_x,
-                                    pool_y, pool_n, level, added, min_points, min_above)
-            pool_x = online_copy(up[1])
-            pool_y = online_copy(up[2])
-            pool_n = up[3] + 0
-            level = up[4] + 0.0
-            added = up[5]
-            lo = online_copy(up[6])
-            hi = online_copy(up[7])
-            stop = online_copy(up[8])
-            running = online_copy(up[9])
+            $(level_update(:lps, :live_now; two_sided = true)...)
             ruled = true
             round_level = level + 0.0
             judge!(lps)
@@ -753,7 +734,7 @@ function first_entry_hints(d, n, J, P, K, npop)
             orv = v, odv = v, oz = v, ows = zeros(m, d), owy = zeros(m, d), osy = zeros(m), oglp = v, ev = (0.0, v),
             lp_e = 0.0, glp_e = v, adv = opt, wc = walker, lpk = 0.0, take_pair = false, memory = (v, zeros(J, d), zeros(J, d)),
             a = v, xi_i = v, xq = v, probed = (0.0, v), weighed = (0.0, zeros(npop)), its_now = 0.0, new_shift = 0.0,
-            has_now = 0.0, lps_end = w, none = w, up_end = up, c_i = 0.0, any_has = false, lps = w, up,
+            has_now = 0.0, lps_end = w, none = w, c_i = 0.0, any_has = false, lps = w, up,
             wm = walker, mmetric = metric, xiz_i = v, mxp = v, drawn = (0.0, v),
             after = (v, 0.0, v, v, zeros(J, d), zeros(J, d), 0.0, false), moved = 0.0, cur = 0.0, any_stopped = false,
             low = w, alone = false, needed = 0.0, since = 0, own = zeros(K), sr = (false, false), lp_i = 0.0, others = false,

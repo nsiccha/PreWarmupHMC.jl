@@ -206,7 +206,7 @@ function few_level_forward_rows(L, Q, pr, tag)
 end
 
 # Compact point and row queries also read the current control's slot IDs.
-function few_level_kernel(name, args, body, compact = false)
+function few_level_kernel(label, args, body, compact = false)
     if compact
         for statement in body
             rhs = statement.args[2]
@@ -215,10 +215,7 @@ function few_level_kernel(name, args, body, compact = false)
             end
         end
     end
-    Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $name($(args...)) = begin
-        $(body...)
-    end))
-    getfield(@__MODULE__, name)
+    defined(define_kernel(label, args, body))
 end
 
 function few_level_frame_kernel(L, compact)
@@ -250,7 +247,7 @@ function few_level_frame_kernel(L, compact)
           :(CF = few_feature_cotangents(cot[5], DF)), :(feature_pulled = feature_pullback(x, CF, data)),
           :(gq = online_chart_gradient(gx, cot[1], pulled .+ feature_pulled, cot[4], effects, shared)),
           :(g = online_frame_gradient(gq, cL, shared)))
-    few_level_kernel(gensym(:few_frame_point_levels),
+    few_level_kernel(:few_frame_point_levels,
                      (:r, :dl, :UF, :e, :B, :DF, :cm, :cL, :effects, :shared, :form, :data, :prior, :density, :pullback,
                       :features, :feature_pullback), b, compact)
 end
@@ -315,7 +312,7 @@ function few_level_refit_kernel(L, candidates = false, compact = false)
         inputs = L == 1 ? (inputs..., :pool_width, :omega) : (inputs..., :pool_width)
         bindings = L == 1 ? (:candidate_cells, :candidate_fit) : (bindings..., :candidate_fit)
     end
-    few_level_kernel(gensym(:few_refit_point_levels),
+    few_level_kernel(:few_refit_point_levels,
                      (:X, :GX, :w, inputs..., :effects, :shared, :form, :data, :prior_rows, :pullback_rows,
                       :feature_rows, :feature_pullback_rows, bindings...), b, compact)
 end
@@ -332,7 +329,7 @@ function few_level_model_rows_kernel(L, compact)
             :(GXE = few_effects_less_rows(parts[2], feature_pulled, effects)),
             :(GX = few_model_gradient_rows(GQ, GXE, pulled .+ feature_pulled, parts[5], effects, shared)),
             :(LP = FR .- parts[7])]
-    few_level_kernel(gensym(:few_model_rows_point_levels),
+    few_level_kernel(:few_model_rows_point_levels,
                      (:RR, :GR, :FR, :dl, :UF, :e, :B, :DF, :cm, :cL, :effects, :shared, :form, :data, :prior_rows,
                       :pullback_rows, :feature_rows, :feature_pullback_rows), b, compact)
 end
@@ -352,7 +349,7 @@ function few_level_frame_rows_kernel(L, compact)
           :(feature_pulled = feature_pullback_rows(X, parts[8], data)),
           :(G = few_frame_gradient_rows(parts[2], pulled .+ feature_pulled, parts[5], cL, shared)),
           :(F = LP .+ parts[7]))
-    few_level_kernel(gensym(:few_frame_rows_point_levels),
+    few_level_kernel(:few_frame_rows_point_levels,
                      (:X, :GX, :LP, :dl, :UF, :e, :B, :DF, :cm, :cL, :effects, :shared, :form, :data, :prior_rows,
                       :pullback_rows, :feature_rows, :feature_pullback_rows), b, compact)
 end
@@ -362,7 +359,7 @@ function few_level_model_points_kernel(L, compact)
     b = Any[:(Q = online_unwhiten_rows(RR, cm, cL, shared)), :(pr = prior_rows(Q, data)), forward...,
             :(feature_values = feature_rows($at, data)),
             :(X = few_model_points_rows(Q, pr[1], pr[2], feature_values, dl, UF, e, B, DF, effects, shared, form))]
-    few_level_kernel(gensym(:few_model_points_point_levels),
+    few_level_kernel(:few_model_points_point_levels,
                      (:RR, :dl, :UF, :e, :B, :DF, :cm, :cL, :effects, :shared, :form, :data, :prior_rows,
                       :feature_rows), b, compact)
 end
@@ -377,7 +374,7 @@ function few_level_sits_kernel(L, compact)
             :(BACK = few_model_points_rows(Q, pr2[1], pr2[2], feature_values2, dl, UF, e, B, DF, effects, shared,
                                            form)),
             :(sits = few_round_trip(X, R, BACK, into[2], 1e-5))]
-    few_level_kernel(gensym(:few_sits_point_levels),
+    few_level_kernel(:few_sits_point_levels,
                      (:X, :dl, :UF, :e, :B, :DF, :cm, :cL, :effects, :shared, :form, :data, :prior_rows, :feature_rows), b, compact)
 end
 

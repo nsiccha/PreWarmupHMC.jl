@@ -180,7 +180,7 @@ end
     out[7] = NaN
     if length(effect_loss) > 0
         out[1] = online_maximum(effect_loss)
-        out[2] = online_heap_median(effect_loss)
+        out[2] = online_median(effect_loss)
         out[6] = online_minimum(rho)
         out[7] = online_maximum(rho)
     end
@@ -354,8 +354,7 @@ function chart_closed(method, bindings, before::Tuple, outputs; record, valid = 
     length(given) == length(inputs) || throw(ArgumentError(
         "the chart gives this method $(Tuple(keys(given))), but it takes $(inputs)"))
     K = ReactiveKernelMethods.resolved_kernel(method; bindings, outputs)
-    kname, name = gensym(:online_chart_kernel), gensym(:online_chart_closed)
-    Core.eval(@__MODULE__, :(const $kname = $K))
+    kname = define_constant(:online_chart_kernel, K)
     have = (before..., :fc)
     body = Any[:(chart = $(nameof(record))(fc.control, $((:(fc.$f) for f in FRAME_FIELDS)...)))]
     for (a, helper) in after
@@ -386,10 +385,7 @@ function chart_closed(method, bindings, before::Tuple, outputs; record, valid = 
         end
         want = wants
     end
-    Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $name($(have...)) = begin
-        $(body...)
-    end))
-    PureKernel(getfield(@__MODULE__, name); have, want)
+    closed_kernel(:online_chart_closed, have, body; want)
 end
 
 # The call of a refit kernel `kname` with its inputs `given` (`chart_closed`) on the rows of weight of a window of `N`

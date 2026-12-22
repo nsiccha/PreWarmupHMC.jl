@@ -45,24 +45,6 @@ end
     out
 end
 
-# A copy of `A` with row `c` replaced by `v`.
-@traceable function online_with_row(A, c, v)
-    B = copy(A)
-    for i in 1:length(v)
-        B[c, i] = v[i]
-    end
-    B
-end
-
-# A copy of `A` with row `c` replaced by row `k` of `M`.
-@traceable function online_with_row_of(A, c, M, k)
-    B = copy(A)
-    for i in 1:size(A, 2)
-        B[c, i] = M[k, i]
-    end
-    B
-end
-
 # A copy of `v` with entry `c` replaced by `x`.
 @traceable function online_with_entry(v, c, x)
     w = copy(v)
@@ -210,8 +192,6 @@ end
     w
 end
 
-# The draws (columns of `D`) as the refit's rows, with a draw of weight 0 a row of zeros, as the window's unfilled rows
-# are: the refit weighs every row, and a non-finite number times a zero weight would not vanish.
 # The chain of each of a segment's `n C` rows (chain c's `n` rows the c-th block, as the segment lays them out).
 @traceable function online_row_chains(n, C)
     out = zeros(n * C)
@@ -242,6 +222,8 @@ end
     out
 end
 
+# The draws (columns of `D`) as the refit's rows, with a draw of weight 0 a row of zeros, as the window's unfilled rows
+# are: the refit weighs every row, and a non-finite number times a zero weight would not vanish.
 @traceable function online_draws_rows(D, w)
     dim = size(D, 1)
     N = size(D, 2)
@@ -265,6 +247,7 @@ end
     (x[anchor] + shift, spread)
 end
 
+# The last row that carries weight (1 if none does).
 @traceable function online_live_anchor(w)
     anchor = 1
     for i in 1:length(w)
@@ -468,76 +451,6 @@ end
     online_sum(v) / length(v)
 end
 
-# Statistics.median by a heap sort: `n log n`, for numbers per effect (NaN if any is NaN).
-@traceable function online_heap_median(v)
-    n = length(v)
-    s = copy(v)
-    bad = false
-    for i in 1:n
-        bad = bad | isnan(s[i])
-    end
-    # build a max-heap, then move the largest to the end, repeatedly
-    for kk in 1:n
-        k = n + 1 - kk
-        root = k
-        searching = true
-        while searching
-            child = 2 * root
-            if child > n
-                searching = false
-            else
-                if (child + 1 <= n) && (s[child + 1] > s[child])
-                    child = child + 1
-                end
-                if s[child] > s[root]
-                    tmp = s[root]
-                    s[root] = s[child]
-                    s[child] = tmp
-                    root = child
-                else
-                    searching = false
-                end
-            end
-        end
-    end
-    for ee in 1:n-1
-        e = n + 1 - ee
-        tmp = s[1]
-        s[1] = s[e]
-        s[e] = tmp
-        root = 1
-        searching = true
-        while searching
-            child = 2 * root
-            if child > e - 1
-                searching = false
-            else
-                if (child + 1 <= e - 1) && (s[child + 1] > s[child])
-                    child = child + 1
-                end
-                if s[child] > s[root]
-                    tmp = s[root]
-                    s[root] = s[child]
-                    s[child] = tmp
-                    root = child
-                else
-                    searching = false
-                end
-            end
-        end
-    end
-    lo = 0
-    for i in 1:n
-        if 2 * i <= n
-            lo = i
-        end
-    end
-    a = s[max(lo, 1)]
-    b = s[lo+1]
-    m = 2 * lo == n ? a / 2 + b / 2 : b
-    bad ? NaN : m
-end
-
 # The chart's loss on a segment's new draws (`new_draw_loss`): per frame coordinate the mean of `(g + r)^2` over the
 # rows `mask` selects, then the largest over the effects and over the shared values; NaN without rows.
 @traceable function online_new_draw_loss(R, G, mask, effects, shared)
@@ -571,10 +484,7 @@ end
     variance = ones(dim)
     W = sum(w)
     if W > 0.0
-        anchor = 1
-        for b in 1:length(w)
-            anchor = ifelse(w[b] > 0.0, b, anchor)
-        end
+        anchor = online_live_anchor(w)
         for i in 1:dim
             x = online_diagonal_moments(X[:, i], w, W, anchor)
             g = online_diagonal_moments(GX[:, i], w, W, anchor)
@@ -710,26 +620,6 @@ end
     B
 end
 
-# Column `k` of `M` written into rows `first ..` of `A` as one row each: the transitions of one chain (columns of a
-# segment's trace) as rows of the segment's new draws.
-@traceable function online_columns_as_rows(A, first, M)
-    B = copy(A)
-    for k in 1:size(M, 2)
-        for i in 1:size(M, 1)
-            B[first + k - 1, i] = M[i, k]
-        end
-    end
-    B
-end
-
-# The last column of `M`, and the last entry of `v`.
-@traceable function online_last_column(M)
-    online_column(M, size(M, 2))
-end
-@traceable function online_last(v)
-    v[length(v)]
-end
-
 # ---------------------------------------------------------------- the chart as one vector (`chart_vector`)
 
 # The chart's numbers from `control = [flag; d; vec(beta); rho; m; vec(L)]` (`online_control`).
@@ -820,11 +710,12 @@ end
     out
 end
 
-# Of the segment's new draws (chain by chain, `n` per chain), whether each was pushed and is at or above the edge
-# (`use`), and of those the ones whose chain is in the bulk (`bulk_rows`).
 # The learning edge (`learning_edge`): the bulk's edge with `learn_bulk`, the arrival edge (`band`) without.
 @traceable online_learn_edge(lp_now, band, bulk_band, learn_bulk) =
     online_upper_quartile(lp_now) - ifelse(learn_bulk, bulk_band, band)
+
+# Of the segment's new draws (chain by chain, `n` per chain), whether each was pushed and is at or above the edge
+# (`use`), and of those the ones whose chain is in the bulk (`bulk_rows`).
 @traceable function online_use(pushed, NLP, edge)
     m = length(pushed)
     out = fill(false, m)
@@ -985,7 +876,6 @@ end
     out
 end
 
-# The round in which each chain's trajectory ends, and the earliest of them.
 # ---------------------------------------------------------------- chains in groups
 
 # `C`, an entry's chain count, once `n`, the chains one of its inputs holds (its entries or columns), is `C`;
@@ -1323,28 +1213,27 @@ const FRAME_FIELDS = (:effects, :shared, :form, :data)
     ok
 end
 
-# Which chains' log step sizes need a first-step search: non-finite, or whose `exp` overflows or underflows to 0.
+# Whether a log step size needs a first-step search: non-finite, or its `exp` overflows or underflows to 0.
+@traceable function online_bad_step(l)
+    s = exp(l)
+    !(isfinite(l) & isfinite(s) & (s > 0.0))
+end
+
+# Which chains' log step sizes do.
 @traceable function online_bad_log_step(log_step)
     C = length(log_step)
     out = fill(false, C)
     for c in 1:C
-        l = log_step[c]
-        s = exp(l)
-        out[c] = !(isfinite(l) & isfinite(s) & (s > 0.0))
+        out[c] = online_bad_step(log_step[c])
     end
     out
 end
 
 # A copy of `log_step` with every bad entry replaced by `fallback`.
 @traceable function online_replace_bad_log_step(log_step, fallback)
-    C = length(log_step)
     out = copy(log_step)
-    for c in 1:C
-        l = log_step[c]
-        s = exp(l)
-        if !(isfinite(l) & isfinite(s) & (s > 0.0))
-            out[c] = fallback
-        end
+    for c in 1:length(log_step)
+        out[c] = ifelse(online_bad_step(log_step[c]), fallback, log_step[c])
     end
     out
 end
