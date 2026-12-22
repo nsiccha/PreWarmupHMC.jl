@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.68
+
+- A chart without centre features adds no allocation to a warmed gradient call during sampling, as long as the model,
+  sizes and chart stay the same. At 3,990 coordinates it added 1.43 MB to each NUTS leapfrog step and each gradient of
+  the step-size search. The chart's helpers return several arrays or call one another; ReactiveKernels 0.2.225 reuses
+  those arrays, where earlier versions made them afresh at every call. What the model's own density or its centre
+  features allocate is separate. Values and gradients are unchanged. This requires ReactiveKernels 0.2.225 or later.
+
 ## 0.1.67
 
 - Chart completion shows its divergences while it samples. The Treebars `divergences` line and `look.divergences` in

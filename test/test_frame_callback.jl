@@ -2,10 +2,9 @@ using Test, LinearAlgebra, PreWarmupHMC, ReactiveKernels, ReactiveKernelMethods
 
 # The gradient site a NUTS leaf and the step-size search call (`NativeFrameOracle` on the few chart's frame, as
 # `advance_prepared` binds it) fills the caller's gradient. Once warm, with the model, the sizes and the chart the same,
-# it allocates nothing with the chart off, and with the chart on nothing beyond the frame kernel's own prepared
-# transition: also alternating, and after new numbers in the same control vector. Each worker's frame keeps its own
-# storage, and the owning call still hands back arrays of the caller's own. An analytic Gaussian: the chart below puts
-# the first effect at half scale.
+# it allocates nothing, with the chart off or on: also alternating, and after new numbers in the same control vector.
+# Each worker's frame keeps its own storage, and the owning call still hands back arrays of the caller's own. An
+# analytic Gaussian: the chart below puts the first effect at half scale.
 function frame_gaussian!(g, x)
     v = 0.0
     @inbounds for i in eachindex(x)
@@ -69,19 +68,17 @@ end
             oracle(out, points[1] .+ 1.0, chart)
             @test owned[2] == kept
         end
-        # The frame kernel's prepared transition alone, on the same chart: the callback adds nothing to it.
+        # The frame kernel's prepared transition alone, on the same chart, then the callback around it. The transition is
+        # taken out of the state first: read from its untyped field, each call would box its arguments.
         state = n.frame.call
         c = ext.few_frame_chart!(state, chart)
-        kernel(r) = transition!(ext._few_frame_prepared(state); r, dl = c.dl, UF = c.UF, e = c.e, B = c.B, DF = c.DF,
-                                cm = c.m, cL = c.Lp, data = (;))
-        own = warmed_bytes(kernel, points)
+        prepared = ext._few_frame_prepared(state)
+        kernel(r) = transition!(prepared; r, dl = c.dl, UF = c.UF, e = c.e, B = c.B, DF = c.DF, cm = c.m, cL = c.Lp,
+                                data = (;))
+        @test warmed_bytes(kernel, points) == 0
         @test warmed_bytes(r -> oracle(out, r, cold), points) == 0
-        @test warmed_bytes(r -> oracle(out, r, chart), points) <= own
-        @test warmed_bytes(r -> (oracle(out, r, cold); oracle(out, r, chart)), points) <= own
-        # The transition itself still allocates: ReactiveKernels' nonallocating preparation runs the chart's tuple-valued
-        # and nesting `@traceable` helpers (`few_parts`, `few_to_model`, `few_cotangents`, ...) natively (ReactiveKernels
-        # snag `prepare-nonalloc-131b52fd`).
-        @test_broken own == 0
+        @test warmed_bytes(r -> oracle(out, r, chart), points) == 0
+        @test warmed_bytes(r -> (oracle(out, r, cold); oracle(out, r, chart)), points) == 0
 
         # New numbers in the same vector take effect at once, and are unpacked once.
         moved = copy(chart)
@@ -92,7 +89,7 @@ end
         fresh(gw, points[1], moved)
         @test oracle(out, points[1], moved) == want != before
         @test out == gw
-        @test warmed_bytes(r -> oracle(out, r, moved), points) <= own
+        @test warmed_bytes(r -> oracle(out, r, moved), points) == 0
 
         # Two workers, each with its own frame: interleaved calls give each its own numbers and touch no other's
         # buffers or the caller's retained results.
@@ -106,7 +103,7 @@ end
         @test out == retained
         @test a == oracle2(out2, points[1], chart) && out2 == retained
         @test b == oracle(out, points[2], chart)
-        @test warmed_bytes(r -> (oracle(out, r, chart); oracle2(out2, r, cold)), points) <= own
+        @test warmed_bytes(r -> (oracle(out, r, chart); oracle2(out2, r, cold)), points) == 0
         @test (points, chart, cold) == frozen
     end
 end
