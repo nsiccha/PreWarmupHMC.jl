@@ -669,9 +669,13 @@ function PreWarmupHMC.centre_picks(t::Target, control::AbstractVector)
 end
 
 # The chart a frame state last evaluated in: `chart` unpacked from the numbers in `control` (empty before the first).
+# `control` is the state's own vector: only `few_frame_chart!` writes it, together with `chart`, and it is handed out only
+# as the control of a call that returns before the state's next (`bound_control`). `version` counts the charts unpacked:
+# the same version is the same numbers.
 mutable struct FewChartCache
     control::Vector{Float64}
     chart::FewChart
+    version::Int
 end
 
 # The few chart's frame density for one target, prepared on first use. Its calls come one at a time, as its prepared
@@ -717,16 +721,27 @@ function _same_numbers(a::AbstractVector, b::AbstractVector)
     true
 end
 
-# The chart of `control`, unpacked once for its numbers: a new chart, or new numbers in the same vector, unpack again.
+# The chart of `control`, unpacked once for its numbers: a new chart, or new numbers in the same vector, unpack again. Only
+# the state's own vector is taken without reading it; a caller's is compared to its last number at every call.
 function few_frame_chart!(s::FewFrameState, control::AbstractVector)
     c = s.cache
-    if !_same_numbers(c.control, control)
+    if control !== c.control && !_same_numbers(c.control, control)
+        c.version += 1
         c.chart = few_chart_of(control, s.J, s.K, s.p)
         resize!(c.control, length(control))
         copyto!(c.control, control)
     end
     c.chart
 end
+
+# `bound_control` (online_nuts.jl): the numbers of `control` checked here, once, and the state's own vector of them.
+function bound_control(s::FewFrameState, control::AbstractVector, scratch::Vector{Float64})
+    sized_control(control, scratch)
+    control[1] == 0 && return copyto!(scratch, control)
+    few_frame_chart!(s, control)
+    s.cache.control
+end
+chart_cache(s::FewFrameState) = s.cache
 
 # The frame density and its gradient at `r`, the gradient written into `gradient` and nothing else kept: what a NUTS
 # leaf and the step-size search ask for (`NativeFrameOracle`). No output leaves the prepared method's own buffers but the
@@ -772,7 +787,7 @@ function online_frame_function(@nospecialize(t::Target), family::FewChartFamily)
     K = few_family_width(t, family)
     empty = FewChart(zeros(0), zeros(0, 0), zeros(0), zeros(0, 0), zeros(0), zeros(0, 0), zeros(0, 0))
     NativeFrameFunction(FewFrameState(t, J, p, d, Kb, family.centre_slots, K, Ref{Any}(nothing), ReentrantLock(),
-                                      FewChartCache(Float64[], empty), Ref(0.0)))
+                                      FewChartCache(Float64[], empty, 0), Ref(0.0)))
 end
 
 struct FewChartMaps

@@ -1047,7 +1047,7 @@ version = "0.2.4"
 deps = ["ADTypes", "DifferentiationInterface", "Enzyme", "LineSearches", "LinearAlgebra", "PrecompileTools", "Preferences", "ReactiveKernels", "ReactiveKernelsPPL", "Serialization", "Statistics"]
 path = "../.."
 uuid = "43c545f7-d0b4-41fe-bd80-6887ff200c43"
-version = "0.1.60"
+version = "0.1.66"
 weakdeps = ["ReactiveKernelMethods", "Treebars", "WarmupHMC"]
 
     [deps.PreWarmupHMC.extensions]
@@ -1167,11 +1167,11 @@ version = "0.1.76"
 
 [[deps.ReactiveKernels]]
 deps = ["DiffRules", "DifferentiationInterface", "EnzymeCore", "InteractiveUtils", "InverseFunctions", "LinearAlgebra", "LogExpFunctions", "OutputSignatures", "PrecompileTools", "Preferences", "Profile", "Random", "Random123", "RuntimeGeneratedFunctions", "SHA", "SLEEFPirates", "Treebars"]
-git-tree-sha1 = "20381a63b3e62ad5212bd4ef84c9f675adcdd099"
-repo-rev = "38c56c4e1ed18ec18fd3a0399470525bb18c6ada"
+git-tree-sha1 = "a887e6cda24c06421bcf6ee9e74597a30728dfdf"
+repo-rev = "1142acac85598b4fdb1846391122a547c55daaec"
 repo-url = "https://github.com/nsiccha/ReactiveKernels.jl.git"
 uuid = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
-version = "0.2.195"
+version = "0.2.209"
 
     [deps.ReactiveKernels.extensions]
     ReactiveKernelsAbstractFFTsExt = "AbstractFFTs"
@@ -1203,12 +1203,12 @@ version = "0.2.195"
 
 [[deps.ReactiveKernelsDistributionKernels]]
 deps = ["LinearAlgebra", "LogExpFunctions", "ReactiveKernels", "SpecialFunctions"]
-git-tree-sha1 = "82565053c959f1e784fff9f72ff9b31c90cbeb41"
-repo-rev = "38c56c4e1ed18ec18fd3a0399470525bb18c6ada"
+git-tree-sha1 = "6f9a32032aec1e18e868df11a012fb2f7ea0243e"
+repo-rev = "1142acac85598b4fdb1846391122a547c55daaec"
 repo-subdir = "packages/ReactiveKernelsDistributionKernels"
 repo-url = "https://github.com/nsiccha/ReactiveKernels.jl.git"
 uuid = "4b169cd9-fc12-43fd-ba39-43e54ed8db7a"
-version = "0.1.39"
+version = "0.1.41"
 
 [[deps.ReactiveKernelsPPL]]
 deps = ["Compat", "DataAPI", "LinearAlgebra", "LogExpFunctions", "MutatingFunctions", "PrecompileTools", "ReactiveKernels", "ReactiveKernelsDistributionKernels", "Serialization", "SparseArrays", "SpecialFunctions", "Statistics", "Treebars"]

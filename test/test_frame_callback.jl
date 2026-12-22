@@ -110,3 +110,153 @@ end
         @test (points, chart, cold) == frozen
     end
 end
+
+# A control that counts how often a number of it is read.
+mutable struct ReadCount{N} <: AbstractArray{Float64,N}
+    data::Array{Float64,N}
+    reads::Int
+end
+Base.size(v::ReadCount) = size(v.data)
+Base.IndexStyle(::Type{<:ReadCount}) = IndexLinear()
+Base.getindex(v::ReadCount, i::Int) = (v.reads += 1; v.data[i])
+
+# A call that stays in one chart (a step-size search, a segment, a leapfrog step of the entries) reads the control's
+# numbers once, before its first gradient (`bound_control`). Its gradients read nothing of it, and the next call sees
+# every change the caller made meanwhile, to the last number.
+@testset "a chart bound for one call" begin
+    ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
+    P = PreWarmupHMC
+    for (p, J) in ((3, 12), (70, 90))
+        d = p + J
+        t = P.Target(string.(1:d), p+1:d, ones(J), frame_gaussian!, frame_prior!, frame_pullback!; coupled = trues(J))
+        family = P.default_family(t)
+        segment() = P.segment_online_nuts(t; family, max_depth = 3)
+        n = segment()
+        state = n.frame.call
+        cold = ext.online_default_control(t, family)
+        L = length(cold)
+        chart = copy(cold)
+        chart[1] = 1.0
+        chart[2] = 3.0
+        # the last number the chart reads, a scale of the shared coordinates' factor (a wide chart's has unused numbers
+        # after it): moved, it moves the density
+        at = p > 64 ? L - p + 8 : L
+        moved = copy(chart)
+        moved[at] = 0.5
+        @test ext.few_control_valid(chart, J, p) && ext.few_control_valid(moved, J, p)
+        fresh(control, r) = (g = zeros(d); (ext.NativeFrameOracle(segment().frame)(g, r, control), g))
+        r, out, scratch = sin.(0.25 .* (1:d)), zeros(d), fill(NaN, L)
+        oracle = ext.NativeFrameOracle(n.frame)
+
+        control = ReadCount(copy(chart), 0)
+        bound = ext.bound_control(n.frame, control, scratch)
+        @test bound == chart && bound !== control.data
+        control.reads = 0
+        @test ext.bound_control(n.frame, control, scratch) === bound
+        @test control.reads <= L + 1
+        # the bound control is the state's own: taken without comparing it, for the same numbers as the caller's
+        control.reads = 0
+        for _ in 1:5
+            @test (oracle(out, r, bound), copy(out)) == fresh(chart, r)
+        end
+        @test control.reads == 0
+        # an unbound call still compares every number, and finds a change of the last one in the same vector
+        control.reads = 0
+        oracle(out, r, control)
+        @test control.reads >= L
+        control.data[at] = moved[at]
+        @test (oracle(out, r, control), copy(out)) == fresh(moved, r) != fresh(chart, r)
+        control.data[at] = chart[at]
+        @test ext.bound_control(n.frame, control, scratch) == chart
+        control.data[at] = moved[at]
+        rebound = ext.bound_control(n.frame, control, scratch)
+        @test rebound == moved && (control.data[end] += 0.125; ext.bound_control(n.frame, control, scratch)[end] ==
+                                                                 control.data[end])
+        control.data[end] -= 0.125
+        rebound = ext.bound_control(n.frame, control, scratch)
+        @test rebound == moved && (oracle(out, r, rebound), copy(out)) == fresh(moved, r)
+        # no chart: the numbers in `scratch`, and the kept chart stays
+        @test ext.bound_control(n.frame, cold, scratch) === scratch == cold
+        @test state.cache.control == moved
+        @test ext.bound_control(identity, chart, scratch) === scratch == chart
+        for control in (chart, cold), frame in (n.frame, identity)
+            @test_throws DimensionMismatch ext.bound_control(frame, control[1:end-1], scratch)
+        end
+
+        # The entries' leapfrog step takes the chains' charts as columns of one matrix, which it leaves alone. Two chains
+        # with charts of their own and one without, interleaved: each has the step a worker of its own gives for its
+        # control alone. Then the same after one number of a column changes in place.
+        worker() = (m = segment(); ext.advance_bindings(ext.advance_prepared(m, 0), m, zeros(L)))
+        shared_worker = worker()
+        pinned = hcat(chart, moved, cold)
+        tree = ext.nuts_advance_state(zeros(d), 3; rule = n.rule)
+        v = ext.nuts_variates(1, 1, 1, d, 3)
+        function leaf(w, pinned, c; trajectory = 1, start = fresh(pinned[:, c], r))
+            step = pinned[1, c] == 0 ? w.advance_model : w.advance_frame
+            deepcopy(step(tree, v, 1, r, start..., 0.1, ones(d), zeros(d, 0), zeros(0), pinned, c, trajectory, t.effects,
+                          t.shared, t.form, (;), 3, 1000.0))
+        end
+        for _ in 1:2
+            before = copy(pinned)
+            alone = [leaf(worker(), pinned[:, c:c], 1) for c in 1:3]
+            @test alone[1] != alone[2] != alone[3]
+            for c in (1, 2, 3, 2, 1, 1, 3)
+                @test isequal(leaf(shared_worker, pinned, c), alone[c])
+            end
+            @test pinned == before
+            pinned[at, 1] = 0.75
+        end
+
+        # Under a native entry's call (`owning_charts`), which writes a column only with a new trajectory number, a
+        # trajectory's chart is read at its first step and not again.
+        counted = ReadCount(hcat(chart, chart, moved, cold), 0)
+        starts = [fresh(counted.data[:, c], r) for c in 1:4]
+        alone = [leaf(worker(), counted.data[:, c:c], 1; start = starts[c]) for c in 1:4]
+        w = worker()
+        function reads(c, trajectory)
+            counted.reads = 0
+            @test isequal(leaf(w, counted, c; trajectory, start = starts[c]), alone[c])
+            counted.reads
+        end
+        # `leaf` itself reads a flag before the step
+        ext.owning_charts(w.advance_frame) do
+            @test reads(1, 5) >= L
+            @test all(reads(1, 5) <= 1 for _ in 1:3)
+            @test reads(2, 5) >= L                          # another chain, the same chart
+            @test reads(1, 5) <= 1 && reads(2, 5) <= 1
+            @test reads(4, 5) <= 1 && reads(1, 5) <= 1      # a chain without a chart leaves the others' alone
+            @test reads(3, 5) >= 2                          # a chain on another chart takes the frame's place,
+            @test reads(1, 5) >= 2 && reads(2, 5) >= L      # so the others are checked again
+            @test reads(1, 5) <= 1 && reads(2, 5) <= 1
+            # the next trajectory is pinned to new numbers: only the last one read differs
+            counted.data[:, 1] = moved
+            starts[1], alone[1] = starts[3], alone[3]
+            @test reads(1, 6) >= 2 && reads(1, 6) <= 1
+        end
+        # Outside such a call, and at the start of the next, the same trajectory's numbers may have changed.
+        for owned in (false, true)
+            counted.data[:, 1] = owned ? moved : chart
+            starts[1], alone[1] = starts[owned ? 3 : 2], alone[owned ? 3 : 2]
+            owned ? ext.owning_charts(() -> (@test reads(1, 6) >= 2), w.advance_frame) : (@test reads(1, 6) >= 2)
+        end
+        @test reads(1, 6) >= L && reads(1, 6) >= L
+        # an entry that throws gives the charts up
+        @test_throws ErrorException ext.owning_charts(() -> (reads(1, 6); error("stop")), w.advance_frame)
+        @test !w.advance_frame.charts.owned && reads(1, 6) >= L
+        @test ext.owning_charts(() -> 7, identity) == 7
+
+        # A segment and a step-size search on one frame, before and after the caller's vector changes in place.
+        mine = copy(chart)
+        search = ext.NativeSearchCall(ext.online_native_search(t, n.frame, L, 0), L, true)
+        run_segment(m, control) = ext.segment_run(m, r, fresh(control, r)..., 0.1, control, 7, 1, 2)
+        run_search(s, control) = s(cos.(1.0:d), r, ones(d), zeros(d, 0), zeros(0), (; control),
+                                   ext.online_search_settings(0.8), 0.1, 0.8, 220, 1e6, 1e-250, 1e-290)
+        for number in (chart[at], moved[at], 0.25)
+            mine[at] = number
+            other = ext.NativeSearchCall(ext.online_native_search(t, segment().frame, L, 0), L, true)
+            @test isequal(run_segment(n, mine), run_segment(segment(), copy(mine)))
+            @test run_search(search, mine) == run_search(other, copy(mine))
+            @test mine[at] == number && deleteat!(copy(mine), at) == deleteat!(copy(chart), at)
+        end
+    end
+end

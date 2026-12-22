@@ -45,10 +45,17 @@ const TREE_STATE = (TREE_PINNED..., :Ttree)
 const TREE_ENTRIES = (:Tt,)
 const TREE_COLUMNS = (:Tcontrol, :Tim, :TU, :TS, :Ttree)
 
-# The one-step NUTS's arguments, in the order the entries call `advance_model` and `advance_frame`, and its result.
+# The one-step NUTS's arguments, in its own order, and its result.
 const ADVANCE_ARGUMENTS = (:tree, :variates, :transition, :position, :logdensity, :gradient, :step_size,
                            :inverse_mass, :metric_directions, :metric_variances, :control, :max_depth,
                            :divergence_threshold)
+# What the entries call `advance_model` and `advance_frame` with: the same, but for the chart's control, which is chain
+# `chain`'s column of the pinned ones (`Tcontrol`) and the fields that go with it (`FRAME_FIELDS`). `trajectory` is the
+# number the column was pinned under (`Tt`), which tells a native leaf that it has not changed. The matrix is passed
+# as it is: copying the column out would move the whole control several times at each leapfrog step, and a wide chart's is
+# much longer than the position.
+const LEAF_ARGUMENTS = (ADVANCE_ARGUMENTS[1:10]..., :pinned, :chain, :trajectory, :effects, :shared, :form, :data,
+                        ADVANCE_ARGUMENTS[12:13]...)
 const ADVANCE_RESULT = (:tree, :position, :logdensity, :gradient, :done, :n_states, :depth, :diverged,
                         :acceptance_rate)
 

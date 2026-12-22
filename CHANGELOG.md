@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.66
+
+- Sampling with a chart whose cells have centre features no longer spends most of its time checking arrays for shared
+  memory. Each gradient calls ReactiveKernels' prepared pullback once, and before 0.2.209 its checks allocated and grew
+  quadratically with the number of data values bound to the model. On a 36-parameter model with 391 bound values, 17
+  coupled effects and four chains on one CPU, a warmed gradient of the chart takes 0.14 to 0.18 ms, from 4.0 to 5.1 ms,
+  and steady sampling runs 2,900 to 4,600 gradients per second, from 160 to 180. Draws are identical. This requires
+  ReactiveKernels 0.2.209 or later.
+
+## 0.1.65
+
+- A chart's packed control is no longer copied and reread at every NUTS leapfrog step. The entries pass each chain's
+  pinned chart to the leapfrog step where it is, instead of copying it out several times a step, and check its numbers
+  at the first step of each trajectory in a call, not at every step. A step-size search and a NUTS segment check them
+  once, before their first gradient. Every separate call still compares the whole control bit for bit, so new numbers
+  in the same vector, also only the last one, take effect at the next call. Draws are unchanged. The closed
+  `advance_model` and `advance_frame` bindings take the pinned controls, the chain and its trajectory's number in place
+  of the record `fc`: regenerate emitted entries together with their bindings.
+
 ## 0.1.64
 
 - A `Target`'s replicates reuse its validated cells and centre layout, and prepare only their own queries

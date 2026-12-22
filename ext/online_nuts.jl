@@ -40,6 +40,81 @@ function (o::NativeFrameOracle)(gradient, q, ctrl)::Float64
     Float64(v[1])
 end
 
+# The control to run a native method with that evaluates `frame` in one chart until it returns: a step-size search, a
+# segment, a leapfrog step. The few chart's frame (few_family.jl) checks the numbers of `control` once, here, and gives its
+# own vector of them, whose chart its gradients then take without reading a number of it. Any other frame, and a control
+# without a chart, gets `control`'s numbers in `scratch`. The result is for that one call: the frame's next chart
+# overwrites it. `control` may be a view, and may change after the call. `scratch` has the length the method takes.
+bound_control(frame, control::AbstractVector, scratch::Vector{Float64}) = copyto!(scratch, sized_control(control, scratch))
+sized_control(control, scratch) = length(control) == length(scratch) ? control : throw(DimensionMismatch(
+    "this method runs on a chart control of $(length(scratch)) numbers and was handed $(length(control))"))
+bound_control(f::NativeFrameFunction, control::AbstractVector, scratch::Vector{Float64}) =
+    bound_control(f.call, control, scratch)::Vector{Float64}
+
+# The one chart a frame keeps unpacked, as `(; control, version)`: its own vector of the chart's numbers and a count that
+# grows with each new chart. `nothing` for a frame that keeps none.
+chart_cache(frame) = nothing
+chart_cache(f::NativeFrameFunction) = chart_cache(f.call)
+
+# The chains' charts as the entries' leapfrog steps take them: chain c's is column c of `pinned`. A step is one gradient, so
+# checking its column at each step would read the whole chart for each gradient. While a native entry runs (`owned`,
+# `owning_charts`), only that call writes `pinned`: it pins a column when it starts the chain's trajectory
+# (`ROUTINE_BEGIN`), under a number the chain has not had in the call, and leaves it alone until the next. There a column
+# is checked at its trajectory's first step, and again only when the frame has taken another chart since. `trajectory` and
+# `version` hold each chain's trajectory and `cache`'s version at its last check (version 0: none). Any other call may have
+# changed numbers, under the same trajectory too, and has its column checked to the last number.
+mutable struct PinnedCharts
+    frame::Any
+    cache::Any
+    scratch::Vector{Float64}
+    owned::Bool
+    trajectory::Vector{Int}
+    version::Vector{Int}
+end
+PinnedCharts(frame, L::Integer) = PinnedCharts(frame, chart_cache(frame), zeros(L), false, Int[], Int[])
+
+pinned_control!(h::PinnedCharts, pinned, c::Int, trajectory::Int)::Vector{Float64} =
+    h.owned ? owned_control!(h, h.cache, pinned, c, trajectory) : bound_control(h.frame, view(pinned, :, c), h.scratch)
+owned_control!(h::PinnedCharts, ::Nothing, pinned, c, trajectory) = bound_control(h.frame, view(pinned, :, c), h.scratch)
+function owned_control!(h::PinnedCharts, cache, pinned, c, trajectory)
+    if length(h.version) != size(pinned, 2)
+        resize!(h.trajectory, size(pinned, 2))
+        fill!(resize!(h.version, size(pinned, 2)), 0)
+    end
+    h.version[c] != 0 && h.version[c] == cache.version && h.trajectory[c] == trajectory && return cache.control
+    control = bound_control(h.frame, view(pinned, :, c), h.scratch)
+    h.trajectory[c] = trajectory
+    h.version[c] = control === cache.control ? cache.version : 0
+    control
+end
+
+# The entries' leapfrog step in the chains' charts (`advance_frame`, `LEAF_ARGUMENTS`).
+struct PinnedLeaf{F} <: Function
+    leaf::F
+    charts::PinnedCharts
+end
+function (l::PinnedLeaf)(tree, v, column, r, f, g, step, inverse_mass, U, S, pinned, chain, trajectory, effects, shared,
+                         form, data, D, threshold)
+    l.leaf(tree, v, column, r, f, g, step, inverse_mass, U, S,
+           pinned_control!(l.charts, pinned, Int(chain), Int(trajectory)), D, threshold)
+end
+
+# `run()`, a native entry's call whose leapfrog steps are `leaf`'s and that alone holds the pinned charts until it returns
+# (`PinnedCharts`). The next call starts with nothing checked: its record may hold other numbers.
+owning_charts(run, leaf) = run()
+function owning_charts(run, leaf::PinnedLeaf)
+    h = leaf.charts
+    was_owned = h.owned
+    fill!(h.version, 0)
+    h.owned = true
+    try
+        run()
+    finally
+        h.owned = was_owned
+        fill!(h.version, 0)
+    end
+end
+
 """
     ReactiveOnlineNUTS(t; max_depth = 10, rule = :dynamichmc)
 
@@ -187,7 +262,8 @@ function segment_tapes(n::SegmentOnlineNUTS, variates, r, f, g, step, control, c
                                   inverse_mass = collect(Float64, inverse_mass),
                                   metric_directions = convert(Matrix{Float64}, metric_directions),
                                   metric_variances = convert(Vector{Float64}, metric_variances),
-                                  control = collect(Float64, control), n_transitions = k))
+                                  control = bound_control(n.frame, control, zeros(n.control_length)),
+                                  n_transitions = k))
     out = (zeros(d, k), zeros(d, k), zeros(k), zeros(k), zeros(Int, k), zeros(Int, k), zeros(Bool, k))
     NamedTuple{SEGMENT_TRACE}(transition!(prepared.native, out, prepared.oracle; inputs = Tuple(args)))
 end
@@ -269,8 +345,9 @@ function segment_advance(n::SegmentOnlineNUTS, tree, variates, transition, r, f,
                                                   metric_directions, metric_variances, control, divergence_threshold)
 end
 
-# The entries' bindings of it for metrics of the prepared rank: in model coordinates, which take a zero control, and in a
-# chart's frame, with its own. A function of its own, since `a`'s type is known only once it has been prepared.
+# The entries' bindings of it for metrics of the prepared rank (`LEAF_ARGUMENTS`, online_tree.jl): in model coordinates,
+# which take a zero control, and in a chart's frame, with chain `chain`'s own, its column of `pinned` (`PinnedCharts`). A
+# function of its own, since `a`'s type is known only once it has been prepared.
 function advance_bindings(a::PreparedAdvance, n::SegmentOnlineNUTS, model_control::Vector{Float64})
     function leaf(tree, v, column, r, f, g, step, inverse_mass, U, S, control, D, threshold)
         check_advance(n, control, D)
@@ -278,11 +355,10 @@ function advance_bindings(a::PreparedAdvance, n::SegmentOnlineNUTS, model_contro
         (out.tree, out.position, Float64(out.logdensity), out.gradient, Bool(out.done), Int(out.n_states),
          Int(out.depth), Bool(out.diverged), Float64(out.acceptance_rate))
     end
-    advance_model(tree, v, column, r, f, g, step, inverse_mass, U, S, fc, D, threshold) =
+    advance_model(tree, v, column, r, f, g, step, inverse_mass, U, S, pinned, chain, trajectory, effects, shared, form,
+                  data, D, threshold) =
         leaf(tree, v, column, r, f, g, step, inverse_mass, U, S, model_control, D, threshold)
-    advance_frame(tree, v, column, r, f, g, step, inverse_mass, U, S, fc, D, threshold) =
-        leaf(tree, v, column, r, f, g, step, inverse_mass, U, S, fc.control, D, threshold)
-    (; advance_model, advance_frame)
+    (; advance_model, advance_frame = PinnedLeaf(leaf, PinnedCharts(n.frame, length(model_control))))
 end
 
 # `nuts_variates` for the entries, which ask for a transition's variates at each of its leapfrog steps: a chain's last

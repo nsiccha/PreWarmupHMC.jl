@@ -88,6 +88,7 @@ end
 struct NativeSearch <: Function
     ws::Any
     oracle::Any
+    frame::Any
 end
 function (s::NativeSearch)(args...)::Tuple{Float64,Int}
     found = transition!(s.ws, (nothing, nothing), s.oracle; inputs = args)
@@ -109,7 +110,7 @@ function online_native_search(@nospecialize(t::Target), frame, L::Integer, rank:
                                                   metric_directions = zeros(d, rank), metric_variances = ones(rank))
     ws = prepare_julia(program, prototypes; gradient = :eval)
     oracle = bind_julia_oracle(ws, NativeFrameOracle(frame))
-    NativeSearch(ws, oracle)
+    NativeSearch(ws, oracle, frame)
 end
 
 # A prepared method's outputs as a NamedTuple, the arrays copied out of its buffers; one output (a Symbol) bare.
@@ -127,7 +128,8 @@ struct NativeSearchCall <: Function
 end
 function (b::NativeSearchCall)(p, r, inverse_mass, U, S, fc, settings, e, threshold, rounds, most, least,
                                floor)::Tuple{Float64,Int}
-    ctrl = b.charted ? fc.control : zeros(b.L)
+    # one chart for the whole search, so its numbers are read once
+    ctrl = b.charted ? bound_control(b.search.frame, fc.control, zeros(b.L)) : zeros(b.L)
     b.search(p, r, inverse_mass, U, S, ctrl, settings, e, threshold, rounds, most, least, floor)
 end
 
@@ -486,7 +488,7 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol, rank, nu
         pin_control = zeros(L), pin_mass = v, all_U = zeros(d * k_metric), own_control = zeros(L),
         new_PR = v, new_PF = 0.0, new_PG = v, new_Pacc = 0.0, new_Pn = 0, new_Pdiv = false, pin_U = zeros(d * k_metric),
         no_steps = 0, t_c = 0, leaf_count = 0, leaf_variates = tapes(1, D), q_c = v, lp_c = 0.0, g_c = v, im_c = v,
-        U_flat = zeros(d * k_metric), S_c = zeros(k_metric), U_c = zeros(d, k_metric), control_c = zeros(L), fc_c = fc,
+        U_flat = zeros(d * k_metric), S_c = zeros(k_metric), U_c = zeros(d, k_metric), pinned_flag = 0.0,
         leaf_column = 0, pinned = zeros(L), pfc = fc, from_pinned = (zeros(1, d), zeros(1, d), zeros(1)),
         land_X = zeros(1, d), land_GX = zeros(1, d), land_LP = zeros(1), cfc = fc, lands = false, into_now = frame(1),
         tree_hints(d, k_metric, D)...,
@@ -754,17 +756,19 @@ function online_group_entries(step_inputs, bindings, q)
     # The entries read the model's `data`, which `prepare_with_data` declares the same for every call of a run (so one
     # preparation runs any dataset of the model, as `online_step`'s does).
     (; group, coordinate, per_chain = (; inputs = GROUP_SLICED, outputs = GROUP_OUTPUTS),
-     steppers = GroupSteppers(C -> prepare_with_data(C == q.C ? group : first(group_of(C))), Dict{Int,Any}(), ReentrantLock()),
+     steppers = GroupSteppers(C -> prepare_with_data(C == q.C ? group : first(group_of(C))), Dict{Int,Any}(),
+                              ReentrantLock(), bindings.advance_frame),
      coordinate_prepared = q.prepare ? prepare_with_data(coordinate) : nothing, out0, group_inputs)
 end
 
 # The group entry prepared natively, by the number of chains it steps: a preparation fixes every input's axes. Each is
 # made when a group of its size first runs, and then kept. The preparations, and the model's native functions that all
-# of them call, work in buffers of their own, so `lock` is held while a group runs.
+# of them call, work in buffers of their own, so `lock` is held while a group runs. `leaf` is their `advance_frame`.
 struct GroupSteppers
     prepare::Any
     prepared::Dict{Int,Any}
     lock::ReentrantLock
+    leaf::Any
 end
 with_stepper(f, s::GroupSteppers, C::Int) =
     lock(() -> f(get!(() -> s.prepare(C), s.prepared, C)), s.lock)
@@ -811,7 +815,7 @@ function group_worker(E::OnlineEntries, @nospecialize(t::Target))
     bindings = (; variates = native_variates(), advance_model, advance_frame, maps.model_rows, maps.frame_rows, maps.sits)
     step_inputs = entry_part(E, :step, :inputs)
     GroupWorker(GroupSteppers(C -> prepare_with_data(first(online_group_entry(step_inputs, bindings, q, C))),
-                              Dict{Int,Any}(), ReentrantLock()))
+                              Dict{Int,Any}(), ReentrantLock(), advance_frame))
 end
 
 # One group's step on `steppers` (`E`'s own, or a worker's): the inputs cut from `record` for `chains` as
@@ -819,7 +823,7 @@ end
 function group_step(steppers::GroupSteppers, E::OnlineEntries, seeds, record::NamedTuple, chains; data)
     inputs = online_group_inputs(E, seeds, record, chains; data)
     with_stepper(steppers, length(inputs.seeds)) do prepared
-        outputs_of(transition!(prepared; inputs...), GROUP_OUTPUTS)
+        outputs_of(owning_charts(() -> transition!(prepared; inputs...), steppers.leaf), GROUP_OUTPUTS)
     end
 end
 
@@ -1103,8 +1107,10 @@ function PreWarmupHMC.online_step(E::OnlineEntries, seeds::AbstractVector{<:Inte
     record = merge(E.reports0, state)
     names = (ONLINE_STATE..., ONLINE_REPORTS...)
     rule = online_carried_rule(E, carried)
-    out = transition!(E.step_prepared; seeds = collect(Int64, seeds), defer_thinned, stop, data, rule...,
-                      NamedTuple{names}(map(k -> record[k], names))...)
+    out = owning_charts(E.bindings.advance_frame) do
+        transition!(E.step_prepared; seeds = collect(Int64, seeds), defer_thinned, stop, data, rule...,
+                    NamedTuple{names}(map(k -> record[k], names))...)
+    end
     outputs_of(out, ONLINE_STATE), outputs_of(out, ONLINE_REPORTS)
 end
 
@@ -1290,6 +1296,24 @@ function unpacking(K, have, outputs, unpack::Symbol)
     PureKernel(getfield(@__MODULE__, name); have, want = wants)
 end
 
+# The one-step NUTS `K` (`ADVANCE_ARGUMENTS`) as the entries call it (`LEAF_ARGUMENTS`): its `control` is made from chain
+# `chain`'s column of the pinned ones by `record`, the entries' own (`online_frame_control`) or the family's `unpack`.
+function leaf_kernel(K, record::Symbol)
+    kname, name = gensym(:online_leaf_kernel), gensym(:online_leaf)
+    Core.eval(@__MODULE__, :(const $kname = $K))
+    wants = Tuple(Symbol(:out_, o) for o in ADVANCE_RESULT)
+    body = Any[:(pinned_control = online_column(pinned, chain)),
+               :(control = $record(pinned_control, $(FRAME_FIELDS...))),
+               :(res = $kname($(ADVANCE_ARGUMENTS...)))]
+    for (w, o) in zip(wants, ADVANCE_RESULT)
+        push!(body, :($w = res.$o))
+    end
+    Core.eval(@__MODULE__, :(ReactiveKernels.@kernel $name($(LEAF_ARGUMENTS...)) = begin
+        $(body...)
+    end))
+    PureKernel(getfield(@__MODULE__, name); have = LEAF_ARGUMENTS, want = wants)
+end
+
 # Adapt a model kernel `k` to accept a trailing `data` input when the caller passed a legacy data-free kernel
 # (`has_data == false` and `k.have` omits `:data`).
 function adapt_data_kernel(k::PureKernel, expected_have::Tuple, has_data::Bool, role::Symbol)
@@ -1400,15 +1424,15 @@ function PreWarmupHMC.online_closed_bindings(@nospecialize(t::Target), model; ch
                                 max_depth = Int(max_depth), divergence_threshold = 1000.0,
                                 metric_directions = zeros(d, rank), metric_variances = ones(rank))
         K.have == ADVANCE_ARGUMENTS || throw(ArgumentError(
-            "the entries call the one-step NUTS with $(ADVANCE_ARGUMENTS), but it takes $(K.have)"))
+            "the entries' leapfrog step (`leaf_kernel`) calls the one-step NUTS with $(ADVANCE_ARGUMENTS), but it takes $(K.have)"))
         K.spec
     end
     # The step-size search's portable entry (`nuts_step_size_search_kernel`), its result read as a tuple likewise.
     search(target, control) = online_search_kernel(target, d, control, rank).spec
     variates = nuts_variates_kernel()
     (; variates,
-       advance_model = tupled(advance(vg_model, fc), ADVANCE_ARGUMENTS, ADVANCE_RESULT),
-       advance_frame = unpacking(advance(chart.vg_frame, chart.record), ADVANCE_ARGUMENTS, ADVANCE_RESULT, unpack),
+       advance_model = leaf_kernel(advance(vg_model, fc), :online_frame_control),
+       advance_frame = leaf_kernel(advance(chart.vg_frame, chart.record), unpack),
        search_model = tupled(search(vg_model, fc), SEARCH_ARGUMENTS, SEARCH_FOUND),
        search_frame = unpacking(search(chart.vg_frame, chart.record), SEARCH_ARGUMENTS, SEARCH_FOUND, unpack),
        vg_model, vg_frame = unpacking(chart.vg_frame.spec, (:position, :control), (:logdensity, :gradient), unpack),

@@ -1065,16 +1065,15 @@ const ROUTINE_ADVANCE = :(advance!(c) = begin
     U_flat = online_column(TU, c)
     S_c = online_column(TS, c)
     U_c = online_unvec(U_flat, dim, length(S_c))
-    control_c = online_column(Tcontrol, c)
-    fc_c = online_frame_control(control_c, effects, shared, form, data)
     leaf_column = 1
     threshold = 1000.0
-    if control_c[1] != 0.0
-        leaf = advance_frame(tree_c, leaf_variates, leaf_column, q_c, lp_c, g_c, step_c, im_c, U_c, S_c, fc_c,
-                             max_depth, threshold)
+    pinned_flag = Tcontrol[1, c]
+    if pinned_flag != 0.0
+        leaf = advance_frame(tree_c, leaf_variates, leaf_column, q_c, lp_c, g_c, step_c, im_c, U_c, S_c, Tcontrol, c,
+                             t_c, effects, shared, form, data, max_depth, threshold)
     else
-        leaf = advance_model(tree_c, leaf_variates, leaf_column, q_c, lp_c, g_c, step_c, im_c, U_c, S_c, fc_c,
-                             max_depth, threshold)
+        leaf = advance_model(tree_c, leaf_variates, leaf_column, q_c, lp_c, g_c, step_c, im_c, U_c, S_c, Tcontrol, c,
+                             t_c, effects, shared, form, data, max_depth, threshold)
     end
     tree_new = online_tree_pack(leaf[1])
     Ttree[:, c] = tree_new
