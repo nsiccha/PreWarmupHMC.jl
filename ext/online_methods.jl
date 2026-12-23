@@ -1658,22 +1658,6 @@ end
     out
 end
 
-# Statistics.median: the middle number, or the mean of the two middle ones as `x / 2 + y / 2`; NaN if any is NaN. The
-# order is ReactiveKernelMethods' heap sort of indices: JAX has no `median` of values a method computed yet.
-@traceable function online_median(v)
-    n = length(v)
-    bad = false
-    for i in 1:n
-        bad = bad | isnan(v[i])
-    end
-    o = heap_sortperm(v, n)
-    lo = div(n, 2)
-    a = v[o[max(lo, 1)]]
-    b = v[o[lo+1]]
-    m = 2 * lo == n ? a / 2 + b / 2 : b
-    bad ? NaN : m
-end
-
 # The last `n` numbers: the oldest dropped and `x` put last when `push` holds.
 @traceable function online_ring_push(ring, x, push)
     n = length(ring)
@@ -2210,7 +2194,7 @@ end
     clean = taken & watching & isfinite(loss)
     next_ring = online_ring_push(ring, loss, clean)
     next_losses = ifelse(watching, old_losses + ifelse(clean, 1.0, 0.0), 0.0)
-    smooth = online_median(next_ring)
+    smooth = median(next_ring)
     moves = clean & (next_losses >= flat_segments) & ((old_since < 0.0) | (smooth < (1.0 - flat_tol) * old_mark))
     next_mark = ifelse(moves, smooth, ifelse(watching, old_mark, 0.0))
     next_since = ifelse(moves, transitions, ifelse(watching, old_since, -1.0))

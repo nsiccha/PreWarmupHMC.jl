@@ -16,8 +16,9 @@ using PreWarmupHMC: online_training_weights, online_select_chart,
 import ReactiveKernels
 using ReactiveKernels: @traceable
 using ReactiveKernelMethods
-using ReactiveKernelMethods: @kernel, heap_sortperm, normal_quantile, normalized_log_weights
+using ReactiveKernelMethods: @kernel, normal_quantile, normalized_log_weights
 using LinearAlgebra: dot, norm
+using Statistics: median
 
 # How many step lengths one direction can be tried at: 17 while the bracket doubles, 10 while it shrinks, 60 halvings.
 const TRIED = 87

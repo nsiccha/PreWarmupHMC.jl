@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.76
+
+- Works with ReactiveKernelMethods 0.1.93. That version removed `heap_sortperm`, an unexported function that one line of
+  this package used, so the ReactiveKernelMethods extension no longer compiled beside it. The hand-written median that
+  needed it is gone, and the warm-up calls `Statistics.median`, which gives the same numbers. ReactiveKernelMethods
+  0.1.90 to 0.1.92 are still admitted.
+- Requires ReactiveKernels 0.2.261, the first version that translates `median` of computed values to JAX.
+
 ## 0.1.75
 
 - On macOS the automatic memory budget of a chart run now counts cached files and purgeable memory as available. Until

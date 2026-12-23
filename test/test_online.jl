@@ -1971,7 +1971,7 @@ end
 
                 # Legacy data-free model auto-adaptation when data === NamedTuple() and refusal when data is non-empty
                 @eval ReactiveKernels.@kernel _test_leg_dens(x) = begin; res = toyc_vg(x); lp = res[1]; gx = res[2]; end
-                @eval ReactiveKernels.@kernel _test_leg_pr(q) = begin; res = toyc_prior_f(q); mu = res[1]; ls = res[2]; lambda = res[3]; end
+                @eval ReactiveKernels.@kernel _test_leg_pr(q) = begin; res = toyc_prior_f(q); mu = res[1]; ls = res[2]; lambda = 0.0; end
                 @eval ReactiveKernels.@kernel _test_leg_pb(q, cmu, cls, clambda) = begin; out = toyc_pull(q, cmu, cls); end
                 @eval ReactiveKernels.@kernel _test_leg_prr(X) = begin; res = toyc_prior_rows_f(X); MU = res[1]; LS = res[2]; LAM = res[3]; end
                 @eval ReactiveKernels.@kernel _test_leg_pbr(X, CMU, CLS, CL) = begin; OUT = toyc_pull_rows(X, CMU, CLS); end

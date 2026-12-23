@@ -146,7 +146,7 @@ end
     for c in 1:C
         v[c] = 1.0 * kept[c]
     end
-    med = floor(online_median(v))
+    med = floor(median(v))
     (med >= mark + look, look * floor(med / look))
 end
 

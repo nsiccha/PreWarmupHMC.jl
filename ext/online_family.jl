@@ -180,7 +180,7 @@ end
     out[7] = NaN
     if length(effect_loss) > 0
         out[1] = online_maximum(effect_loss)
-        out[2] = online_median(effect_loss)
+        out[2] = median(effect_loss)
         out[6] = online_minimum(rho)
         out[7] = online_maximum(rho)
     end

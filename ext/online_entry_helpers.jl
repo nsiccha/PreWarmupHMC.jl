@@ -543,7 +543,7 @@ end
     for c in 1:C
         v[c] = 1.0 * kept[c]
     end
-    m = online_median(v)
+    m = median(v)
     bar = max(8.0, 0.5 * m)
     keep = fill(false, C)
     cut = 0
@@ -764,7 +764,7 @@ const ONLINE_TRACE_FIELDS = ("transition", "step_size_median", "step_size_min", 
         total = total + steps_taken[c]
     end
     out[1] = 1.0 * transitions
-    out[2] = exp(online_median(log_step))
+    out[2] = exp(median(log_step))
     out[3] = exp(online_minimum(log_step))
     out[4] = exp(online_maximum(log_step))
     out[5] = online_mean(acceptance)
@@ -1042,7 +1042,7 @@ end
     for c in 1:C
         own_logs[c] = ifelse(in_chart[c], own_logs[c], -2 * shared)
     end
-    (step, shared, own, online_median(own_logs))
+    (step, shared, own, median(own_logs))
 end
 
 # ---------------------------------------------------------------- chains outside the chart (`in_chart` false)
