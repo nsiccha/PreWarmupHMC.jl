@@ -9,6 +9,7 @@ module PreWarmupHMCWarmupHMCExt
 
 using PreWarmupHMC: PreWarmupHMC, Target, default_family, default_settings, window_size
 using WarmupHMC: WarmupHMC
+using ReactiveKernelMethods: coordinate_ess_rhat, worst_ess_rhat
 using Treebars: ProgressNode, with_progress, update_progress!
 using Serialization: serialize, deserialize
 using Statistics: median
@@ -242,7 +243,7 @@ function chart_evidence(ext, X, kept, stride, settings; row = nothing)
             finite = !isnan(row[1])
             ess_bulk, ess_tail, rhat = row[4], row[5], row[6]
         else
-            bulk, tail, rh, finite = ext.online_ess_rhat(KeptPrefixes(X, d, cut), counted, cut)
+            bulk, tail, rh, finite = worst_ess_rhat(KeptPrefixes(X, d, cut), counted, cut)
             if finite
                 ess_bulk, ess_tail, rhat = bulk, tail, rh
             end
@@ -255,7 +256,7 @@ function chart_evidence(ext, X, kept, stride, settings; row = nothing)
                 elseif stride == 1 && row !== nothing && !isnan(row[7])
                     rhat_all, finite_all = row[7], true
                 else
-                    _, _, rh, finite_all = ext.online_ess_rhat(KeptPrefixes(X, d, cut_all), eligible, cut_all)
+                    _, _, rh, finite_all = worst_ess_rhat(KeptPrefixes(X, d, cut_all), eligible, cut_all)
                     finite_all && (rhat_all = rh)
                 end
                 all_met = ext.online_all_agree(rhat_all, finite_all, settings.rhat)
@@ -997,7 +998,7 @@ function chart_outcome(p, ext, t::Target, run, s, X, div, blocks, steps, checks,
             G[:, j] .= g
             v
         end
-        ess = [Float64(ext.online_coordinate_diagnostics(P[k, :], 1, cut)[1]) for k in 1:d]
+        ess = [Float64(coordinate_ess_rhat(P[k, :], 1, cut)[1]) for k in 1:d]
         index = Threads.atomic_add!(done, 1) + 1
         p.node === nothing ||
             lock(() -> update_progress!(p.node, nothing; results = "$index of $(length(counted)) chains"), reported)

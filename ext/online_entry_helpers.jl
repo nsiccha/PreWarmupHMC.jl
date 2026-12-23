@@ -1,5 +1,5 @@
-# Small helpers of the resumable entries (online_entries.jl), written on single elements so that they emit to portable
-# C++: no slices, sorting, comprehensions or `vcat`.
+# Small helpers of the resumable entries (online_entries.jl). Their single-element form is older than what the emission
+# now takes (online_methods.jl).
 
 # Row `c` of a matrix, and column `j`.
 @traceable function online_row(A, c)

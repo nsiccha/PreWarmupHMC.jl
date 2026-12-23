@@ -568,9 +568,13 @@ receives only phases and draw checks. A logger that drops events within a minute
 
 The entries are ReactiveKernelMethods methods, so their sources come from ReactiveKernelMethods: with the model's
 closed bindings (`PreWarmupHMC.online_closed_bindings`) every entry emits to portable C++, which ReactiveKernels also
-compiles to WebAssembly. The cold start, the carried start and the step also emit to JAX: on a toy hierarchical model
-the emitted step matches the native one call by call within about 1e-9 relative, on a CPU and on a GPU. The docstring
-of `PreWarmupHMC.online_entries` lists each entry's call.
+compiles to WebAssembly. The cold start, the carried start and the step also emit to JAX. On a toy hierarchical model
+the step emitted by version 0.1.13 (11 December 2026) matched the native one call by call within about 1e-9 relative, on
+a CPU and on a GPU. No script in this repository repeats that comparison, and later versions have not been compared. The
+docstring of `PreWarmupHMC.online_entries` lists each entry's call.
+
+The ESS and R-hat that end a run, and the Pareto smoothing of the daily update, are ReactiveKernelMethods'
+(`worst_ess_rhat`, `psis_log_weights`).
 
 ## Tests
 
@@ -586,5 +590,5 @@ and the daily update on hand-written models with exact gradients.
 ## Licence
 
 MIT ([LICENSE](LICENSE)). Some routines follow other projects' code step by step: LineSearches.jl, SciPy, BlackJAX,
-arviz-stats, NumPyro, NumPy and batched-nuts. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists what, where, and under
-which licence.
+NumPy and batched-nuts. The tests hold recorded output of arviz-stats and NumPyro.
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists what, where, and under which licence.

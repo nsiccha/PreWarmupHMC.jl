@@ -43,7 +43,7 @@
 
 # A lane's optimizer (first_lbfgs_start, first_lbfgs_advance) as one column: ls (48), x, g, t, r, dv, z (d each), WS
 # and WY by rows (10 x d each), SY (10) and glp (d).
-first_opt_rows(d) = FIRST_LANE_SCALARS + 7d + 2 * FIRST_MEMORY * d + FIRST_MEMORY
+@traceable first_opt_rows(d) = FIRST_LANE_SCALARS + 7d + 2 * FIRST_MEMORY * d + FIRST_MEMORY
 
 @traceable function first_opt_get(O, i, d)
     m = 10
@@ -270,7 +270,7 @@ end
     pairs = first_pair_count()
     states = size(H0, 1)
     capacity = length(pool_x0)
-    O = online_zeros_matrix(58 + 27 * dim, n)
+    O = online_zeros_matrix(first_opt_rows(dim), n)
     W = online_zeros_matrix(3 * dim + 2 * pairs * dim + 3, n)
     ones_d = online_fill(dim, 1.0)
     no_pairs = online_zeros_matrix(pairs, dim)

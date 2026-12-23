@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.73
+
+- Requires ReactiveKernelMethods 0.1.90. The bulk and tail ESS and the R-hat that end a run, and the Pareto smoothing
+  that weighs carried draws in the daily update, are now that package's `worst_ess_rhat`, `coordinate_ess_rhat` and
+  `psis_log_weights`. They were moved there from here with the same arithmetic, so runs end at the same draws. This
+  package's own copies are gone, among them the unexported `PreWarmupHMC.online_normal_quantile`, now
+  `ReactiveKernelMethods.normal_quantile`. Sources emitted from the entries name the new functions and compute the same
+  numbers.
+
 ## 0.1.72
 
 - A stopped chart run now resumes from its `checkpoint_dir` when only the automatic memory budget has shrunk. A run

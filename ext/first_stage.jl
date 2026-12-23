@@ -2,8 +2,8 @@
 # lanes started again from fresh points. It is written once as ReactiveKernelMethods kernels and `@traceable`
 # functions: run natively here, and emitted to JAX and to ReactiveKernels' portable C++.
 #
-# Everything here is written so that it can be emitted, as in online_methods.jl: helpers read and write single
-# elements, loops are over unit ranges or `while`, and there is no `sort`, `clamp` or integer power.
+# Everything here is written so that it can be emitted. The single-element form of the helpers is older than what the
+# emission now takes (online_methods.jl).
 
 # ---------------------------------------------------------------- the level
 

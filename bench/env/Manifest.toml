@@ -1047,7 +1047,7 @@ version = "0.2.4"
 deps = ["ADTypes", "DifferentiationInterface", "Enzyme", "LineSearches", "LinearAlgebra", "PrecompileTools", "Preferences", "ReactiveKernels", "ReactiveKernelsPPL", "Serialization", "Statistics"]
 path = "../.."
 uuid = "43c545f7-d0b4-41fe-bd80-6887ff200c43"
-version = "0.1.70"
+version = "0.1.73"
 weakdeps = ["ReactiveKernelMethods", "Treebars", "WarmupHMC"]
 
     [deps.PreWarmupHMC.extensions]
@@ -1149,11 +1149,11 @@ version = "1.6.0"
 
 [[deps.ReactiveKernelMethods]]
 deps = ["LinearAlgebra", "LogDensityProblems", "LogExpFunctions", "MutatingFunctions", "PrecompileTools", "Random", "ReactiveKernels", "RuntimeGeneratedFunctions", "SpecialFunctions", "Treebars"]
-git-tree-sha1 = "849bd95dd70f34c450211d5fbb9a01b5ecc967f9"
-repo-rev = "8587989d0aaaad1ace9d5281e6faa15fbb209a55"
+git-tree-sha1 = "74b14db91859a4cf2d55762c268eebcd7447fe7b"
+repo-rev = "c5b68613d7356ca725d68493d7a59d54d39fa35a"
 repo-url = "https://github.com/nsiccha/ReactiveKernelMethods.jl.git"
 uuid = "5337a054-8c84-4baa-b1c0-323172177eff"
-version = "0.1.76"
+version = "0.1.90"
 
     [deps.ReactiveKernelMethods.extensions]
     ReactiveKernelMethodsBRMExt = "BayesianRegressionModels"

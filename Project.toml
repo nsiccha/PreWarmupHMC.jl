@@ -1,6 +1,6 @@
 name = "PreWarmupHMC"
 uuid = "43c545f7-d0b4-41fe-bd80-6887ff200c43"
-version = "0.1.72"
+version = "0.1.73"
 
 [deps]
 ADTypes = "47edcb42-4c32-4615-8424-f2b9edc5f35b"
@@ -31,7 +31,7 @@ Enzyme = "0.13"
 LineSearches = "7.8.2"
 PrecompileTools = "1.2"
 Preferences = "1"
-ReactiveKernelMethods = "0.1.66"
+ReactiveKernelMethods = "0.1.90"
 ReactiveKernels = "0.2.247"
 ReactiveKernelsPPL = "0.1.422, 0.2"
 Treebars = "0.1"

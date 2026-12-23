@@ -1,151 +1,6 @@
 # The daily update's weighing: yesterday's draws, carried into today's coordinates, weighed for today's
-# posterior with Pareto-smoothed importance sampling (PSIS). Helpers on single elements, as in online_entry_helpers.jl,
-# so that they emit to portable C++: no slices, sorting, comprehensions or `vcat`. The arrays have the learning
-# window's `rows` entries, of which the first `n` (a runtime number) are draws and the rest padding. The sort and the
-# normal quantile are online_ess.jl's.
-
-# The number of draws in the smoothed tail, with `r_eff = 1`: `3 sqrt(n)` above 225 draws, `n / 5` otherwise, rounded
-# down (arviz-stats 1.3 `_get_ps_tails`, the loo package's rule).
-@traceable function online_psis_tail(n)
-    t = ifelse(n > 225, floor(3.0 * sqrt(1.0 * n)), floor(n / 5.0))
-    Int(t)
-end
-
-# The generalized Pareto fit of a sorted sample `x[1:m]` (ascending, all positive): Zhang and Stephens' empirical
-# Bayes estimate with the weakly informative prior on the shape of Vehtari et al. (2024), as arviz-stats 1.3
-# `_gpdfit` without weights: `(k, sigma)`. `(NaN, NaN)` when the first quartile is not above the minimum (far from a
-# generalized Pareto); `(Inf, NaN)` when the shape is not a number.
-@traceable function online_gpdfit(x, m)
-    prior_bs = 3.0
-    prior_k = 10.0
-    m_est = 30 + Int(floor(sqrt(1.0 * m)))
-    q = Int(floor(m / 4.0 + 0.5 - 1.0)) + 1
-    xstar = x[q]
-    k_out = NaN
-    sigma_out = NaN
-    if xstar > x[1]
-        # the grid's `m_est` entries in buffers of a fixed size (JAX has no array whose length depends on data)
-        b = zeros(length(x) + 30)
-        ks = zeros(length(x) + 30)
-        ls = zeros(length(x) + 30)
-        top = -Inf
-        for j in 1:m_est
-            bj = (1.0 - sqrt(m_est / (j - 0.5))) / (prior_bs * xstar) + 1.0 / x[m]
-            b[j] = bj
-            total = 0.0
-            for i in 1:m
-                total = total + log1p(-bj * x[i])
-            end
-            kj = total / m
-            ks[j] = kj
-            lj = m * (log(-bj / kj) - kj - 1.0)
-            ls[j] = lj
-            top = max(top, lj)
-        end
-        z = 0.0
-        for j in 1:m_est
-            z = z + exp(ls[j] - top)
-        end
-        lz = top + log(z)
-        # the posterior weights of the grid, those below 10 machine epsilons dropped, then normalized
-        wsum = 0.0
-        wb = 0.0
-        for j in 1:m_est
-            wj = exp(ls[j] - lz)
-            if wj >= 2.220446049250313e-15       # 10 eps(1.0), as a literal (no C++ call for eps)
-                wsum = wsum + wj
-                wb = wb + wj * b[j]
-            end
-        end
-        b_post = wb / wsum
-        total = 0.0
-        for i in 1:m
-            total = total + log1p(-b_post * x[i])
-        end
-        kappa = total / m
-        sigma_out = -kappa / b_post
-        k_out = (m * kappa + prior_k * 0.5) / (m + prior_k)
-        if isnan(k_out)
-            k_out = Inf
-        end
-    end
-    (k_out, sigma_out)
-end
-
-# Log weights `lw[1:n]` normalized (to sum 1), `-Inf` after `n`.
-@traceable function online_daily_normalized(lw, n)
-    N = length(lw)
-    top = -Inf
-    for i in 1:n
-        top = max(top, lw[i])
-    end
-    z = 0.0
-    for i in 1:n
-        z = z + exp(lw[i] - top)
-    end
-    lz = top + log(z)
-    out = zeros(N)
-    for i in 1:N
-        out[i] = ifelse(i <= n, lw[i] - lz, -Inf)
-    end
-    out
-end
-
-# PSIS of the log importance ratios `lr[1:n]` (r_eff 1; arviz-stats 1.3 `psislw` on `-(lr - max)`):
-# the largest `online_psis_tail(n)` ratios are replaced by the expected order statistics
-# of the generalized Pareto fitted to their excess over the largest ratio below them (no larger than the largest ratio),
-# then the log weights are normalized. Returns `(lw, k)`: `lw[1:n]` the normalized smoothed log weights and `-Inf`
-# after `n`, `k` the Pareto shape. Unsmoothed, only normalized, when the tail has fewer than 5 draws or its values are
-# all equal (`k = Inf`: arviz refuses such a sample) or the fit gives no finite shape (`k` as the fit gives it).
-@traceable function online_psis(lr, n)
-    N = length(lr)
-    top = -Inf
-    for i in 1:n
-        top = max(top, lr[i])
-    end
-    a = zeros(N)
-    for i in 1:N
-        a[i] = ifelse(i <= n, lr[i] - top, -Inf)
-    end
-    M = online_psis_tail(n)
-    k = Inf
-    if M >= 5
-        order = online_sort_order(a, n)        # online_ess.jl's heap sort of indices
-        first_tail = n - M + 1
-        cutoff = a[order[first_tail - 1]]
-        max_tail = a[order[n]]
-        min_tail = a[order[first_tail]]
-        if abs(max_tail - min_tail) >= 2.2250738585072014e-308       # numpy's finfo(float).tiny (floatmin, no C++ call)
-            ec = exp(cutoff)
-            x = zeros(N)
-            for j in 1:M
-                x[j] = exp(a[order[first_tail + j - 1]]) - ec
-            end
-            fit = online_gpdfit(x, M)
-            k = fit[1] + 0.0
-            sigma = fit[2] + 0.0
-            if isfinite(k) & (sigma > 0.0)
-                for j in 1:M
-                    p = (j - 0.5) / M
-                    # the generalized Pareto quantile (k = 0: the exponential's); one expression, as JAX takes it
-                    qj = ifelse(k == 0.0, ec - sigma * log1p(-p), ec + sigma * expm1(-k * log1p(-p)) / k)
-                    s = min(log(qj), max_tail)
-                    a[order[first_tail + j - 1]] = s
-                end
-            end
-        end
-    end
-    (online_daily_normalized(a, n), k)
-end
-
-# Kish's effective size `1 / sum w^2` of normalized log weights `lw[1:n]`.
-@traceable function online_kish(lw, n)
-    s = 0.0
-    for i in 1:n
-        s = s + exp(2.0 * lw[i])
-    end
-    1.0 / s
-end
+# posterior with Pareto-smoothed importance sampling (PSIS, ReactiveKernelMethods' `psis_log_weights`). The arrays have
+# the learning window's `rows` entries, of which the first `n` (a runtime number) are draws and the rest padding.
 
 # Each carried draw's log importance ratio: its carried log weight plus today's log density minus the density it was
 # drawn from (`lw0 + lp1 - lp0`), `-Inf` (weight 0) where that is not a number or the draw's position is not finite,
@@ -242,7 +97,7 @@ end
 # The weighing entry: yesterday's result carried into today's coordinates (`X`, one draw a
 # column, the first `ncarried` of the learning window's `rows`), its log weights `lw0`, the log density `lp0` each was
 # drawn from and today's `lp1` at it (values the host gives: the entry evaluates no density), and yesterday's effective
-# size `ess_prev`. PSIS weighs them for today (`online_psis`); their share is the drop in Kish's effective size the
+# size `ess_prev`. PSIS weighs them for today (`psis_log_weights`); their share is the drop in Kish's effective size the
 # day's weights cause, and they count for `ess_prev * share` unless the day is gated: the Pareto shape above `k_gate`
 # (or not a number), or that effective size below `gate_share` of `ess_target`. A draw below `prune / n` of the weight
 # is dropped. `enough` says the carried draws alone reach `ess_target` (the result is then the weighted carried set,
@@ -262,11 +117,11 @@ end
     ess_prev = s.ess_prev
     u = s.u
     lr = online_daily_ratios(X, lw0, lp0, lp1, ncarried)
-    smoothed = online_psis(lr, ncarried)
+    smoothed = psis_log_weights(lr, ncarried)
     lw_s = online_copy(smoothed[1])
     khat = smoothed[2] + 0.0
-    prior = online_daily_normalized(lw0, ncarried)
-    share = online_kish(lw_s, ncarried) / online_kish(prior, ncarried)
+    prior = normalized_log_weights(lw0, ncarried)
+    share = kish_effective_size(lw_s, ncarried) / kish_effective_size(prior, ncarried)
     ess_raw = ess_prev * share
     gated = !(khat <= k_gate) | (ess_raw < gate_share * ess_target)
     ess_carried = ifelse(gated, 0.0, ess_raw)

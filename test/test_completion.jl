@@ -558,7 +558,7 @@ end
             @test c.quorum_met && c.evidence_met && c.kstride > 1 && c.stored_cut == cld(c.cut, c.kstride)
             @test c.criteria.rhat_all && c.rhat_all < settings.rhat
             P = reduce(hcat, map(r -> r.posterior_position, ref.results))
-            @test ext.online_ess_rhat(P, fill(true, length(ref.results)), c.cut) ==
+            @test ReactiveKernelMethods.worst_ess_rhat(P, fill(true, length(ref.results)), c.cut) ==
                   (c.ess_bulk, c.ess_tail, c.rhat, true)
             same_run(sample(good, 2), ref)
 

@@ -15,8 +15,9 @@
 # Every matrix is p x p or (p + 1) x (p + 1) for p shared parameters, or has one row per draw of the window.
 #
 # All of it also emits to ReactiveKernels' portable C++ (and from there to C) when the model is bound as RK graphs
-# (bench/online_cpp_check.jl). For that the helpers read and write single elements: no slices of a matrix, and no
-# `sort`, `clamp` or integer powers, which that emission does not translate.
+# (bench/online_cpp_check.jl). Many helpers read and write single elements because that emission did not translate
+# slices, `sort`, `clamp` or integer powers when they were written. It does now: write a new helper in the form its
+# mathematics has. JAX still cannot sort values a method computed, or take their median.
 
 using PreWarmupHMC: Chart, ONLINE_GRID, FULL_STEP
 using PreWarmupHMC: online_implied, online_own_next, online_chart_steps
@@ -1658,14 +1659,14 @@ end
 end
 
 # Statistics.median: the middle number, or the mean of the two middle ones as `x / 2 + y / 2`; NaN if any is NaN. The
-# order is online_ess.jl's heap sort of indices, `n log n`: `v` holds a number per chain or per effect.
+# order is ReactiveKernelMethods' heap sort of indices: JAX has no `median` of values a method computed yet.
 @traceable function online_median(v)
     n = length(v)
     bad = false
     for i in 1:n
         bad = bad | isnan(v[i])
     end
-    o = online_sort_order(v, n)
+    o = heap_sortperm(v, n)
     lo = div(n, 2)
     a = v[o[max(lo, 1)]]
     b = v[o[lo+1]]

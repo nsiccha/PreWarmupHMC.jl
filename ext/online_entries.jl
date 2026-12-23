@@ -70,7 +70,8 @@ const ONLINE_REPORTS = (:finished, :progress, :learning, :trace, :kept_count, :k
     :kept_acc, :kept_steps, :kept_div, :look_row)
 
 
-# How the routines are written, for ReactiveKernelMethods' authoring rules:
+# How the routines are written, for the authoring rules ReactiveKernelMethods had before 0.1.85 (since then an update
+# also takes expressions as arguments and reads the fields of a named tuple):
 # - a binding's result is a tuple, in the orders listed below, read by position: a routine reads no field of a local;
 # - every argument of a binding call and of a routine call is a name;
 # - an indexed write takes a name (`A[:, c] = new_A`), and every value a helper or a binding computes has an exemplar
@@ -1260,7 +1261,7 @@ const ROUTINE_LOOK = :(look!(forced) = begin
         lcut = lwhich[2] + 0
         if online_any(lcounted) & (lcut >= 8)
             lstored = online_stored_cut(lcut, kstride)
-            diag = online_ess_rhat(KS, lcounted, lstored)
+            diag = worst_ess_rhat(KS, lcounted, lstored)
             if diag[4]
                 ess_bulk = diag[1] + 0.0
                 ess_tail = diag[2] + 0.0
@@ -1293,7 +1294,7 @@ const ROUTINE_LOOK = :(look!(forced) = begin
                     acounted = online_copy(awhich[1])
                     acut = awhich[2] + 0
                     astored = online_stored_cut(acut, kstride)
-                    adiag = online_ess_rhat(KS, acounted, astored)
+                    adiag = worst_ess_rhat(KS, acounted, astored)
                     afinite = adiag[4] & true
                     # A partial maximum from the coordinates before a nonfinite draw cannot signal agreement.
                     rhat_all = ifelse(afinite, adiag[3], online_nan(0.0))
