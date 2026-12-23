@@ -117,7 +117,8 @@ and, for a saved fit, `saved_rows = size(D, 2)`. The estimate covers the entry b
 diagnostic store, window, reports, refits and group workspaces. It excludes the model, compilation,
 first-stage work, GC overhead and accumulated result draws. Actual resident memory varies.
 
-The default budget is half the available memory, also respecting a job allowance when supplied.
+The default budget is half the available memory, also respecting a job allowance when supplied. Available is what
+no program holds: unused memory and cached files (MemAvailable on Linux), on macOS also purgeable memory.
 `memory_limit_bytes` sets an explicit sampler budget in bytes. Inspect `fits`, `rows`, `estimated_bytes`
 and `memory_limit_bytes`. The estimate is `fixed_bytes + rows * bytes_per_row`. Its breakdown is
 `chart_bytes`, `store_bytes`, `workspace_bytes`, `window_bytes` and `refit_bytes`. Read `dominant` for the

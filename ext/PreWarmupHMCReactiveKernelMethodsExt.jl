@@ -548,6 +548,7 @@ include("few_shared.jl")
 include("few_chart.jl")
 # The few-directions chart as a chart family the entries learn.
 include("few_family.jl")
+include("available_memory.jl")
 include("online_memory.jl")
 # The few-directions chart in levels, where centre features read other cells' effects.
 include("few_levels.jl")

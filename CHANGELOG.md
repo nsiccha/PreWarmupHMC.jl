@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.75
+
+- On macOS the automatic memory budget of a chart run now counts cached files and purgeable memory as available. Until
+  now it counted only unused memory, which macOS keeps low in normal use, so a 64 GiB Mac could get a budget below
+  110 MB and refuse ordinary chart runs. Memory that other programs hold is not counted, so a Mac with many large
+  programs open can still get a small budget. Pass `memory_limit_bytes` to set it yourself. Budgets on Linux do not
+  change.
+
 ## 0.1.74
 
 - Resuming an unfinished chart run that was saved with another layout of ReactiveKernelMethods' NUTS tree is refused with

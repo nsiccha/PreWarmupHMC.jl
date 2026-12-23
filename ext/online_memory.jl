@@ -42,18 +42,6 @@ function chart_layout(::EffectChartFamily, J, p, tasks, width = 0, declared = 0,
     (; control, training = 32, fixed, per_row, point = 0, trace = 0)
 end
 
-# Sys.free_memory respects the host/container reading. A job may also have
-# an anonymous memory allowance below it. Use peak RSS as a conservative
-# charge for the model and runtime already in the process.
-function available_memory()
-    free = Int(Sys.free_memory())
-    job = tryparse(Float64, get(ENV, "KB_COMPUTE_MEMORY_GIB", ""))
-    if job !== nothing && 0 < job < typemax(Int) / 2.0^30
-        free = min(free, max(0, floor(Int, job * 2.0^30) - Int(Sys.maxrss())))
-    end
-    free
-end
-
 # Leave room for GC, compilation, the target and accumulating results.
 chart_headroom() = div(available_memory(), 2)
 
