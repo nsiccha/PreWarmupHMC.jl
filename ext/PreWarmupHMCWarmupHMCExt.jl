@@ -767,6 +767,13 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
     if memory !== nothing
         saved === nothing || length(saved.state.control) == memory.control_length || throw(ArgumentError(
             "The saved chart uses a different control layout. Resume with the version that wrote the checkpoint."))
+        saved === nothing ||
+            ext.tree_layout_matches(saved.state.Ttree, get(saved, :tree_slots, nothing), length(t.names), settings.max_depth) ||
+            throw(ArgumentError(
+                "The checkpoint's running trajectories were saved with another version of ReactiveKernelMethods, whose " *
+                "tree has a different layout ($(pkgversion(ext.ReactiveKernelMethods)) is loaded; 0.1.91 changed it). " *
+                "Resume with the version that wrote the checkpoint, or start afresh with `overwrite = true` in place of " *
+                "`resume = true`."))
         if p.node !== nothing
             need = Base.format_bytes(Int(memory.estimated_bytes))
             limit = Base.format_bytes(memory.memory_limit_bytes)
@@ -791,7 +798,7 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
         steps = [Int[] for _ in 1:n]
     else
         # A resume reads no RNG: the seeds, the first stage and the start are the saved run's.
-        run = NamedTuple{RUN_KEYS}(map(k -> saved[k], RUN_KEYS))
+        run = merge(NamedTuple{RUN_KEYS}(map(k -> saved[k], RUN_KEYS)), (; tree_slots = ext.TREE_SLOTS))
         (; checks, X, div, steps, finished) = saved
         s, E = saved.state, nothing
         if !finished
@@ -896,7 +903,8 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
                   time = time_report(clock))
 end
 
-# What a checkpoint keeps of the run, besides where it stands.
+# What a checkpoint keeps of the run, besides where it stands and `tree_slots`, the layout of its running trajectories
+# (from 0.1.74).
 const RUN_KEYS = (:sampler, :schema, :names, :effects, :form, :coupled, :centres, :settings, :family, :seeds, :stage, :source,
                   :fitted, :initialization, :probe)
 
@@ -965,7 +973,8 @@ function chart_start(p, ext, rngs, t::Target, n, d; init, draws, settings, famil
     run = (; sampler = :chart_route, schema = CHECKPOINT_SCHEMA, names = copy(t.names), effects = copy(t.effects),
            form = copy(t.form), coupled = copy(t.coupled), centres = PreWarmupHMC.centre_identity(t), settings, family,
            seeds = (; first_stage = first_seeds, warmup = warmup_seeds), stage = numbers, source, fitted,
-           initialization, probe = probe ? density_probe(t, carried === nothing ? stage.x : carried.D) : nothing)
+           initialization, probe = probe ? density_probe(t, carried === nothing ? stage.x : carried.D) : nothing,
+           tree_slots = ext.TREE_SLOTS)
     run, E, s
 end
 

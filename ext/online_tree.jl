@@ -12,8 +12,9 @@
 # or 0), then the vectors, then the checkpoints, each column-major. A chain's tree is written back by one indexed
 # write of its own column, a group takes and returns its chains' columns like any other's, and a fresh tree is a zero
 # column. One field keeps the entries small: ReactiveKernelMethods compiles a point into one Julia function with each
-# routine written out at every call, so a state field a slot (38 of them) added several statements a slot at every
-# `begin!` and `advance!`.
+# routine written out at every call, so a state field a slot (36 of them) added several statements a slot at every
+# `begin!` and `advance!`. The slots' names, number and order are ReactiveKernelMethods' and change with its versions,
+# so a saved `Ttree` is read only in the layout it was written in (`tree_layout_matches`).
 
 # The stopping rule the entries' NUTS runs (`nuts_segment_method`'s default, ReactiveKernelMethods' `:dynamichmc`).
 const TREE_RULE = :dynamichmc
@@ -34,6 +35,9 @@ const TREE_N_SMALL, TREE_N_VECTORS, TREE_N_CHECKPOINTS = length(TREE_SMALL), len
 tree_row(s) = findfirst(==(s), TREE_SMALL)
 # The rows of a chain's column for `d` coordinates and checkpoints of `D` rows.
 tree_height(d, D) = TREE_N_SMALL + (TREE_N_VECTORS + TREE_N_CHECKPOINTS * D) * d
+# Whether a saved `Ttree` has this layout. `slots` are the names its save recorded, `nothing` before 0.1.74: the height
+# alone then tells ReactiveKernelMethods 0.1.90's layout (18 vectors) from 0.1.91's (16).
+tree_layout_matches(Ttree, slots, d, D) = size(Ttree, 1) == tree_height(d, D) && (slots === nothing || slots == TREE_SLOTS)
 
 # A running tree is pinned to what it started with, since ReactiveKernelMethods requires every input but the point to
 # stay as it is until `done`: the variates' number (`Tt`; `search!` moves `next_t` while trees run), the chart's

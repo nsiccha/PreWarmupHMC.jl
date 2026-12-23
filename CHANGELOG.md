@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.74
+
+- Resuming an unfinished chart run that was saved with another layout of ReactiveKernelMethods' NUTS tree is refused with
+  a message that says so. ReactiveKernelMethods 0.1.91 changed that layout, so a run stopped under 0.1.90 or earlier
+  resumes only with the version it was saved with. Until now nothing compared the two. A finished run still returns its
+  result under either version. Saves now record the layout's names.
+- Tested with ReactiveKernelMethods 0.1.91, which `bench/env` now pins; 0.1.90 is still admitted. Sources emitted from
+  the entries carry the new tree, so emit all of them again together and start their runs afresh.
+
 ## 0.1.73
 
 - Requires ReactiveKernelMethods 0.1.90. The bulk and tail ESS and the R-hat that end a run, and the Pareto smoothing

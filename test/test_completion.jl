@@ -786,6 +786,20 @@ end
             saved = Base.invokelatest(ext.deserialize, joinpath(dir, "cp_latest.jls"))
             Base.invokelatest(ext.atomic_serialize, joinpath(older, "cp_latest.jls"),
                               merge(saved, (; schema = ext.CHECKPOINT_SCHEMA - 1)))
+            # an unfinished run's save as ReactiveKernelMethods 0.1.90 wrote it, whose tree has two vectors more, and one of
+            # a layout with the same height and other names. A finished run's trees are never read.
+            method_ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
+            taller = vcat(saved.state.Ttree, zeros(2length(t8.names), n8))
+            other_trees(; kw...) = (at = mktempdir(); Base.invokelatest(ext.atomic_serialize, joinpath(at, "cp_latest.jls"),
+                                                                        merge(saved, (; kw...))); at)
+            @test saved.tree_slots == method_ext.TREE_SLOTS
+            before_74 = Base.structdiff(saved, NamedTuple{(:tree_slots,)})
+            tall = mktempdir()
+            Base.invokelatest(ext.atomic_serialize, joinpath(tall, "cp_latest.jls"),
+                              merge(before_74, (; state = merge(saved.state, (; Ttree = taller)), finished = false)))
+            renamed = other_trees(; tree_slots = reverse(saved.tree_slots), finished = false)
+            @test refusal(() -> complete(fresh(), t8; adaptation = :chart, resume = true,
+                                         checkpoint_dir = other_trees(; tree_slots = ()))) === nothing
             rngs = fresh()
             for (target, kw, needle) in (
                     (t8, (; checkpoint_dir = dir), "`resume = true`"),               # a run is there: say what to do
@@ -800,6 +814,8 @@ end
                     (t8, (; checkpoint_dir = dir, resume = true, family = PreWarmupHMC.FewChartFamily(2)), "`family` differs"),
                     (shifted, (; checkpoint_dir = dir, resume = true), "another model or other data"),
                     (t8, (; checkpoint_dir = foreign, resume = true), "not written by the chart route"),
+                    (t8, (; checkpoint_dir = tall, resume = true), "another version of ReactiveKernelMethods"),
+                    (t8, (; checkpoint_dir = renamed, resume = true), "another version of ReactiveKernelMethods"),
                     (t8, (; checkpoint_dir = older, resume = true), "has checkpoint schema 2; this PreWarmupHMC reads 3"))
                 e = refusal(() -> complete(rngs, target; adaptation = :chart, init = pool8, kw...))
                 @test e isa ArgumentError && occursin(needle, e.msg)

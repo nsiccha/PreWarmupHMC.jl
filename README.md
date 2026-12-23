@@ -322,6 +322,8 @@ Targets with more than 64 coordinates outside cells now default to a compact cha
 and a diagonal plus eight learned directions for the shared Gaussian. The fit still uses every coordinate.
 Regenerate emitted entries and refit older wide controls from saved draws. From 0.1.60, checkpoints use schema 3 and
 verify the centre terms, assignments and dependency levels. Resume older checkpoints using the release that wrote them.
+An unfinished run also needs the NUTS tree layout it was saved with. ReactiveKernelMethods 0.1.91 changed that layout, so
+finish a run saved with an earlier version using that version.
 
 ## With WarmupHMC
 
