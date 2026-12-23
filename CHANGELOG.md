@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.71
+
+- A warmed gradient call during sampling no longer allocates for a chart with centre features, or for cells whose prior
+  location or log scale is a model value, as long as the model, sizes and chart stay the same. Until now each such call
+  copied the queried values once for every centre term it read, made new arrays for the prior, and with more than 16
+  centre candidates made four new matrices. A `Target`'s own density no longer allocates the number it returns either.
+  What the model's compiled gradient itself allocates is separate.
+
 ## 0.1.70
 
 - Requires ReactiveKernels 0.2.247. With 0.1.69 and an older ReactiveKernels, the JAX code emitted for a model's row

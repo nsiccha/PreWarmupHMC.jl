@@ -1852,9 +1852,12 @@ function few_method_inputs(@nospecialize(t::Target), directions, bindings = onli
     # Empty feature operations are already closed kernels, so existing
     # no-feature methods still emit with their original model bindings.
     !compact && nf == 0 && (b = merge(b, few_feature_kernels(t, (;), true)))
+    frame_features = few_frame_features(compact && nf > 0 ? bindings : b, compact && nf == 0)
+    pool = compact && nf > 0 ? PreWarmupHMC.centre_width(t) : 0     # the columns the frame picks a compact chart's from
     effects, shared, form = collect(Int, t.effects), collect(Int, t.shared), collect(Float64, t.form)
     candidates = !isempty(PreWarmupHMC.centre_candidate_names(t))
-    (; J, p, d, K, L, nf, b, effects, shared, form, candidates, compact, levels = L == 1 ? (1:J,) : t.centres.levels)
+    (; J, p, d, K, L, nf, b, frame_features, pool, effects, shared, form, candidates, compact,
+       levels = L == 1 ? (1:J,) : t.centres.levels)
 end
 
 function few_method_chart(q)
@@ -1864,16 +1867,24 @@ function few_method_chart(q)
     (; dl = c[1], UF = zeros(J, K), e = c[3], B = c[4], DF = c[7], cm = c[5], cL = c[6])
 end
 
+# The features the frame calls: the model's own, also in a compact chart, whose slots the frame itself picks. A compact
+# chart without slots (`empty`) reads none.
+few_frame_features(model, empty) = empty ?
+    (; features = PureKernel(few_empty_features; have = (:q, :data), want = :out),
+       feature_pullback = PureKernel(few_empty_feature_pullback; have = (:q, :C, :data), want = :out)) :
+    (; model.features, model.feature_pullback)
+
 function few_frame_method(q, data, chart = few_method_chart(q))
-    (; J, p, d, K, L, nf, b, effects, shared, form) = q
-    kernel = L == 1 && !q.compact ? few_frame_point : few_level_kernels(L, q.compact).frame
-    hints = L == 1 && !q.compact ? few_frame_hints(J, K, p, d, nf) : few_level_frame_hints(L, J, K, p, d, nf)
+    (; J, p, d, K, L, nf, b, frame_features, pool, effects, shared, form) = q
+    kernel = L == 1 && !q.compact ? few_frame_point : few_level_kernels(L, pool > 0).frame
+    hints = L == 1 && !q.compact ? few_frame_hints(J, K, p, d, nf) : few_level_frame_hints(L, J, K, p, d, nf, pool)
     # the model's single-point functions in place: the frame runs at every leapfrog step
     compile_state_transition(kernel, online_evaluate!,
         (; r = zeros(d), chart..., effects, shared, form, data);
         bindings = (; prior = native_into(:prior, b.prior), density = native_into(:density, b.density),
-                      pullback = native_into(:pullback, b.pullback), features = native_into(:features, b.features),
-                      feature_pullback = native_into(:feature_pullback, b.feature_pullback)),
+                      pullback = native_into(:pullback, b.pullback),
+                      features = native_into(:features, frame_features.features),
+                      feature_pullback = native_into(:feature_pullback, frame_features.feature_pullback)),
         hints, outputs = FEW_FRAME_OUTPUTS)
 end
 

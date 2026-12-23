@@ -874,13 +874,13 @@ function online_closed_chart_bindings(@nospecialize(t::Target), family::FewChart
     K, L = few_family_width(t, family), family.levels
     nf = PreWarmupHMC.control_width(t, family.centre_slots)
     compact = PreWarmupHMC.compact_centres(t)
+    frame_features = few_frame_features(model, compact && nf == 0)
     compact && (model = few_closed_stream(model, PreWarmupHMC.centre_width(t)))
     record = few_record_for_width(nf)
     effects, shared, form = collect(Int, t.effects), collect(Int, t.shared), collect(Float64, t.form)
     native = online_bindings(t)
     methods = few_methods(t; directions = Kb, rows, data, prepare = false, slots = family.centre_slots)
-    frame_bindings = (; prior = model.prior, density = model.density, pullback = model.pullback,
-                       features = model.features, feature_pullback = model.feature_pullback)
+    frame_bindings = (; prior = model.prior, density = model.density, pullback = model.pullback, frame_features...)
     row_bindings = (; prior_rows = model.prior_rows, pullback_rows = model.pullback_rows,
                      feature_rows = model.feature_rows, feature_pullback_rows = model.feature_pullback_rows)
     prior_binding = (; prior_rows = model.prior_rows, feature_rows = model.feature_rows)

@@ -1,4 +1,4 @@
-using Test, LinearAlgebra, PreWarmupHMC, ReactiveKernels, ReactiveKernelMethods
+using Test, LinearAlgebra, PreWarmupHMC, ReactiveKernels, ReactiveKernelsPPL, ReactiveKernelMethods
 
 # The gradient site a NUTS leaf and the step-size search call (`NativeFrameOracle` on the few chart's frame, as
 # `advance_prepared` binds it) fills the caller's gradient. Once warm, with the model, the sizes and the chart the same,
@@ -106,6 +106,102 @@ end
         @test warmed_bytes(r -> (oracle(out, r, chart); oracle2(out2, r, cold)), points) == 0
         @test (points, chart, cold) == frozen
     end
+end
+
+# The same with a ReactiveKernelsPPL model: cells whose prior location and log scale are model values, and centre
+# features of different types, numbers beside vectors, as an automatic pool has them. A `Target` reads both through
+# queries that return tuples of those types. The narrow pool gives the chart a column a feature, the wide one is compact
+# (`compact_centres`), so its control names the slots.
+const MIXED_CENTRES = @rkppl begin
+    a ~ Normal(0.0, 1.0)
+    b ~ Normal(0.0, 1.0)
+    log_tz ~ Normal(0.0, 1.0)
+    loc = a .* x
+    z[1:n] .~ Normal.(loc, exp(log_tz))
+    w[1:m] .~ Normal.(b, 1.0)
+    s1 = a * b
+    s2 = exp(a)
+    s3 = exp(b)
+    s4 = a * a
+    s5 = b * b
+    v1 = b .* x
+    v2 = exp.(a .* x)
+    v3 = exp.(b .* x)
+    v4 = s1 .* x
+    v5 = v1 .+ a
+    v6 = loc .* x
+    y .~ Normal.(z .+ v4 .+ s1, 0.5)
+    q .~ Normal.(w .+ s3, 0.5)
+end
+
+# Every entry of a query's result over its own column, and back into its cotangent buffer.
+function spread_and_gather!(seen, buffers, vals)
+    PreWarmupHMC._map_entries(PreWarmupHMC._clear_centre!, buffers)
+    for i in 1:length(vals)
+        PreWarmupHMC._at_entry(PreWarmupHMC._spread_entry!, (vals,), i, seen, 1:2, i, false)
+        PreWarmupHMC._at_entry(PreWarmupHMC._gather_entry!, (buffers, vals), i, seen, 1:2, i, false)
+    end
+    PreWarmupHMC._query_seed(buffers, Val(false))
+    nothing
+end
+
+@testset "queried priors and mixed centre values add no allocation" begin
+    ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
+    P = PreWarmupHMC
+    n, m = 12, 5
+    binding = MIXED_CENTRES(; n, m, x = collect(range(-1.0, 1.0; length = n))) | (; y = zeros(n), q = zeros(m))
+    plan = binding isa ReactiveKernelsPPL.StructuralPlan ? binding : bind_data(binding)
+    built = build_kernel(plan)
+    zcell = (; location = :loc, log_scale = :log_tz, target = 0.0, coupled = true)
+    wcell = (; location = :b, log_scale = 0.0, target = 0.0, coupled = true)
+    narrow = (; z = (; zcell..., centre_candidates = (:s1, :v1, :s2, :v4)), w = (; wcell..., centre_candidates = (:s1, :s3)))
+    for (cells, compact) in ((narrow, false), ((; z = zcell, w = wcell), true))
+        t = Target(built, plan; cells)
+        J, d, F = length(t.effects), length(t.names), P.centre_width(t)
+        @test P.compact_centres(t) == compact
+        @test length(unique(typeof.(collect(Any, t.centres.pullback!.exemplar)))) > 1
+        points = [0.2 .* sin.((1:d) .* s) for s in (1.0, 2.0)]
+        g, out, mu, ls, DF = zeros(d), zeros(d), zeros(J), zeros(J), zeros(J, F)
+        cmu, cls, C = cos.(1.0:J), sin.(1.0:J), cos.(reshape(1.0:J*F, J, F))
+        @test warmed_bytes(x -> t.density(g, x), points) == 0
+        @test warmed_bytes(x -> t.prior(mu, ls, x), points) == 0
+        @test warmed_bytes(x -> t.pullback(g, x, cmu, cls, 0.5), points) == 0
+        # Any vector serves as the point and as the gradient, such as a column of a matrix.
+        X, G, mu1, ls1 = reduce(hcat, points), zeros(d, 2), zeros(J), zeros(J)
+        @test t.prior(mu1, ls1, view(X, :, 1)) == t.prior(mu, ls, points[1]) && mu1 == mu && ls1 == ls
+        t.pullback(view(G, :, 2), view(X, :, 1), cmu, cls, 0.5)
+        t.pullback(g, points[1], cmu, cls, 0.5)
+        @test G[:, 2] == g && iszero(G[:, 1])
+        @test_throws DimensionMismatch t.prior(mu, ls, view(X, 1:d-1, 1))
+        @test warmed_bytes(x -> t.centres.values!(DF, x), points) == 0
+        @test warmed_bytes(x -> t.centres.pullback!(g, x, C), points) == 0
+
+        # A chart that reads a number and a vector: in the compact control the second half of a row holds their slots.
+        family = P.configured_family(t, P.default_family(t))
+        names = P.centre_candidate_names(t)
+        cold = ext.online_default_control(t, family)
+        K, nf = ext.few_family_width(t, family), family.centre_width
+        slopes = zeros(J, nf)
+        for (k, slot) in enumerate(sort([findfirst(==(:s1), names), findfirst(==(:v4), names)]))
+            compact ? (slopes[1:n, k] .= 0.3k; slopes[1:n, div(nf, 2) + k] .= slot) : (slopes[1:n, slot] .= 0.3k)
+        end
+        chart = ext.few_chart_of(cold, J, K, length(t.shared))
+        control = ext.few_control_pack_features(cold, fill(0.3, J), zeros(J, K), chart.e, chart.B, chart.m, chart.Lp, slopes)
+        oracle = ext.NativeFrameOracle(P.segment_online_nuts(t; family, max_depth = 3).frame)
+        f = oracle(out, points[1], control)
+        v = cos.(1.0:d)
+        rise(h) = oracle(g, points[1] .+ h .* v, control)
+        @test dot(out, v) ≈ (rise(1e-6) - rise(-1e-6)) / 2e-6 rtol = 1e-6
+        @test f != oracle(g, points[1], cold)
+        @test warmed_bytes(x -> oracle(out, x, control), points) == 0
+    end
+    # A pool of any width: past 31 entries Julia's own `map` over a tuple allocates.
+    wide = ntuple(i -> isodd(i) ? Float64(i) : fill(Float64(i), 2), 40)
+    buffers, seen = P._map_entries(P._centre_buffer, wide), zeros(2, 40)
+    @test warmed_bytes(v -> spread_and_gather!(seen, buffers, v), (wide, wide)) == 0
+    @test seen == [Float64(i) for _ in 1:2, i in 1:40]
+    @test P._query_seed(buffers, Val(false)) == ntuple(i -> isodd(i) ? 2.0i : fill(Float64(i), 2), 40)
+    @test_throws BoundsError P._at_entry(P._spread_entry!, (wide,), 41, seen, 1:2, 1, false)
 end
 
 # A control that counts how often a number of it is read.

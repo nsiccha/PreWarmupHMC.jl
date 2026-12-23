@@ -282,8 +282,12 @@ centre_level_positions(levels, blocks) =
 const Endpoint = Union{Float64,Int}
 
 # Non-parametric callables keeping prepared ReactiveKernelsPPL sampler and query types out of `Target{D,P,B,C}`:
-# each call crosses one function barrier before the compiled kernel or AD pullback runs.
-_sampler_density!(sampler, g, x) = Float64(ReactiveKernelsPPL.sampler_value_and_gradient!(sampler, g, x)[1])
+# each call crosses one function barrier before the compiled kernel or AD pullback runs. Such a call boxes a number it
+# returns or is given, so numbers cross it in a vector of one entry that the callable keeps.
+function _sampler_density!(value, sampler, g, x)
+    value[1] = ReactiveKernelsPPL.sampler_value_and_gradient!(sampler, g, x)[1]
+    nothing
+end
 
 # One preparation per target, shared by its density and both pullbacks. These objects
 # already require a separate workspace per task. Release the builder after success.
@@ -301,10 +305,12 @@ end
 mutable struct PreparedSamplerDensity <: Function
     sampler::Any
     state::TargetPreparation
+    value::Vector{Float64}
 end
 function (d::PreparedSamplerDensity)(g, x)::Float64
     ensure_prepared!(d.state)
-    _sampler_density!(d.sampler, g, x)
+    _sampler_density!(d.value, d.sampler, g, x)
+    d.value[1]
 end
 function prepare_target!(@nospecialize(t::Target), progress = nothing)
     t.density isa PreparedSamplerDensity && ensure_prepared!(t.density.state, progress)
@@ -330,6 +336,26 @@ struct ZeroPullback <: Function end
 function _query_values(query, single::Bool, x)
     v = Base.invokelatest(query, x)
     single ? (v,) : v
+end
+
+# The same inside a compiled call, for a prepared query whose type is known there.
+_query_entries(query, x, ::Val{true}) = (query(x),)
+_query_entries(query, x, ::Val{false}) = query(x)
+
+# A query's result is a tuple of values of different types. Julia boxes the whole tuple each time it is indexed with a
+# position known only at run time, and `map` collects one of more than 31 entries through an array. These two read each
+# entry at a literal position instead, so neither allocates at any width: `f` of every entry, and `f(entries..., args...)`
+# for the entries at position `at` of tuples of one length.
+@generated _map_entries(f::F, values::Tuple) where {F} =
+    Expr(:tuple, (:(f(getfield(values, $i))) for i in 1:fieldcount(values))...)
+@generated function _at_entry(f::F, tuples::Tuple{Tuple,Vararg{Tuple}}, at::Int, args::Vararg{Any,N}) where {F,N}
+    widths = map(fieldcount, fieldtypes(tuples))
+    allequal(widths) || return :(throw(DimensionMismatch("tuples of different lengths")))
+    calls = map(1:first(widths)) do i
+        entries = (:(getfield(getfield(tuples, $t), $i)) for t in 1:fieldcount(tuples))
+        :(at == $i && (f($(entries...), args...); return nothing))
+    end
+    Expr(:block, calls..., :(throw(BoundsError(tuples, at))))
 end
 
 _endpoint_count(v::Real) = 1
@@ -409,43 +435,8 @@ function _zero_endpoint(v::AbstractVector{<:AbstractArray{<:Real}})
     [zero(m) for m in v]
 end
 
-_add_endpoint(a::Real, b::Real) = a + b
-_add_endpoint(a::AbstractArray{<:Real}, b::AbstractArray{<:Real}) = a + b
-function _add_endpoint(a::AbstractVector{<:AbstractArray{<:Real}}, b::AbstractVector{<:AbstractArray{<:Real}})
-    isempty(a) && return similar(a)
-    [x + y for (x, y) in zip(a, b)]
-end
-
-_spread!(dest, block, v::Real) = (dest[block] .= v)
-_spread!(dest, block, v::AbstractArray{<:Real}) = (dest[block] .= vec(v))
-function _spread!(dest, block, v::AbstractVector{<:AbstractArray{<:Real}})
-    pos = first(block) - 1
-    for entry in v
-        n = length(entry)
-        dest[(pos + 1):(pos + n)] .= vec(entry)
-        pos += n
-    end
-    pos == last(block) || throw(DimensionMismatch(
-        "plate endpoint supplied $(pos - first(block) + 1) entries for $(length(block)) effects"))
-    dest
-end
-
-_gather(c, block, v::Real) = sum(view(c, block))
-_gather(c, block, v::AbstractArray{<:Real}) = reshape(c[block], size(v))
-function _gather(c, block, v::AbstractVector{<:AbstractArray{<:Real}})
-    isempty(v) && return similar(v)
-    pos = first(block) - 1
-    out = [begin
-        n = length(entry)
-        slice = reshape(c[(pos + 1):(pos + n)], size(entry))
-        pos += n
-        slice
-    end for entry in v]
-    pos == last(block) || throw(DimensionMismatch(
-        "plate endpoint expects $(pos - first(block) + 1) entries for $(length(block)) effects"))
-    out
-end
-
+# Write a queried value over the effects of `block`, in column `k` of `dest`. A cell's prior location or log scale is the
+# one column of a vector.
 _spread_centre!(dest, block, k, v::Real, logged::Bool) =
     (dest[block, k] .= (logged ? log(v) : v))
 function _spread_centre!(dest, block, k, v::AbstractArray{<:Real}, logged::Bool)
@@ -465,9 +456,18 @@ function _spread_centre!(dest, block, k, v::AbstractVector{<:AbstractArray{<:Rea
     dest
 end
 
-function _apply_query_pullback!(out, prepared, seed, x)
-    out .= ReactiveKernelsPPL.ad_pullback(prepared, seed, x)
-    nothing
+# A cell's endpoint is written over its effects: a constant, or the queried value at that position.
+_spread_endpoint!(dest, block, e::Float64, vals) = (dest[block] .= e; nothing)
+_spread_endpoint!(dest, block, e::Int, vals) = _at_entry(_spread_entry!, (vals,), e, dest, block, 1, false)
+_spread_entry!(v, dest, block, k, logged) = _spread_centre!(dest, block, k, v, logged)
+
+# What is prepared over reusable storage takes only the vector type it was prepared for. `kept` holds the numbers of any
+# other point, such as a column of a matrix.
+_dense_point(kept, x::Vector{Float64}) = x
+function _dense_point(kept, x)
+    length(x) == length(kept) ||
+        throw(DimensionMismatch("a point of $(length(x)) coordinates for a target of $(length(kept))"))
+    copyto!(kept, x)
 end
 
 struct PreparedQueryPrior <: Function
@@ -476,44 +476,65 @@ struct PreparedQueryPrior <: Function
     blocks::Vector{UnitRange{Int}}
     locations::Vector{Endpoint}
     log_scales::Vector{Endpoint}
-    noise::Union{Nothing,Int}
+    noise::Vector{Endpoint}                 # one entry
+    lambda::Vector{Float64}
+    point::Vector{Float64}
 end
 function (p::PreparedQueryPrior)(mu, ls, x)::Float64
-    vals = _query_values(p.query, p.single, x)
-    for (b, block) in enumerate(p.blocks)
-        l, s = p.locations[b], p.log_scales[b]
-        l isa Int ? _spread!(mu, block, vals[l]) : (mu[block] .= l)
-        s isa Int ? _spread!(ls, block, vals[s]) : (ls[block] .= s)
-    end
-    p.noise === nothing ? 0.0 : Float64(vals[p.noise])
+    Base.invokelatest(_query_prior!, mu, ls, p.lambda, _dense_point(p.point, x), p.blocks, p.locations, p.log_scales,
+                      p.noise, p.query, Val(p.single))
+    p.lambda[1]
 end
 
-function _query_seeds(exemplar, blocks, locations, log_scales, noise, single::Bool, cmu, cls, clambda)
-    acc = Any[_zero_endpoint(v) for v in exemplar]
-    noise === nothing || (acc[noise] = _add_endpoint(acc[noise], clambda))
+# As for the centre values, consume the query's borrowed values in the same call.
+function _query_prior!(mu, ls, lambda, x, blocks, locations, log_scales, noise, query, single::Val)
+    vals = _query_entries(query, x, single)
     for (b, block) in enumerate(blocks)
-        l, s = locations[b], log_scales[b]
-        l isa Int && (acc[l] = _add_endpoint(acc[l], _gather(cmu, block, exemplar[l])))
-        s isa Int && (acc[s] = _add_endpoint(acc[s], _gather(cls, block, exemplar[s])))
+        _spread_endpoint!(mu, block, locations[b], vals)
+        _spread_endpoint!(ls, block, log_scales[b], vals)
     end
-    single ? only(acc) : Tuple(acc)
+    _spread_endpoint!(lambda, 1:1, noise[1], vals)
+    nothing
 end
 
+# `prepared`, `buffers` and `exemplar` as in `PreparedCentrePullback`.
 mutable struct PreparedQueryPullback <: Function
     state::TargetPreparation
     prepared::Any
     exemplar::Any
-    single::Bool
-    blocks::Vector{UnitRange{Int}}
-    locations::Vector{Endpoint}
-    log_scales::Vector{Endpoint}
-    noise::Union{Nothing,Int}
+    buffers::Any
+    prior::PreparedQueryPrior
+    clambda::Vector{Float64}
+    gradient::Vector{Float64}
 end
 function (p::PreparedQueryPullback)(out, x, cmu, cls, clambda)
     ensure_prepared!(p.state)
-    seed = _query_seeds(p.exemplar, p.blocks, p.locations, p.log_scales, p.noise, p.single, cmu, cls, clambda)
-    _apply_query_pullback!(out, p.prepared, seed, x)
+    _query_pullback!(p, out, x, cmu, cls, clambda)
 end
+function _query_pullback!(p::PreparedQueryPullback, out, x, cmu, cls, clambda)
+    q = p.prior
+    p.clambda[1] = clambda
+    dense = out isa Vector{Float64} ? out : p.gradient
+    Base.invokelatest(_query_pullback!, dense, _dense_point(q.point, x), cmu, cls, p.clambda, q.blocks, q.locations,
+                      q.log_scales, q.noise, p.prepared, p.buffers, p.exemplar, Val(q.single))
+    dense === out || (out .= dense)
+    nothing
+end
+function _query_pullback!(out, x, cmu, cls, clambda, blocks, locations, log_scales, noise, prepared, buffers, exemplar,
+                          single::Val)
+    _map_entries(_clear_centre!, buffers)
+    _gather_endpoint!(buffers, clambda, 1:1, noise[1], exemplar)
+    for (b, block) in enumerate(blocks)
+        _gather_endpoint!(buffers, cmu, block, locations[b], exemplar)
+        _gather_endpoint!(buffers, cls, block, log_scales[b], exemplar)
+    end
+    ReactiveKernels.ad_value_and_pullback!(prepared, out, _query_seed(buffers, single), x)
+    nothing
+end
+_gather_endpoint!(buffers, c, block, e::Float64, vals) = nothing
+_gather_endpoint!(buffers, c, block, e::Int, vals) =
+    _at_entry(_gather_entry!, (buffers, vals), e, c, block, 1, false)
+_gather_entry!(dest, v, c, block, k, logged) = _gather_centre!(dest, c, block, k, v, logged)
 
 # The output column, index in the query and whether to take its logarithm.
 const CentreSlot = Tuple{Int,Int,Bool}
@@ -752,12 +773,11 @@ function (p::PreparedCentreValues)(out, x)
 end
 
 # Consume the query's borrowed values in the same call, before any reuse.
-function _centre_values!(out, x, blocks, slots, query, ::Val{single}) where single
+function _centre_values!(out, x, blocks, slots, query, single::Val)
     fill!(out, 0.0)
-    result = query(x)
-    vals = single ? (result,) : result
+    vals = _query_entries(query, x, single)
     for (block, sl) in zip(blocks, slots), (k, at, logged) in sl
-        _spread_centre!(out, block, k, vals[at], logged)
+        _at_entry(_spread_entry!, (vals,), at, out, block, k, logged)
     end
     nothing
 end
@@ -771,12 +791,19 @@ _clear_centre!(v::AbstractArray{<:Real}) = fill!(v, 0)
 _clear_centre!(v::AbstractVector{<:AbstractArray}) = foreach(_clear_centre!, v)
 _centre_seed(v::Ref) = v[]
 _centre_seed(v) = v
+_query_seed(buffers, ::Val{true}) = _centre_seed(only(buffers))
+_query_seed(buffers, ::Val{false}) = _map_entries(_centre_seed, buffers)
 
-function _gather_centre!(dest::Ref, c, block, k, v, logged)
+_block_sum(c::AbstractVector, block, k) = sum(view(c, block))
+function _block_sum(c, block, k)
     s = zero(eltype(c))
     for j in block
         s += c[j, k]
     end
+    s
+end
+function _gather_centre!(dest::Ref, c, block, k, v, logged)
+    s = _block_sum(c, block, k)
     dest[] += logged ? s / v : s
 end
 
@@ -805,12 +832,12 @@ _gather_centre!(::Ref{<:Integer}, c, block, k, v, logged) = nothing
 _gather_centre!(::AbstractArray{<:Integer}, c, block, k, v, logged) = nothing
 _gather_centre!(::AbstractVector{<:AbstractArray{<:Integer}}, c, block, k, v, logged) = nothing
 
-function _centre_seeds!(buffers, blocks, slots, single::Bool, c, vals)
-    foreach(_clear_centre!, buffers)
+function _centre_seeds!(buffers, blocks, slots, single::Val, c, vals)
+    _map_entries(_clear_centre!, buffers)
     for (block, sl) in zip(blocks, slots), (k, at, logged) in sl
-        _gather_centre!(buffers[at], c, block, k, vals[at], logged)
+        _at_entry(_gather_entry!, (buffers, vals), at, c, block, k, logged)
     end
-    single ? _centre_seed(only(buffers)) : map(_centre_seed, buffers)
+    _query_seed(buffers, single)
 end
 
 mutable struct PreparedCentrePullback <: Function
@@ -829,13 +856,8 @@ function (p::PreparedCentrePullback)(out, x, c)
 end
 
 function _centre_pullback!(out, x, c, blocks, slots, prepared, buffers, query, exemplar,
-                           ::Val{single}) where single
-    vals = if query === nothing
-        exemplar
-    else
-        result = query(x)
-        single ? (result,) : result
-    end
+                           single::Val)
+    vals = query === nothing ? exemplar : _query_entries(query, x, single)
     seed = _centre_seeds!(buffers, blocks, slots, single, c, vals)
     ReactiveKernels.ad_value_and_pullback!(prepared, out, seed, x)
     nothing
@@ -847,7 +869,7 @@ function target_centres(plan, state)
     single = length(wanted) == 1
     buffered = Base.invokelatest(ReactiveKernels.prepare_nonallocating, query, u0)
     values! = PreparedCentreValues(buffered, single, blocks, slots)
-    buffers = map(_centre_buffer, exemplar)
+    buffers = _map_entries(_centre_buffer, exemplar)
     pullback! = PreparedCentrePullback(state, nothing, exemplar, buffers, values!, any(sl -> any(last, sl), slots))
     # Keep the number of cells and candidate names out of the native Target type.
     (; layout..., candidates = collect(Symbol, layout.candidates), sites = collect(Symbol, layout.sites),
@@ -856,7 +878,7 @@ end
 
 function prepare_centres!(p::PreparedCentrePullback, u0, backend, progress)
     buffered = p.values!.query
-    seed = p.values!.single ? _centre_seed(only(p.buffers)) : map(_centre_seed, p.buffers)
+    seed = _query_seed(p.buffers, Val(p.values!.single))
     p.prepared = Base.invokelatest(ReactiveKernels.prepare_ad_pullback, buffered, backend, seed, u0;
                                   active = :unconstrained, progress)
 end
@@ -989,31 +1011,37 @@ function analysed_target(a, built, plan, backend; fresh::Bool = false)
     state = TargetPreparation(nothing)
     centres = target_centres(centre, state)
     replicate = () -> prepare_target!(analysed_target(a, built, plan, backend; fresh = true))
-    density = PreparedSamplerDensity(nothing, state)
+    density = PreparedSamplerDensity(nothing, state, zeros(1))
     if isempty(wanted)
         prior = ConstantPrior(blocks, locations, log_scales)
         pullback = ZeroPullback()
     else
-        prior = PreparedQueryPrior(query, single, blocks, locations, log_scales, noise)
-        pullback = PreparedQueryPullback(state, nothing, exemplar, single, blocks, locations, log_scales, noise)
+        buffered = Base.invokelatest(ReactiveKernels.prepare_nonallocating, query, u0)
+        prior = PreparedQueryPrior(buffered, single, blocks, locations, log_scales, Endpoint[something(noise, 0.0)],
+                                   zeros(1), zeros(d))
+        pullback = PreparedQueryPullback(state, nothing, exemplar, _map_entries(_centre_buffer, exemplar), prior,
+                                         zeros(1), zeros(d))
     end
     t = Target(names, effects, form, density, prior, pullback; replicate, coupled, centres)
     state.build = function (node)
         centres === nothing || prepare_centres!(centres.pullback!, u0, backend, node)
         density.sampler = R.prepare_sampler(built, plan, u0; backend, warm = true, progress = node)
         if !isempty(wanted)
-            seed = _query_seeds(exemplar, blocks, locations, log_scales, noise, single, zeros(J), zeros(J), 0.0)
-            prepared = R.prepare_query_ad(R.prepare_ad_pullback, built, plan, selection, backend, seed, u0;
-                                          progress = node)
+            # Keep the derivative itself, over storage its calls reuse: called through the `QueryAD` that holds it, it
+            # would allocate what it returns.
+            function reusing(query, args...; keywords...)
+                buffered = ReactiveKernels.prepare_nonallocating(query, u0)
+                pullback.prepared = Base.invokelatest(ReactiveKernels.prepare_ad_pullback, buffered, args...; keywords...)
+            end
+            R.prepare_query_ad(reusing, built, plan, selection, backend, _query_seed(pullback.buffers, Val(single)), u0;
+                               progress = node)
             # Check opaque prior reads before making the prepared target available.
             probe = zeros(d)
-            _apply_query_pullback!(probe, prepared,
-                _query_seeds(exemplar, blocks, locations, log_scales, noise, single, ones(J), ones(J), 1.0), u0)
+            _query_pullback!(pullback, probe, u0, ones(J), ones(J), 1.0)
             reads = [names[i] for i in effects if probe[i] != 0]
             isempty(reads) || throw(ArgumentError(
                 "a cell's location or log scale, or the noise scale, reads an effect ($(join(first(reads, 3), ", "))); " *
                 "effects whose prior depends on other effects are not supported"))
-            pullback.prepared = prepared
         end
     end
     t
