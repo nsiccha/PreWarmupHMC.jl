@@ -45,15 +45,17 @@ end
 # Sys.free_memory respects the host/container reading. A job may also have
 # an anonymous memory allowance below it. Use peak RSS as a conservative
 # charge for the model and runtime already in the process.
-function chart_headroom()
+function available_memory()
     free = Int(Sys.free_memory())
     job = tryparse(Float64, get(ENV, "KB_COMPUTE_MEMORY_GIB", ""))
     if job !== nothing && 0 < job < typemax(Int) / 2.0^30
         free = min(free, max(0, floor(Int, job * 2.0^30) - Int(Sys.maxrss())))
     end
-    # Leave room for GC, compilation, the target and accumulating results.
-    div(free, 2)
+    free
 end
+
+# Leave room for GC, compilation, the target and accumulating results.
+chart_headroom() = div(available_memory(), 2)
 
 function chart_budget(limit)
     limit === nothing && return chart_headroom()
@@ -168,4 +170,20 @@ function checked_chart_memory(t; kwargs...)
             "$(m.declared_width) declared slots and up to $(m.active_width) active slots over $(m.levels) levels. $advice"))
     end
     m
+end
+
+# A resumed run's memory. Its window is the saved one and cannot shrink, so only the caller's own limit refuses it.
+# The automatic budget is for choosing a new run's window. It falls as the process's peak memory rises, also by the
+# very run that wrote the save, and a window shortened to fit leaves less than a row to spare. The sizes returned are
+# then those at the budget the saved run needs, which the entries check again.
+function resumed_chart_memory(t; memory_limit_bytes = nothing, kwargs...)
+    memory_limit_bytes === nothing || return checked_chart_memory(t; memory_limit_bytes, kwargs...)
+    m = PreWarmupHMC.chart_memory(t; kwargs...)
+    m.fits && return m
+    need, available = Int(m.estimated_bytes), available_memory()
+    need <= available || @warn "The resumed run's saved window of $(m.rows) rows needs an estimated " *
+        "$(Base.format_bytes(need)), more than the $(Base.format_bytes(available)) that look available. " *
+        "It resumes anyway, since a saved window cannot shrink. If the process runs out of memory, the checkpoint " *
+        "stays: resume it with more memory. To refuse such a resume, pass `memory_limit_bytes`."
+    PreWarmupHMC.chart_memory(t; kwargs..., memory_limit_bytes = need)
 end

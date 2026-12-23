@@ -130,7 +130,8 @@ With `settings.window == 0` and no `rows`, the resumable entries take the larges
 16,000 pooled draws. `minimum_rows` reserves the family's `min_rows` usable training draws plus a held-out
 segment of up to `2 * settings.segment * chains` draws, and holds all supplied draws. Filtering can leave
 fewer usable rows. `feasible_rows` is the maximum that the budget allows. Explicit `rows` or a positive
-`settings.window` stays exact, even for a short scoring window. No sampler setting changes on resume.
+`settings.window` stays exact, even for a short scoring window. No sampler setting changes on resume, and a
+`checkpoint_dir` run resumed without `memory_limit_bytes` is not refused by the default budget.
 """
 function chart_memory end
 

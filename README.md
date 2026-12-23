@@ -313,7 +313,9 @@ Pass the same `memory_limit_bytes` to `online_entries` or `completion_warmup_mcm
 Omitting it uses half the available memory. Leave room for the model, compilation, the first stage and returned
 draws. The default `window = 0` requests up to 16,000 position and gradient rows across all chains. New runs
 may take fewer. Use `PreWarmupHMC.default_settings(t; chains, window = estimate.rows)` to repeat a size that fits.
-The sampler checks explicit sizes and saved states without shortening them. It reports the chosen window in
+The sampler checks explicit sizes and saved states without shortening them. A resumed `checkpoint_dir` run keeps its
+saved window: only an explicit `memory_limit_bytes` refuses it. Without one it resumes, with a warning if the window
+needs more than all the memory that looks available. The sampler reports the chosen window in
 `entries.rows` and `completion.chart.window`. For saved draws pass `saved_rows = size(D, 2)` to the estimate.
 
 Targets with more than 64 coordinates outside cells now default to a compact chart. It uses projected slopes

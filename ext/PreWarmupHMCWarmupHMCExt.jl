@@ -758,8 +758,10 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
         "$saved_rows draws exceed the learning window's $(window_size(settings)) rows. Set settings.window to at least $saved_rows."))
     memory = if saved !== nothing && saved.finished
         nothing  # returning finished results builds no entries
+    elseif saved !== nothing
+        ext.resumed_chart_memory(t; chains = n, settings, family, rows, groups = grouped, memory_limit_bytes)
     else
-        ext.checked_chart_memory(t; chains = n, settings, family, rows, groups = grouped, saved_rows, memory_limit_bytes)
+        ext.checked_chart_memory(t; chains = n, settings, family, groups = grouped, saved_rows, memory_limit_bytes)
     end
     if memory !== nothing
         saved === nothing || length(saved.state.control) == memory.control_length || throw(ArgumentError(

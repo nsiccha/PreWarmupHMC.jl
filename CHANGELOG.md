@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.72
+
+- A stopped chart run now resumes from its `checkpoint_dir` when only the automatic memory budget has shrunk. A run
+  whose learning window was shortened to fit that budget was refused on almost every resume in the same process: the
+  budget counts the process's peak memory, which the first call itself raised, and the saved window cannot shrink.
+  Without `memory_limit_bytes` a resume is no longer refused for memory. It warns if the saved window needs more than
+  all the memory that looks available. An explicit `memory_limit_bytes` still refuses a saved window that does not fit,
+  and new runs are sized and refused as before.
+
 ## 0.1.71
 
 - A warmed gradient call during sampling no longer allocates for a chart with centre features, or for cells whose prior

@@ -739,6 +739,38 @@ end
             @test !outo.completion.checkpoint.resumed && rngs != fresh() && lists_checkpoint(dir3)
         end
 
+        @testset "checkpoint_dir: a smaller automatic budget does not refuse a resume" begin
+            # The automatic budget is half of what a job's allowance leaves above the process's peak memory, and that
+            # peak only rises, also while a call compiles before it is sized: leave the first call room for that. Each
+            # call here stops at its first step, so the save stays the run's start.
+            grouped = Threads.nthreads() > 1
+            leaving(f, bytes) = withenv(f, "KB_COMPUTE_MEMORY_GIB" => string((Sys.maxrss() + bytes) / 2.0^30))
+            stopped(; kw...) = refusal(() -> complete([Xoshiro(100 + i) for i in 1:n8], t8; adaptation = :chart,
+                                                      stop_requested = () -> true, kw...))
+            sized = PreWarmupHMC.chart_memory(t8; chains = n8, groups = grouped)
+            short = sized.fixed_bytes + div(15 * sized.requested, 16) * sized.bytes_per_row
+            dir = mktempdir()
+            e = leaving(() -> stopped(; init = pool8, checkpoint_dir = dir), 2 * short)
+            @test e isa WarmupHMC.CompletionQuorumError
+            first = e.outcome.completion.chart
+            @test sized.minimum_rows <= first.window < sized.requested      # shortened to fit
+            need = first.memory.estimated_bytes
+            refused() = !PreWarmupHMC.chart_memory(t8; chains = n8, groups = grouped, rows = first.window).fits
+            for (left, warns) in ((0, true), (div(9 * need, 5), false))
+                @test leaving(refused, left)                                # the automatic budget is too small
+                logs, e = Test.collect_test_logs(; min_level = Base.CoreLogging.Warn) do
+                    leaving(() -> stopped(; checkpoint_dir = dir, resume = true), left)
+                end
+                @test e isa WarmupHMC.CompletionQuorumError && e.outcome.completion.checkpoint.resumed
+                again = e.outcome.completion.chart
+                @test again.window == first.window && again.memory.fits
+                @test any(l -> occursin("look available", l.message), logs) == warns
+            end
+            # The caller's own limit still refuses.
+            e = stopped(; checkpoint_dir = dir, resume = true, memory_limit_bytes = need - 1)
+            @test e isa ArgumentError && occursin("memory_limit_bytes", e.msg)
+        end
+
         @testset "checkpoint_dir: WarmupHMC's directory rules, and a resume of another run is refused" begin
             fresh() = [Xoshiro(100 + i) for i in 1:n8]
             dir = mktempdir()
