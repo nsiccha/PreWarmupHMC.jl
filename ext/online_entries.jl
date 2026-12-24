@@ -775,21 +775,27 @@ const LEARN_BARRIER = quote
             sitting[c] = sits_c
         end
         taken = online_bulk_sits(sitting, inside)
+        row = online_trace_outside(row, sitting, inside)
         if taken
             fresh = frame_rows(NX, NGX, NLP, nfc)
             losses_new = online_new_draw_loss(fresh[1], fresh[3], watched, effects, shared)
+            worst_new = online_worst_draw_loss(fresh[1], fresh[3], watched, effects, shared)
             if charted
                 fresh_old = frame_rows(NX, NGX, NLP, previous)
                 losses_old = online_new_draw_loss(fresh_old[1], fresh_old[3], watched, effects, shared)
+                worst_old = online_worst_draw_loss(fresh_old[1], fresh_old[3], watched, effects, shared)
                 new_effect = losses_old[1] + 0.0
                 new_population = losses_old[2] + 0.0
             else
                 # Before the first chart the incumbent is the original diagonal benchmark, kept separate
                 # from the metric NUTS uses: the chart and the metric have different loss functions.
                 losses_diag = online_diagonal_loss(NX, NGX, watched, uncharted_centre, uncharted_var, effects, shared)
+                worst_old = online_worst_diagonal_loss(NX, NGX, watched, uncharted_centre, uncharted_var, effects,
+                                                       shared)
                 new_effect = losses_diag[1] + 0.0
                 new_population = losses_diag[2] + 0.0
             end
+            row = online_trace_losses(row, worst_new, worst_old)
             selected = online_select_chart(losses_new[1], losses_new[2], new_effect, new_population)
             taken = selected[1] & true
             scored = selected[2] & true

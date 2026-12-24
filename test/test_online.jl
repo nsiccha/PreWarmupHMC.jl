@@ -206,6 +206,28 @@ function online_method_tests(rng)
         flat_fit = ext.online_diagonal_fit(flat_x, reverse(flat_x; dims = 2), [0.1, 0.2])
         @test flat_fit[1] ≈ [3.0, 5/3] && flat_fit[2] == ones(2)
         @test maximum(ext.online_diagonal_loss(Xd, Gd, wd .> 0, mu_d, v_d, [1, 2], [3])) < 1e-25
+        # The trace names the coordinate of the largest loss: over effects and shared values together, the first of
+        # equal ones, a loss that is not a number before any that is, and none without rows.
+        Rw, Gw = zeros(2, 4), [1.0 2.0 3.0 0.0; 1.0 -2.0 3.0 9.0]
+        on = [true, true]
+        worst_of(R, G, mask = on) = ext.online_worst_draw_loss(R, G, mask, [2, 4], [1, 3])
+        @test worst_of(Rw, Gw) == (40.5, 4.0) && worst_of(Rw, Gw, [true, false]) == (9.0, 3.0)
+        @test worst_of(Rw, Gw)[1] == maximum(ext.online_new_draw_loss(Rw, Gw, on, [2, 4], [1, 3]))
+        @test worst_of(Rw, ones(2, 4)) == (1.0, 2.0)
+        @test isequal(worst_of(Rw, [1.0 NaN NaN 1.0; 1.0 1.0 1.0 Inf]), (NaN, 2.0))
+        @test isequal(worst_of(Rw, [NaN 1.0 1.0 1.0; 1.0 1.0 1.0 Inf]), (NaN, 1.0))
+        @test isequal(worst_of(Rw, Gw, [false, false]), (NaN, NaN))
+        Xw, Gd_w = randn(rng, 9, 3), randn(rng, 9, 3)
+        @test ext.online_worst_diagonal_loss(Xw, Gd_w, trues(9), mu_d, v_d, [1, 2], [3])[1] ==
+              maximum(ext.online_diagonal_loss(Xw, Gd_w, trues(9), mu_d, v_d, [1, 2], [3]))
+        # a refit's report: the bulk's chains outside the candidate, then both worst losses with their coordinates
+        row_w = fill(NaN, length(ext.ONLINE_TRACE_FIELDS))
+        at_w(row, name) = row[findfirst(==(name), ext.ONLINE_TRACE_FIELDS)]
+        out_w = ext.online_trace_outside(row_w, [true, false, false], [true, true, false])
+        @test at_w(out_w, "candidate_outside") == 1.0 && count(!isnan, out_w) == 1
+        both_w = ext.online_trace_losses(out_w, (5.0, 2.0), (3.0, 1.0))
+        @test [at_w(both_w, n) for n in ("candidate_loss", "candidate_loss_at", "incumbent_loss",
+                                         "incumbent_loss_at")] == [5.0, 2.0, 3.0, 1.0]
         # how much of the shared values' slopes the rows support: 1 from twice every regressor (the fewest rows
         # under the old rule), 0 at twice the others (the fewest now), linear between; the ridge on the slopes 1/support - 1
         sup(n, p, fixed) = ext.online_support(ones(n), p, fixed)

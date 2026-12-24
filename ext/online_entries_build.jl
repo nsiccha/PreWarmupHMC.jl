@@ -483,7 +483,8 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol, rank, nu
         new_control = zeros(L), nfc = fc, XT = zeros(C, d),
         GXT = zeros(C, d), into = frame(C), fresh = frame(sC), losses_new = (0.0, 0.0), again = bC, searched = 0,
         fresh_old = frame(sC), losses_old = (0.0, 0.0), selected = (false, false, 0.0, 0.0),
-        losses_diag = (0.0, 0.0), can_fit = false, window_rows = 0, refit_diagonal = false, uncharted = (v, v),
+        losses_diag = (0.0, 0.0), worst_new = (0.0, 0.0), worst_old = (0.0, 0.0),
+        can_fit = false, window_rows = 0, refit_diagonal = false, uncharted = (v, v),
         moments = zeros(C, 4*p+1), stability = (false, false), shifted = false, stable_test = false,
         loss_now = 0.0, flat = 0.0, ending = (0.0, zeros(F), 0.0, 0.0, 0.0, false, 0.0), n_inside = 0, n_in = 0.0, learning_over = false,
         # learning in rounds: one ended transition's row, the buffer's counts

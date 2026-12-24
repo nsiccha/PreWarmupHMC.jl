@@ -451,9 +451,8 @@ end
     online_sum(v) / length(v)
 end
 
-# The chart's loss on a segment's new draws: per frame coordinate the mean of `(g + r)^2` over the
-# rows `mask` selects, then the largest over the effects and over the shared values; NaN without rows.
-@traceable function online_new_draw_loss(R, G, mask, effects, shared)
+# Per frame coordinate the sum of `(g + r)^2` over the rows `mask` selects, and how many rows those are.
+@traceable function online_draw_loss_sums(R, G, mask)
     dim = size(R, 2)
     per = zeros(dim)
     n = 0
@@ -465,6 +464,15 @@ end
             n = n + 1
         end
     end
+    (per, n)
+end
+
+# The chart's loss on a segment's new draws: per frame coordinate the mean of `(g + r)^2` over the
+# rows `mask` selects, then the largest over the effects and over the shared values; NaN without rows.
+@traceable function online_new_draw_loss(R, G, mask, effects, shared)
+    summed = online_draw_loss_sums(R, G, mask)
+    per = summed[1]
+    n = summed[2]
     eff = -Inf
     for j in 1:length(effects)
         eff = max(eff, per[effects[j]] / n)
@@ -474,6 +482,29 @@ end
         sh = max(sh, per[shared[k]] / n)
     end
     (ifelse(n > 0, eff, NaN), ifelse(n > 0, sh, NaN))
+end
+
+# The largest of the same losses over the effects and the shared values together, and its coordinate, for the trace: a
+# loss that is not a number counts as the largest, and of equal ones the first is named. Both NaN without rows.
+@traceable function online_worst_draw_loss(R, G, mask, effects, shared)
+    summed = online_draw_loss_sums(R, G, mask)
+    per = summed[1]
+    n = summed[2]
+    worst = -Inf
+    at = 0.0
+    for j in 1:length(effects)
+        loss = per[effects[j]] / n
+        larger = (loss > worst) | (isnan(loss) & !isnan(worst))
+        worst = ifelse(larger, loss, worst)
+        at = ifelse(larger, 1.0 * effects[j], at)
+    end
+    for k in 1:length(shared)
+        loss = per[shared[k]] / n
+        larger = (loss > worst) | (isnan(loss) & !isnan(worst))
+        worst = ifelse(larger, loss, worst)
+        at = ifelse(larger, 1.0 * shared[k], at)
+    end
+    (ifelse(n > 0, worst, NaN), ifelse(n > 0, at, NaN))
 end
 
 # Batch-and-Match restricted to the diagonal. For each coordinate the inverse mass is sd(x) / sd(g)
@@ -521,6 +552,15 @@ end
 # The diagonal metric's loss on a segment's new draws, the one a chart's is (`online_new_draw_loss`) in the frame
 # `(x - centre) / sqrt(variance)`, where the gradient is `g sqrt(variance)`.
 @traceable function online_diagonal_loss(X, GX, mask, centre, variance, effects, shared)
+    mapped = online_diagonal_rows(X, GX, centre, variance)
+    online_new_draw_loss(mapped[1], mapped[2], mask, effects, shared)
+end
+@traceable function online_worst_diagonal_loss(X, GX, mask, centre, variance, effects, shared)
+    mapped = online_diagonal_rows(X, GX, centre, variance)
+    online_worst_draw_loss(mapped[1], mapped[2], mask, effects, shared)
+end
+# Rows of points and gradients in the frame of a diagonal metric.
+@traceable function online_diagonal_rows(X, GX, centre, variance)
     N = size(X, 1)
     dim = size(X, 2)
     R = zeros(N, dim)
@@ -532,7 +572,7 @@ end
             G[b, i] = GX[b, i] * s
         end
     end
-    online_new_draw_loss(R, G, mask, effects, shared)
+    (R, G)
 end
 
 # Which chains count: at least half the median number of kept draws, and 8; and the number each is
@@ -749,7 +789,8 @@ const ONLINE_TRACE_FIELDS = ("transition", "step_size_median", "step_size_min", 
     "window_used", "log_density_best", "log_density_worst", "edge", "effect_loss_max", "effect_loss_median",
     "population_loss_max", "effects_kept", "gaussian_kept", "rho_min", "rho_max", "chart_taken",
     "new_effect_loss_max", "new_population_loss_max", "step_sizes_searched", "learn_from", "most_in_since",
-    "losses_since_clean", "loss_mark", "loss_mark_at", "learned")
+    "losses_since_clean", "loss_mark", "loss_mark_at", "learned",
+    "candidate_outside", "candidate_loss", "candidate_loss_at", "incumbent_loss", "incumbent_loss_at")
 
 # The row's first part, from the segment (before the refit).
 @traceable function online_trace_segment(trace, transitions, log_step, acceptance, steps_taken, n, divergent, nuts,
@@ -793,6 +834,27 @@ end
     for i in 8:length(numbers)
         out[length(out) - length(numbers) + i] = numbers[i]
     end
+    out
+end
+
+# How the refit's chart, the candidate, did, taken or not: how many of the bulk's chains (`inside`) do not sit in it.
+@traceable function online_trace_outside(trace, sitting, inside)
+    out = copy(trace)
+    outside = 0.0
+    for c in 1:length(inside)
+        outside = outside + ifelse(inside[c] & !sitting[c], 1.0, 0.0)
+    end
+    out[34] = outside
+    out
+end
+# And, once the whole bulk sits in it, its largest loss on the new draws and that loss's coordinate, then the same two
+# of the incumbent it competes with (`online_worst_draw_loss`): the chart, or before the first the plain diagonal.
+@traceable function online_trace_losses(trace, candidate, incumbent)
+    out = copy(trace)
+    out[35] = candidate[1]
+    out[36] = candidate[2]
+    out[37] = incumbent[1]
+    out[38] = incumbent[2]
     out
 end
 

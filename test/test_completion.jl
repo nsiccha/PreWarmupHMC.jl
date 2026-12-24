@@ -892,7 +892,8 @@ end
             run = (; source = :cold_fallback, settings = (; cap = 40, bulk = 10.0, tolerance = 1.1, flat_segments = 2))
             # Chain four joined after the tests. Its new density and step must not enter either test.
             members = [true, true, true, false]
-            state = (; learned_at = 40, learned = false, transitions = 40, segments = 8, held = 3.0, in_since = 10.0,
+            state = (; control = [1.0], learned_at = 40, learned = false, transitions = 40, segments = 8, held = 3.0,
+                     in_since = 10.0,
                      last_move = 25.0, losses = 1.0, since = 25.0, mark = 12.5, ring = [0.0, 12.5], refit_at = 35.0,
                      rounds = 64, in_chart = trues(4),
                      pool_settled = false, warming = ones(4), pool_count = 20., metric_since = 2.,
@@ -900,7 +901,7 @@ end
                      own_reports = [2., 1., 0., 0.], own_step = [1., 1., 100., 1.],
                      completed = [1., 8., 1., 1.], own_start = zeros(4),
                      own_metric_since = ones(4), own_step_since = ones(4))
-            snapshot(s, m = members) = driver.warmup_status(ext, run, s, m)
+            snapshot(s, m = members, refused = nothing) = driver.warmup_status(ext, run, s, m, refused)
             before = (; members, reports = 10)
             @test driver.warmup_members_after(nothing, before, state) == members
             @test driver.warmup_members_after(members, (; members = trues(4), reports = 11), state) == members
@@ -924,6 +925,47 @@ end
             @test occursin("loss mark 12.5 at 25", ltext) && occursin("recent losses 12.5 ·", ltext)
             @test occursin("evidence 25%", ltext) && occursin("evidence not watched yet", driver.learning_text(cold))
             @test driver.learning_text(w.learning) == "cap reached at 40 of 40 transitions, 8 segments"
+            @test w.learning.charted && w.learning.refused === nothing && !occursin("no chart", ltext)
+            # Without a chart: the last one refused, from the report of the call that fitted it, named by its reason.
+            bare = merge(state, (; control = [0.0]))
+            names = ["m", "tau", "x[1]"]
+            fields = Symbol.(ext.ONLINE_TRACE_FIELDS)
+            report(; at...) = Float64[get(values(at), k, NaN) for k in fields]
+            after(refused = nothing, s = bare; at...) = driver.refused_after(refused, ext, names, s, report(; at...))
+            fitted = (; transition = 35, chains_in_bulk = 3, candidate_outside = 0)
+            worse = after(; fitted..., candidate_loss = 51.234, candidate_loss_at = 2, incumbent_loss = 7.5,
+                          incumbent_loss_at = 3)
+            @test worse === (; transitions = 35, reason = :worse_loss, chains_outside = 0, chains_in_bulk = 3,
+                             loss = 51.234, parameter = "tau", diagonal_loss = 7.5, diagonal_parameter = "x[1]")
+            outside = after(worse; fitted..., candidate_outside = 2)
+            @test outside.reason === :chains_outside && outside.chains_outside == 2
+            @test outside.loss === outside.parameter === nothing
+            @test outside.diagonal_loss === outside.diagonal_parameter === nothing
+            broken = after(; fitted..., candidate_loss = NaN, candidate_loss_at = 1, incumbent_loss = 2.0,
+                           incumbent_loss_at = 1)
+            @test broken.reason === :loss_not_finite && broken.parameter == "m" && isnan(broken.loss)
+            @test after(; fitted...).reason === :no_draws
+            @test after(worse; transition = 38) === worse              # a segment without a refit keeps the last
+            @test after(worse, state; fitted..., chart_taken = 1) === nothing    # a chart taken ends the record
+            text(refused, s = bare) = driver.learning_text(snapshot(s, members, refused).learning)
+            early = merge(bare, (; learned_at = 0, transitions = 38))
+            @test startswith(text(worse), "cap reached at 40 of 40 transitions, 8 segments · no chart, sampling in " *
+                             "the model's coordinates: ") && occursin("35 transitions", text(worse))
+            @test occursin("worst loss of 51.23 (tau); the plain diagonal's is 7.5 (x[1])", text(worse))
+            @test startswith(text(worse, merge(bare, (; learned = true))), "learning ended on evidence at 40 of 40")
+            @test occursin("no chart yet: ", text(worse, early)) && occursin("51.23 (tau)", text(worse, early))
+            @test occursin("does not hold 2 of the 3 chains in the bulk", text(outside, early))
+            @test occursin("no finite worst loss (m)", text(broken))
+            @test occursin("no new draws", text(after(; fitted...)))
+            @test occursin("too few draws to fit one", text(nothing, merge(early, (; refit_at = 0.0))))
+            @test occursin("at 35 transitions, was refused (this checkpoint does not say why)", text(nothing))
+            # The warning: once learning has ended without a chart, not before it has, nor after an early stop.
+            warned(s, refused; cap = 40) = driver.warn_without_chart((; settings = (; cap)), s, refused)
+            said = r"learning ended after 40 transitions without a chart.*51\.23 \(tau\).*:none"
+            @test_logs (:warn, said) warned(bare, worse)
+            @test_logs warned(early, worse)
+            @test_logs warned(state, nothing)
+            @test_logs warned(bare, nothing; cap = 0)                  # no learning asked for
             @test w.pool.metric.met && w.pool.step == (; reports = 7, required = 8, met = false)
             @test w.pool.steady && w.pool.enough && !w.pool.precise && w.pool.twice_error == 0.2
             @test w.chains isa Tuple && map(c -> c.reason, w.chains) == (:lagging, :pooling, :pooling, :joined)
@@ -975,6 +1017,101 @@ end
             fewer = driver.time_report(driver.ChartTime(Base.structdiff(report, NamedTuple{(:rounds,)})))
             @test fewer.rounds == (; calls = 0, seconds = 0.0) && fewer.segment_ends == report.segment_ends
             Treebars.finalize_progress!(root)
+        end
+
+        # Independent normals: the plain diagonal is exact, so its loss is zero up to rounding, and every chart fitted
+        # keeps a small error and loses. `prior_log_scale` is the effects' scale as the chart is told it.
+        @testset "learning that takes no chart: the source, one warning, the live line, through stops and resumes" begin
+            function independent(prior_log_scale)
+                scales = [0.4, 1.0, 2.5, 1.0, 1.0]
+                function density(g, x)
+                    g .= .-x ./ scales .^ 2
+                    -0.5 * sum(abs2, x ./ scales)
+                end
+                Target(["s[1]", "s[2]", "s[3]", "x[1]", "x[2]"], [4, 5], ones(2), density,
+                       (mu, ls, q) -> (mu .= 0.0; ls .= prior_log_scale; 0.0),
+                       (out, q, cmu, cls, cl) -> (fill!(out, 0.0); nothing))
+            end
+            ti = independent(0.0)
+            si = PreWarmupHMC.OnlineSettings(chains = 4, cap = 40, ess = 30, look = 15, capacity = 64)
+            pool_i = 0.5 .* randn(Xoshiro(1), 5, 8)
+            dir = mktempdir()
+            driver = Base.get_extension(PreWarmupHMC, :PreWarmupHMCWarmupHMCExt)
+            # A run's outcome, returned or thrown, the messages about a missing chart, and the display's last text.
+            # `threads`: how many groups the chains step in, whatever Julia's own number of threads.
+            function run_i(t = ti; stop_at = nothing, threads = 1, kw...)
+                root = Treebars.initialize_progress!(:state)
+                stop() = stop_at !== nothing && occursin(stop_at, Treebars.render_text(root))
+                logs, outcome = Test.collect_test_logs() do
+                    try
+                        Base.invokelatest(driver.run_chart, driver.ChartProgress(root, nothing),
+                                          [Xoshiro(100 + i) for i in 1:4], t, threads; stop_requested = stop,
+                                          warn_divergent_fraction = 1.0, kw...)
+                    catch e
+                        e isa WarmupHMC.CompletionQuorumError || rethrow()
+                        e.outcome
+                    end
+                end
+                shown = Treebars.render_text(root)
+                Treebars.finalize_progress!(root)
+                (; outcome, c = outcome.completion, shown,
+                 said = [l.message for l in logs if occursin("without a chart", l.message)])
+            end
+            whole = run_i(; init = pool_i, settings = si)
+            learning = whole.c.warmup.learning
+            @test whole.c.quorum_met && whole.c.chart.control[1] == 0
+            @test whole.c.chart.source === :none && whole.c.chart.draws === nothing
+            @test learning.status === :cap && !learning.charted
+            r = learning.refused
+            @test r.reason === :worse_loss && r.transitions == learning.refit_at && r.chains_outside == 0
+            @test 0 <= r.diagonal_loss < 1e-25 < r.loss < 1e-3
+            @test r.parameter in ti.names && r.diagonal_parameter in ti.names
+            @test length(whole.said) == 1 && occursin("($(r.parameter)); the plain diagonal's is", only(whole.said))
+            @test occursin("no chart, sampling in the model's coordinates: the last chart fitted, at ", whole.shown)
+            # With the chains in groups another entry ends the segments: the same run, refusal and warning.
+            grouped = run_i(; init = pool_i, settings = si, threads = 3)
+            @test length(grouped.c.groups) > 1 == length(whole.c.groups)
+            same_run(grouped.outcome, whole.outcome)
+            @test grouped.c.warmup.learning.refused == r && grouped.said == whole.said
+            # As a caller starts it, on Julia's threads.
+            called = refusal(() -> complete([Xoshiro(100 + i) for i in 1:4], ti; adaptation = :chart, init = pool_i,
+                                            settings = si, stop_requested = () -> true))
+            @test called isa WarmupHMC.CompletionQuorumError && called.outcome.completion.chart.source === :none
+            # Told a scale that is not a number, no chart can hold a chain: the other reason, without losses.
+            outside = run_i(independent(NaN); init = pool_i, settings = si)
+            o = outside.c.warmup.learning.refused
+            @test outside.c.chart.source === :none && o.reason === :chains_outside
+            @test o.chains_outside == o.chains_in_bulk > 0 && o.loss === o.diagonal_loss === nothing
+            @test occursin("does not hold $(o.chains_outside) of the $(o.chains_in_bulk) chains", only(outside.said))
+            # Stopped once a chart has been refused: learning goes on, so nothing is said yet, but the display shows it.
+            early = run_i(; init = pool_i, settings = si, checkpoint_dir = dir,
+                          stop_at = "no chart yet: the last chart fitted")
+            @test early.c.stop_reason === :stopped && early.c.chart.source === :none && isempty(early.said)
+            @test early.c.warmup.learning.status === :learning
+            @test early.c.warmup.learning.refused.reason === :worse_loss
+            # Resumed and stopped as sampling starts: said once, as learning ends.
+            middle = run_i(; checkpoint_dir = dir, resume = true, stop_at = "no chart, sampling")
+            @test middle.c.stop_reason === :stopped && middle.said == whole.said
+            # Resumed again, and the finished run reopened: each says it, and the run is the one never stopped.
+            for _ in 1:2
+                again = run_i(; checkpoint_dir = dir, resume = true)
+                @test again.said == whole.said && occursin("no chart, sampling", again.shown)
+                same_run(again.outcome, whole.outcome)
+            end
+            # A save from before 0.1.81 has no record of the refusal: the source is right, the reason is not made up.
+            file = joinpath(dir, driver.CHECKPOINT)
+            driver.atomic_serialize(file, Base.structdiff(driver.deserialize(file), NamedTuple{(:refused,)}))
+            old = run_i(; checkpoint_dir = dir, resume = true)
+            @test old.c.chart.source === :none && old.c.warmup.learning.refused === nothing
+            @test occursin("was refused (this checkpoint does not say why)", only(old.said))
+            # Started from draws that give no chart, and learning none either: `:none` too, with the draws' fit beside it.
+            D = 0.5 .* randn(Xoshiro(2), 5, 40)
+            fallen = run_i(; draws = (; D, GD = fill(NaN, size(D))), settings = si)
+            @test fallen.c.chart.source === :none && fallen.c.chart.draws.used == 0 && length(fallen.said) == 1
+            # `cap = 0` asks for no learning, so its end is not worth a warning.
+            unlearned = run_i(; init = pool_i, settings = PreWarmupHMC.OnlineSettings(chains = 4, cap = 0, ess = 30,
+                                                                                    look = 15, capacity = 64))
+            @test unlearned.c.chart.source === :none && isempty(unlearned.said)
         end
 
         @testset "a fresh check with an undefined R-hat, then steps without checks" begin

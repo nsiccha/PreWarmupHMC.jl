@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.81
+
+- A chart run whose learning ends without a chart now says so. Until now it sampled in the model's own coordinates while
+  `completion.chart.source` read `:learned`. That field is now `:none` for every run that ends without a chart, whether
+  it started from `init` or from `draws`, or was stopped before it had one. Code that treats every value but `:draws`
+  and `:cold_fallback` as a learned chart needs a case for it.
+- One warning when learning ends gives the reason: some chains in the bulk do not sit in the last chart fitted, or its
+  worst loss on new draws is above the plain diagonal's. For a loss it names both numbers and the parameter each comes
+  from. Resuming or reopening such a run warns again. `cap = 0`, which asks for no learning, does not warn.
+- `completion.warmup.learning` has two new fields, `charted` and `refused` (that last chart's numbers, `nothing` once a
+  chart is taken), and the Treebars line for learning shows them while the run is going.
+- Which charts are taken, and the draws, do not change. Runs saved by earlier versions resume. Such a save does not hold
+  the reason for a refusal, and the messages say that until the next chart is fitted.
+
 ## 0.1.80
 
 - **The few-directions chart costs less per gradient.** Its matrix steps were loops that walked matrices by row, one

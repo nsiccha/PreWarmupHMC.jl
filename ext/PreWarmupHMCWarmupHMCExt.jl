@@ -393,12 +393,14 @@ mutable struct Saves
     last::UInt64
 end
 
-function save!(v::Saves, run, began, s, X, div, steps, checks, validation, warmup_members, clock; evidence = nothing)
+function save!(v::Saves, run, began, s, X, div, steps, checks, validation, warmup_members, refused, clock;
+               evidence = nothing)
     started = time_ns()
     elapsed = v.before + (started - began) / 1e9
     atomic_serialize(joinpath(v.plan.dir, CHECKPOINT),
-                     merge(run, (; state = s, window = size(s.WX, 1), X, div, steps, checks, validation, warmup_members, evidence,
-                                   finished = evidence !== nothing, elapsed, time = time_report(clock))))
+                     merge(run, (; state = s, window = size(s.WX, 1), X, div, steps, checks, validation, warmup_members,
+                                   refused, evidence, finished = evidence !== nothing, elapsed,
+                                   time = time_report(clock))))
     v.count += 1
     v.last = time_ns()
     timed!(clock, :saves, started)
@@ -514,12 +516,58 @@ function warmup_reason(s, c, stage, members, metric_lag, step_lag, in_bulk, step
     step_ok ? :eligible : :step_too_small
 end
 
+# The last chart learning fitted and did not take, while the run has none, from the report `trace` of the call that
+# fitted it; `nothing` once there is a chart. `reason`: `:chains_outside`, not every chain in the bulk sits in it;
+# `:loss_not_finite` or `:worse_loss`, its worst loss on the new draws against that of the plain diagonal
+# (`online_select_chart`); `:no_draws`, no chain in the bulk had new draws to compare them on. A loss not computed is
+# `nothing`, as is its parameter.
+function refused_after(refused, ext, names, s, trace)
+    iszero(s.control[1]) || return nothing
+    field(name) = trace[something(findfirst(==(name), ext.ONLINE_TRACE_FIELDS))]
+    isnan(field("candidate_outside")) && return refused    # the call fitted no chart
+    worst(name) = isnan(field(name * "_at")) ? (nothing, nothing) : (field(name), names[Int(field(name * "_at"))])
+    loss, parameter = worst("candidate_loss")
+    diagonal_loss, diagonal_parameter = worst("incumbent_loss")
+    outside = Int(field("candidate_outside"))
+    reason = outside > 0 ? :chains_outside : loss === nothing ? :no_draws :
+             isfinite(loss) ? :worse_loss : :loss_not_finite
+    (; transitions = Int(field("transition")), reason, chains_outside = outside,
+       chains_in_bulk = Int(field("chains_in_bulk")), loss, parameter, diagonal_loss, diagonal_parameter)
+end
+
+# Why the run has no chart, in words. A checkpoint from before 0.1.81 does not hold the refusal of a chart it fitted.
+function refused_text(refused, refit_at)
+    refused === nothing && return refit_at > 0 ?
+        "the last chart fitted, at $(Int(refit_at)) transitions, was refused (this checkpoint does not say why)" :
+        "too few draws to fit one"
+    (; reason, loss, parameter, diagonal_loss, diagonal_parameter) = refused
+    short(x) = round(x; sigdigits = 4)
+    chart = "the last chart fitted, at $(refused.transitions) transitions,"
+    reason === :chains_outside &&
+        return "$chart does not hold $(refused.chains_outside) of the $(refused.chains_in_bulk) chains in the bulk"
+    reason === :no_draws && return "$chart had no new draws of a chain in the bulk to be compared on"
+    diagonal = "the plain diagonal's is $(short(diagonal_loss)) ($diagonal_parameter)"
+    reason === :loss_not_finite && return "$chart has no finite worst loss ($parameter); $diagonal"
+    "$chart has a worst loss of $(short(loss)) ($parameter); $diagonal"
+end
+
+# Once learning has ended without a chart. A run with `cap = 0` asked for no learning.
+function warn_without_chart(run, s, refused)
+    iszero(s.control[1]) && s.learned_at > 0 && run.settings.cap > 0 || return nothing
+    numbers = refused === nothing ? "" : "; completion.warmup.learning.refused has the numbers"
+    @warn "completion_warmup_mcmc(...; adaptation = :chart): learning ended after $(Int(s.transitions)) transitions " *
+        "without a chart: $(refused_text(refused, s.refit_at)). The chains sample in the model's own coordinates " *
+        "(completion.chart.source = :none$numbers)"
+    nothing
+end
+
 # Where the end of learning stands, from the state the step's own rule (`online_end_point`) left: the segments run, the
 # chains in the bulk after the last one, the transition from which the evidence is watched (`nothing` while it is not)
 # and the last at which the chains moved, the clean losses since then and the `2 flat_segments` the rule needs, the
 # loss mark and its transition, the last `flat_segments` losses watched (oldest first, zeros before any), the last
-# refit, and the step's own `learning` fraction (`online_learning`, 1 once learning has ended).
-function learning_status(ext, run, s, status)
+# refit, whether there is a chart and without one the last refused (`refused_after`), and the step's own `learning`
+# fraction (`online_learning`, 1 once learning has ended).
+function learning_status(ext, run, s, status, refused)
     settings = run.settings
     F = settings.flat_segments
     seen(x) = x >= 0 ? Int(x) : nothing
@@ -530,13 +578,13 @@ function learning_status(ext, run, s, status)
        chains_in_bulk = Int(s.held), watched_from = seen(s.in_since), moved_at = seen(s.last_move),
        clean_losses = Int(s.losses), losses_needed = 2 * F, mark = s.since >= 0 ? Float64(s.mark) : nothing,
        mark_at = seen(s.since), recent_losses = collect(Float64, s.ring), refit_at = Int(s.refit_at),
-       progress = Float64(progress))
+       charted = !iszero(s.control[1]), refused, progress = Float64(progress))
 end
 
-function warmup_status(ext, run, s, members)
+function warmup_status(ext, run, s, members, refused)
     settings = run.settings
     status = run.source === :draws ? :draws : s.learned_at == 0 ? :learning : s.learned ? :evidence : :cap
-    learning = learning_status(ext, run, s, status)
+    learning = learning_status(ext, run, s, status, refused)
     stage = status === :learning ? :learning : !any(>(0.5), s.warming) ? :complete :
             s.pool_settled ? :settled : any(>(0), s.completed) ? :pooling : :waiting_for_reports
     pool = stage === :pooling ? pool_status(ext, s, log(settings.tolerance)) : nothing
@@ -568,9 +616,11 @@ end
 
 function learning_text(l)
     l.status === :draws && return "chart from saved draws"
-    label = l.status === :learning ? "learning" : l.status === :cap ? "cap reached" : "learned on evidence"
+    label = l.status === :learning ? "learning" : l.status === :cap ? "cap reached" :
+            l.charted ? "learned on evidence" : "learning ended on evidence"
     head = "$label at $(l.transitions) of $(l.cap) transitions, $(l.segments) segments"
-    l.status === :learning || return head
+    why = l.charted ? "" : refused_text(l.refused, l.refit_at)
+    l.status === :learning || return l.charted ? head : "$head · no chart, sampling in the model's coordinates: $why"
     short(x) = round(x; sigdigits = 4)
     parts = [head, "$(l.chains_in_bulk) chains in bulk" *
                    (l.watched_from === nothing ? ", evidence not watched yet" : ", watched from $(l.watched_from)")]
@@ -579,6 +629,7 @@ function learning_text(l)
     l.mark === nothing || push!(parts, "loss mark $(short(l.mark)) at $(l.mark_at)")
     watched = [short(x) for x in l.recent_losses if x != 0]
     isempty(watched) || push!(parts, "recent losses $(join(watched, ", "))")
+    l.charted || push!(parts, "no chart yet: $why")
     push!(parts, "last refit at $(l.refit_at)", "evidence $(round(Int, 100 * l.progress))%")
     join(parts, " · ")
 end
@@ -815,15 +866,17 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
     validation = saved === nothing ? NO_VALIDATION : get(saved, :validation, NO_VALIDATION)
     evidence = saved === nothing ? nothing : get(saved, :evidence, nothing)
     warmup_members = saved === nothing ? nothing : get(saved, :warmup_members, nothing)
+    refused = saved === nothing ? nothing : get(saved, :refused, nothing)
+    saved === nothing || warn_without_chart(run, s, refused)
     if saves !== nothing && saved === nothing
         foreach(f -> f == CHECKPOINT || rm(joinpath(plan.dir, f)), plan.discard)
-        save!(saves, run, began, s, X, div, steps, checks, validation, warmup_members, clock)
+        save!(saves, run, began, s, X, div, steps, checks, validation, warmup_members, refused, clock)
     end
     observed = p.node !== nothing || (!finished && p.observer !== nothing)
     blocks = observed ? divergence_index(div) : nothing
     if !finished
         stepping = chain_steps(ext, E, targets, groups)
-        p.node === nothing || show_warmup!(p.node, warmup_status(ext, run, s, warmup_members))
+        p.node === nothing || show_warmup!(p.node, warmup_status(ext, run, s, warmup_members, refused))
         # a resumed stream shows its saved draws before its first call, which can compile for minutes
         p.node === nothing || s.phase < 2 || show_stream!(p.node, s, divergence_status(ext, s, div, blocks))
         s.phase < 2 ? phase!(p, :learning, "Learning the chart") : phase!(p, :stream, "Sampling")
@@ -831,7 +884,8 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
         while true
             stop = stop_requested !== nothing && stop_requested() === true
             # The state this call ends is the one a resume continues, so it is saved before the call.
-            stop && unsaved && save!(saves, run, began, s, X, div, steps, checks, validation, warmup_members, clock)
+            stop && unsaved &&
+                save!(saves, run, began, s, X, div, steps, checks, validation, warmup_members, refused, clock)
             learning = s.phase < 2
             before = !stop && !learning && any(>(0.5), s.warming) ?
                      (; members = copy(s.in_chart), reports = sum(s.completed)) : nothing
@@ -842,8 +896,12 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
             first_call = false
             show_time!(p.node, clock)
             warmup_members = warmup_members_after(warmup_members, before, s)
+            if learning
+                refused = refused_after(refused, ext, run.names, s, r.trace)
+                warn_without_chart(run, s, refused)
+            end
             if p.node !== nothing && (learning || before !== nothing)
-                show_warmup!(p.node, warmup_status(ext, run, s, warmup_members))
+                show_warmup!(p.node, warmup_status(ext, run, s, warmup_members, refused))
             end
             for k in 1:r.kept_count
                 c = r.kept_chain[k]
@@ -880,7 +938,7 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
                 unsaved = true
                 # at the end of learning, and every `checkpoint_interval` seconds
                 if learning && s.phase >= 2 || interval_due(saves)
-                    save!(saves, run, began, s, X, div, steps, checks, validation, warmup_members, clock)
+                    save!(saves, run, began, s, X, div, steps, checks, validation, warmup_members, refused, clock)
                     unsaved = false
                 end
             end
@@ -888,11 +946,11 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
         # A run that ended on its evidence (or failed) is saved finished, so that a resume returns its outcome; one
         # the host stopped keeps the save before its last call, from which a resume goes on.
         saves === nothing || s.stopped ||
-            save!(saves, run, began, s, X, div, steps, checks, validation, warmup_members, clock; evidence)
+            save!(saves, run, began, s, X, div, steps, checks, validation, warmup_members, refused, clock; evidence)
     elseif evidence === nothing
         evidence = chart_evidence(ext, X, s.kept, s.kstride, settings)
     end
-    warmup = warmup_status(ext, run, s, warmup_members)
+    warmup = warmup_status(ext, run, s, warmup_members, refused)
     if finished && p.node !== nothing
         show_warmup!(p.node, warmup)
         show_stream!(p.node, s, divergence_status(ext, s, div, blocks))
@@ -964,7 +1022,7 @@ function chart_start(p, ext, rngs, t::Target, n, d; init, draws, settings, famil
              "the $(fitted.n_draws) draws gave no chart ($(fitted.used) had a finite position and gradient)" :
              "the chart fitted from the $(fitted.n_draws) draws does not hold the chains' starts") *
             "; the chains start cold from the draws and learn a chart in warm-up (completion.chart.source = " *
-            ":cold_fallback)"
+            ":cold_fallback, or :none if they learn none)"
     end
     # the first stage's numbers the result reports, and the gradients of each of its lanes
     numbers = stage === nothing ? nothing :
@@ -1070,9 +1128,11 @@ function chart_outcome(p, ext, t::Target, run, s, X, div, blocks, steps, checks,
         stopped = Bool(s.stopped), status = Int(s.status),
         # where the chart came from: learned in warm-up after the first stage (`:learned`), fitted from `draws` and
         # held by the starts (`:draws`, only the step sizes adapted), or fitted from `draws` and not holding them, so
-        # learned in warm-up from the draws' starts (`:cold_fallback`); `draws` holds that fit, `nothing` without it
+        # learned in warm-up from the draws' starts (`:cold_fallback`); or from nowhere, with the run in the model's own
+        # coordinates (`:none`, whatever it started from). `draws` holds the fit from `draws`, `nothing` without it
         chart = (; run.family, control = copy(s.control), next_control = copy(s.next_control), learned = Bool(s.learned),
-                 run.source, draws = run.fitted, window = size(s.WX, 1), memory),
+                 source = iszero(s.control[1]) ? :none : run.source, draws = run.fitted,
+                 window = size(s.WX, 1), memory),
         first_stage = stage === nothing ? nothing :
                       (; stage.gradients, stage.below, stage.level, stage.timed, stage.status),
         seeds = (; first_stage = stage === nothing ? nothing : run.seeds.first_stage, run.seeds.warmup), run.settings,

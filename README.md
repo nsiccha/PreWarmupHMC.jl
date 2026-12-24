@@ -417,7 +417,7 @@ To start from an existing fit instead, pass its draws (one a column) and, if you
 
 ```julia
 (; results, completion) = WarmupHMC.completion_warmup_mcmc(rngs, target; adaptation = :chart, draws = (; D, GD))
-completion.chart.source      # :draws, or :cold_fallback when the fitted chart does not hold the starts
+completion.chart.source      # :draws, :cold_fallback if the fitted chart does not hold the starts, :none without a chart
 ```
 
 The sampler skips the first stage, fits the chart and diagonal from the draws, resamples starts evenly and
@@ -486,6 +486,26 @@ The sampler ignores observer return values and propagates observer errors. Keep 
 early stop, use `stop_requested = () -> ...`, polled before each online step after setup. A Treebars interrupt
 can feed that predicate explicitly. The windowed sampler's `callback` doesn't apply here.
 
+### A run without a chart
+
+Learning takes a chart only if every chain in the high-density region (the bulk) sits in it and its worst loss on new
+draws is no higher than the plain diagonal's. If it refuses every chart, the run samples in the model's own coordinates.
+Such a run (0.1.81) has `completion.chart.source === :none`, whatever it started from, and warns when learning ends:
+
+```julia
+if completion.chart.source === :none
+    @show completion.warmup.learning.refused
+end
+```
+
+`refused` describes the last chart fitted: the `transitions` at which it was fitted and the `reason`. For
+`:chains_outside`, `chains_outside` of the `chains_in_bulk` did not sit in it. For `:worse_loss`, `loss` and
+`diagonal_loss` are the two worst losses, and `parameter` and `diagonal_parameter` name where each occurs.
+`:loss_not_finite` means the chart's loss was not a finite number, and `:no_draws` that no chain in the bulk had new
+draws to compare on. `refused` is `nothing` if there were too few draws to fit any chart, or if the run was
+saved before 0.1.81. The Treebars `learning` line says the same while the run is going. A run stopped before it had a
+chart also reads `:none`, without the warning.
+
 ### Why are chains still warming?
 
 If a fit stops before its first draw, check `err.outcome.completion.warmup` on the
@@ -515,6 +535,8 @@ end
   `losses_needed` (twice `settings.flat_segments`) `clean_losses` after it. `mark` and
   `mark_at` are the last loss improvement, which the time since the start must then double.
   `recent_losses` are the last `flat_segments` losses watched, oldest first (zeros before any).
+  `charted` says whether the run has a chart yet, and `refused` why the last one fitted was not
+  taken (see [above](#a-run-without-a-chart)).
   `refit_at` is the last refit and `progress` the step's own fraction, 1 once learning has ended.
   Losses that keep rising and a `moved_at` that keeps advancing mean the chains are still
   travelling, and learning cannot end before `losses_needed` more segments.
