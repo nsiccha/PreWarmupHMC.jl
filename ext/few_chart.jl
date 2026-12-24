@@ -23,56 +23,23 @@
 # The model enters through ext/online_methods.jl's bindings (`online_bindings`), each taking the runtime `data`
 # (`NamedTuple()` for a data-free target) as its last argument, so one compiled method serves several data sets.
 #
-# Like ext/online_methods.jl, the helpers read and write single elements, for the portable C++ emission.
+# Products of matrices are written as products, so each target uses its own: BLAS, `jnp.matmul`, and in portable C++
+# Eigen, BLAS or plain loops, as compiled (ext/online_methods.jl). The rest reads and writes single elements.
 
 # ---------------------------------------------------------------- small pieces
 
 # I + A'A.
 @traceable function few_gram(A)
-    J = size(A, 1)
     K = size(A, 2)
-    G = zeros(K, K)
+    G = A' * A
     for k in 1:K
-        for l in 1:K
-            s = k == l ? 1.0 : 0.0
-            for j in 1:J
-                s = s + A[j, k] * A[j, l]
-            end
-            G[k, l] = s
-        end
+        G[k, k] = G[k, k] + 1.0
     end
     G
 end
 
-# A'v.
-@traceable function few_tmul(A, v)
-    J = size(A, 1)
-    K = size(A, 2)
-    out = zeros(K)
-    for k in 1:K
-        s = 0.0
-        for j in 1:J
-            s = s + A[j, k] * v[j]
-        end
-        out[k] = s
-    end
-    out
-end
-
-# A u.
-@traceable function few_mul(A, u)
-    J = size(A, 1)
-    K = size(A, 2)
-    out = zeros(J)
-    for j in 1:J
-        s = 0.0
-        for k in 1:K
-            s = s + A[j, k] * u[k]
-        end
-        out[j] = s
-    end
-    out
-end
+# The dot product of each row of X with the same row of Y.
+@traceable few_row_dots(X, Y) = vec(sum(X .* Y; dims = 2))
 
 # I + L.
 @traceable function few_plus_identity(L)
@@ -103,54 +70,48 @@ end
 # `h`, `A`, the Cholesky factor `Lg` of I + A'A, `w`, `beta = (I + A'A)^-1 A'w` and the mean `a`.
 @traceable function few_parts(s, theta, dl, UF, e, B)
     J = length(s)
-    K = size(UF, 2)
-    predictors = few_predict(theta, B, J)
-    c, dg, h, w = zeros(J), zeros(J), zeros(J), zeros(J)
-    A = zeros(J, K)
+    # a wide chart's B has more than J rows; nothing reads the others here, and copying the first J out costs more
+    slopes = B * few_predict(theta, B, J)
+    c, dg, h, w, a = zeros(J), zeros(J), zeros(J), zeros(J), zeros(J)
     for j in 1:J
         dg[j] = 1.0 + s[j] * s[j] * dl[j]
         h[j] = 1.0 / sqrt(dg[j])
-        sigma = s[j] * h[j]
-        for k in 1:K
-            A[j, k] = sigma * UF[j, k]
+        c[j] = e[j] + slopes[j]
+        w[j] = s[j] * h[j] * c[j]
+    end
+    # by column; a prepared gradient keeps the storage of a returned matrix that `zeros` made, not of a broadcast's
+    A = zeros(J, size(UF, 2))
+    @inbounds for k in 1:size(UF, 2)
+        for j in 1:J
+            A[j, k] = s[j] * h[j] * UF[j, k]
         end
-        t = e[j]
-        for k in 1:length(predictors)
-            t = t + B[j, k] * predictors[k]
-        end
-        c[j] = t
-        w[j] = sigma * t
     end
     Lg = online_cholesky(few_gram(A))
-    beta = online_backward(Lg, online_forward(Lg, few_tmul(A, w)))
-    Ab = few_mul(A, beta)
-    a = zeros(J)
+    beta = online_backward(Lg, online_forward(Lg, A' * w))
+    Ab = A * beta
     for j in 1:J
         a[j] = h[j] * (w[j] - Ab[j])
     end
     (c, dg, h, A, Lg, w, beta, a)
 end
 
-# The model point of chart position `q`, with the pieces of the way there that the gradient needs: `u = A'q[effects]`,
-# `v1 = (I + Lg)^-1 u`, `zc = Lg^-T v1`, `y0 = q[effects] - A zc` and the standardized effects `z = a + h y0`.
+# The model point of chart position `q`, with the pieces of the way there that the gradient needs: `qe = q[effects]`,
+# `v1 = (I + Lg)^-1 A'qe`, `zc = Lg^-T v1` and the standardized effects `z = a + h (qe - A zc)`.
 @traceable function few_to_model(q, mu, f, form, a, h, A, Lg, effects)
     J = length(effects)
-    qe = zeros(J)
+    qe, z = zeros(J), zeros(J)
     for j in 1:J
         qe[j] = q[effects[j]]
     end
-    u = few_tmul(A, qe)
-    v1 = online_forward(few_plus_identity(Lg), u)
+    v1 = online_forward(few_plus_identity(Lg), A' * qe)
     zc = online_backward(Lg, v1)
-    Az = few_mul(A, zc)
-    y0, z = zeros(J), zeros(J)
+    Az = A * zc
     x = copy(q)
     for j in 1:J
-        y0[j] = qe[j] - Az[j]
-        z[j] = a[j] + h[j] * y0[j]
+        z[j] = a[j] + h[j] * (qe[j] - Az[j])
         x[effects[j]] = form[j] * mu[j] + f[j] * z[j]
     end
-    (x, qe, u, v1, zc, y0, z)
+    (x, qe, v1, zc, z)
 end
 
 # log |det| of the map from the frame to the model.
@@ -185,7 +146,7 @@ end
         i = effects[j]
         v[j] = sqrt(dg[j]) * ((x[i] - form[j] * mu[j]) / f[j] - a[j])
     end
-    back = few_mul(A, online_backward(few_plus_identity(Lg), few_tmul(A, v)))
+    back = A * online_backward(few_plus_identity(Lg), A' * v)
     q = copy(x)
     for j in 1:J
         q[effects[j]] = v[j] + back[j]
@@ -259,32 +220,20 @@ end
 # The cotangents of the chart's pieces from the model's gradient `gx` at the model point: the gradient in the chart's
 # effect coordinates `gqe`, in the prior's location `cmu` and log scale `cls` (for its pullback), and in the shared
 # values through the effects' location in the chart (`ctheta = B'cbar`). The log volume's terms are included.
-@traceable function few_cotangents(gx, mu, s, f, form, dl, UF, B, c, dg, h, A, Lg, w, beta, a, qe, u, v1, zc, y0, z, effects)
+@traceable function few_cotangents(gx, s, f, form, B, dg, h, A, Lg, w, beta, qe, v1, zc, z, effects)
     J = length(effects)
     K = size(A, 2)
-    p = size(B, 2)
-    zbar, cmu, cls, hbar, ybar = zeros(J), zeros(J), zeros(J), zeros(J), zeros(J)
+    # zz = zbar z; ybar is the cotangent of w - A beta as of q - A zc, since z = h (w - A beta + q - A zc)
+    cmu, zz, ybar = zeros(J), zeros(J), zeros(J)
     for j in 1:J
         g = gx[effects[j]]
-        zbar[j] = f[j] * g
+        zbar = f[j] * g
         cmu[j] = form[j] * g
-        cls[j] = form[j] * (g * f[j] * z[j] + 1.0)
-        hbar[j] = zbar[j] * y0[j]
-        ybar[j] = h[j] * zbar[j]
+        zz[j] = zbar * z[j]
+        ybar[j] = h[j] * zbar
     end
-    Abar = zeros(J, K)
-    for j in 1:J
-        for k in 1:K
-            Abar[j, k] = -ybar[j] * zc[k]
-        end
-    end
-    zcbar = few_tmul(A, ybar)
-    for k in 1:K
-        zcbar[k] = -zcbar[k]
-    end
-    gqe = copy(ybar)
     # zc = Lg^-T v1, v1 = (I + Lg)^-1 u, u = A'q
-    v1bar = online_forward(Lg, zcbar)
+    v1bar = online_forward(Lg, .-(A' * ybar))
     ubar = online_backward(few_plus_identity(Lg), v1bar)
     Lbar = zeros(K, K)
     for i in 1:K
@@ -293,36 +242,8 @@ end
         end
         Lbar[i, i] = Lbar[i, i] - 1.0 / Lg[i, i]
     end
-    Au = few_mul(A, ubar)
-    for j in 1:J
-        gqe[j] = gqe[j] + Au[j]
-        for k in 1:K
-            Abar[j, k] = Abar[j, k] + qe[j] * ubar[k]
-        end
-    end
-    # a = h (w - A beta), beta = M^-1 A'w
-    Ab = few_mul(A, beta)
-    tt, wbar = zeros(J), zeros(J)
-    for j in 1:J
-        hbar[j] = hbar[j] + zbar[j] * (w[j] - Ab[j])
-        tt[j] = h[j] * zbar[j]
-        wbar[j] = tt[j]
-        for k in 1:K
-            Abar[j, k] = Abar[j, k] - tt[j] * beta[k]
-        end
-    end
-    betabar = few_tmul(A, tt)
-    for k in 1:K
-        betabar[k] = -betabar[k]
-    end
-    bbar = online_backward(Lg, online_forward(Lg, betabar))
-    Ab2 = few_mul(A, bbar)
-    for j in 1:J
-        wbar[j] = wbar[j] + Ab2[j]
-        for k in 1:K
-            Abar[j, k] = Abar[j, k] + w[j] * bbar[k]
-        end
-    end
+    # beta = M^-1 A'w; its cotangent -A'ybar is that of zc
+    bbar = online_backward(Lg, v1bar)
     # M = I + A'A: its gradient from the solve (-bbar beta', symmetrized) and from the Cholesky factor
     Mbar = few_cholesky_adjoint(Lg, Lbar)
     for k in 1:K
@@ -330,39 +251,22 @@ end
             Mbar[k, l] = Mbar[k, l] - 0.5 * (bbar[k] * beta[l] + bbar[l] * beta[k])
         end
     end
+    Au = A * ubar
+    Ab = A * bbar
+    AMA = few_row_dots(A * Mbar, A)
+    gqe, cls, cbar = zeros(J), zeros(J), zeros(J)
     for j in 1:J
-        for k in 1:K
-            t = 0.0
-            for l in 1:K
-                t = t + A[j, l] * Mbar[l, k]
-            end
-            Abar[j, k] = Abar[j, k] + 2.0 * t
-        end
+        gqe[j] = ybar[j] + Au[j]
+        wbar = ybar[j] + Ab[j]
+        # The cotangent of log(sigma), sigma = s h, through w = sigma c and A = sigma UF: wbar w + sum_k Abar[j, k] A[j, k]
+        # with Abar = qe ubar' - ybar (zc + beta)' + w bbar' + 2 A Mbar. There A (zc + beta) = qe + w - z / h and
+        # ybar z / h = zz, which leaves
+        tau = zz[j] + qe[j] * (Au[j] - ybar[j]) + 2.0 * w[j] * Ab[j] + 2.0 * AMA[j]
+        # s = exp(ls), h = dg^-1/2, dg = 1 + s^2 dl, f = exp(form ls), and form ls - log(dg) / 2 of the volume
+        cls[j] = (zz[j] + tau + 1.0) / dg[j] - (1.0 - form[j]) * (zz[j] + 1.0)
+        cbar[j] = s[j] * h[j] * wbar
     end
-    # A = diag(s h) UF, w = s h c; then h = dg^-1/2, dg = 1 + s^2 dl, s = exp(ls)
-    cbar = zeros(J)
-    for j in 1:J
-        sigma = s[j] * h[j]
-        sigmabar = wbar[j] * c[j]
-        for k in 1:K
-            sigmabar = sigmabar + Abar[j, k] * UF[j, k]
-        end
-        cbar[j] = sigma * wbar[j]
-        sbar = sigmabar * h[j]
-        hb = hbar[j] + sigmabar * s[j]
-        dgbar = -0.5 * hb * h[j] * h[j] * h[j] - 0.5 / dg[j]
-        sbar = sbar + 2.0 * s[j] * dl[j] * dgbar
-        cls[j] = cls[j] + s[j] * sbar
-    end
-    ctheta = zeros(p)
-    for k in 1:p
-        t = 0.0
-        for j in 1:J
-            t = t + B[j, k] * cbar[j]
-        end
-        ctheta[k] = t
-    end
-    (gqe, cmu, cls, few_pull_slopes(B, J, ctheta), cbar)
+    (gqe, cmu, cls, few_pull_slopes(B, J, few_slope_cotangents(B, cbar)), cbar)
 end
 
 @traceable function few_feature_location(e, D, F)
@@ -571,42 +475,6 @@ end
     X
 end
 
-# A * B for small matrices.
-@traceable function few_matmul(A, B)
-    m = size(A, 1)
-    n = size(A, 2)
-    c = size(B, 2)
-    C = zeros(m, c)
-    for i in 1:m
-        for l in 1:c
-            t = 0.0
-            for k in 1:n
-                t = t + A[i, k] * B[k, l]
-            end
-            C[i, l] = t
-        end
-    end
-    C
-end
-
-# A' * B.
-@traceable function few_tmatmul(A, B)
-    m = size(A, 1)
-    n = size(A, 2)
-    c = size(B, 2)
-    C = zeros(n, c)
-    for i in 1:n
-        for l in 1:c
-            t = 0.0
-            for k in 1:m
-                t = t + A[k, i] * B[k, l]
-            end
-            C[i, l] = t
-        end
-    end
-    C
-end
-
 # The columns of V belonging to the k largest of the values ev, largest first (no sort: k passes of a maximum).
 @traceable function few_leading(ev, V, k)
     n = length(ev)
@@ -729,7 +597,7 @@ end
 # multiplied by `factor` (per column).
 @traceable function few_residual(X1, X1w, Y, sw, factor)
     C = few_lstsq(X1w, few_pad_rows(few_weighted(Y, sw), size(X1w, 1)))
-    F = few_matmul(X1, C)
+    F = X1 * C
     N = size(Y, 1)
     J = size(Y, 2)
     out = zeros(N, J)
@@ -779,17 +647,17 @@ end
     bt = nf == 0 ? few_residual(X1, X1w, Bt, sw, invD) : few_basis_residual(T, F, Bt, w, invD, ridge)
     yt = nf == 0 ? few_residual(X1, X1w, Y, sw, D) : few_basis_residual(T, F, Y, w, D, ridge)
     Yw = few_weighted(yt, sw)
-    QR = few_qr(few_tmatmul(Yw, few_matmul(Yw, omega)))
+    QR = few_qr(Yw' * (Yw * omega))
     Q = QR[1]
     for it in 1:2
-        QR = few_qr(few_tmatmul(Yw, few_matmul(Yw, Q)))
+        QR = few_qr(Yw' * (Yw * Q))
         Q = QR[1]
     end
-    YQ = few_matmul(Yw, Q)
-    eig = online_eigen(few_tmatmul(YQ, YQ))
-    U = few_matmul(Q, few_leading(eig[1], eig[2], K))
-    bu = few_matmul(bt, U)
-    yu = few_matmul(yt, U)
+    YQ = Yw * Q
+    eig = online_eigen(YQ' * YQ)
+    U = Q * few_leading(eig[1], eig[2], K)
+    bu = bt * U
+    yu = yt * U
     nyu = zeros(N, K)
     for b in 1:N
         for k in 1:K
@@ -803,7 +671,7 @@ end
             lam[k, l] = 0.5 * (lam0[k, l] + lam0[l, k])
         end
     end
-    bl = few_matmul(bu, lam)
+    bl = bu * lam
     dl = zeros(J)
     # When the directions span this level (including a single effect),
     # the orthogonal residual is zero. Fitting a diagonal to roundoff
@@ -853,7 +721,7 @@ end
     canon = few_canonical(ec0, UF0)
     ec = canon[1]
     UF = canon[2]
-    BU = few_matmul(Bt, UF)
+    BU = Bt * UF
     Yc = zeros(N, J)
     for b in 1:N
         for j in 1:J
@@ -900,7 +768,7 @@ end
             Bt[b, j] = Z[b, j] * S[b, j]
         end
     end
-    BU = few_matmul(Bt, UF)
+    BU = Bt * UF
     for b in 1:N
         for j in 1:J
             t = (G[b, j] + Z[b, j]) / S[b, j] + Bt[b, j] * dl[j]
@@ -1534,7 +1402,7 @@ end
             Vh[k, l] = t
         end
     end
-    e2 = online_eigen(few_matmul(few_matmul(Vh, Gam), Vh))
+    e2 = online_eigen((Vh * Gam) * Vh)
     Mid = zeros(p, p)
     for k in 1:p
         for l in 1:p
@@ -1545,7 +1413,7 @@ end
             Mid[k, l] = t
         end
     end
-    Sg0 = few_matmul(few_matmul(Vh, Mid), Vh)
+    Sg0 = (Vh * Mid) * Vh
     Sg = zeros(p, p)
     for k in 1:p
         for l in 1:p
@@ -1614,8 +1482,8 @@ end
         parts = few_parts(sf[1], theta, dl, UF, ef, B)
         q = few_from_model(x, mu, sf[2], form, parts[8], parts[2], parts[4], parts[5], effects)
         way = few_to_model(q, mu, sf[2], form, parts[8], parts[3], parts[4], parts[5], effects)
-        cot = few_cotangents(gx, mu, sf[1], sf[2], form, dl, UF, B, parts[1], parts[2], parts[3], parts[4], parts[5],
-                             parts[6], parts[7], parts[8], way[2], way[3], way[4], way[5], way[6], way[7], effects)
+        cot = few_cotangents(gx, sf[1], sf[2], form, B, parts[2], parts[3], parts[4], parts[5], parts[6], parts[7],
+                             way[2], way[3], way[4], way[5], effects)
         for j in 1:J
             CMU[b, j] = cot[2][j]
             CLS[b, j] = cot[3][j]
@@ -1663,7 +1531,6 @@ end
     F = features(q, data)
     ef = few_feature_location(e, DF, F)
     parts = few_parts(s, theta, dl, UF, ef, B)
-    c = parts[1]
     dg = parts[2]
     h = parts[3]
     A = parts[4]
@@ -1678,8 +1545,7 @@ end
     gx = model[2]
     volume = few_log_volume(ls, form, dg, Lg, cL)
     f = lp + volume
-    cot = few_cotangents(gx, mu, s, fe, form, dl, UF, B, c, dg, h, A, Lg, w, beta, a, way[2], way[3], way[4], way[5],
-                         way[6], way[7], effects)
+    cot = few_cotangents(gx, s, fe, form, B, dg, h, A, Lg, w, beta, way[2], way[3], way[4], way[5], effects)
     pulled = pullback(q, cot[2], cot[3], 0.0, data)
     CF = few_feature_cotangents(cot[5], DF)
     feature_pulled = feature_pullback(q, CF, data)
@@ -1791,7 +1657,7 @@ function few_frame_hints(J, K, p, d, nf = 0)
     v, e = zeros(d), zeros(J)
     (; q = v, theta = zeros(p), pr = (e, e, 0.0), sf = (e, e), F = few_feature_values_hint(J, nf), ef = e,
        CF = zeros(J, nf),
-       parts = (e, e, e, zeros(J, K), zeros(K, K), e, zeros(K), e), way = (v, e, zeros(K), zeros(K), zeros(K), e, e),
+       parts = (e, e, e, zeros(J, K), zeros(K, K), e, zeros(K), e), way = (v, e, zeros(K), zeros(K), e),
        x = v, model = (0.0, v), volume = 0.0, cot = (e, e, e, zeros(p), e), pulled = v, feature_pulled = v, gq = v, g = v)
 end
 

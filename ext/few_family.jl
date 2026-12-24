@@ -307,13 +307,13 @@ end
         sf = few_scales(ls, form)
         parts = few_parts(sf[1], theta, dl, UF, few_feature_location(e, DF, few_feature_row(F, b, J)), B)
         way = few_to_model(q, mu, sf[2], form, parts[8], parts[3], parts[4], parts[5], effects)
-        back = few_mul(parts[4], online_forward(few_plus_identity(parts[5]), few_tmul(parts[4], gqe)))
+        back = parts[4] * online_forward(few_plus_identity(parts[5]), parts[4]' * gqe)
         gx = zeros(d)
         for j in 1:J
             gx[effects[j]] = (gqe[j] + back[j]) / (sf[2][j] * parts[3][j])
         end
-        cot = few_cotangents(gx, mu, sf[1], sf[2], form, dl, UF, B, parts[1], parts[2], parts[3], parts[4], parts[5],
-                             parts[6], parts[7], parts[8], way[2], way[3], way[4], way[5], way[6], way[7], effects)
+        cot = few_cotangents(gx, sf[1], sf[2], form, B, parts[2], parts[3], parts[4], parts[5], parts[6], parts[7],
+                             way[2], way[3], way[4], way[5], effects)
         for i in 1:d
             X[b, i] = way[1][i]
             GXE[b, i] = gx[i]
@@ -370,8 +370,8 @@ end
         parts = few_parts(sf[1], theta, dl, UF, few_feature_location(e, DF, few_feature_row(F, b, J)), B)
         q = few_from_model(x, mu, sf[2], form, parts[8], parts[2], parts[4], parts[5], effects)
         way = few_to_model(q, mu, sf[2], form, parts[8], parts[3], parts[4], parts[5], effects)
-        cot = few_cotangents(gx, mu, sf[1], sf[2], form, dl, UF, B, parts[1], parts[2], parts[3], parts[4], parts[5],
-                             parts[6], parts[7], parts[8], way[2], way[3], way[4], way[5], way[6], way[7], effects)
+        cot = few_cotangents(gx, sf[1], sf[2], form, B, parts[2], parts[3], parts[4], parts[5], parts[6], parts[7],
+                             way[2], way[3], way[4], way[5], effects)
         r = few_whiten(q, cm, cL, shared)
         for i in 1:d
             R[b, i] = r[i]

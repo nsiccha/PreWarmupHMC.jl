@@ -28,7 +28,7 @@
                 score[b, j] = G[b, j] / S[b, j]
             end
         end
-        Y = few_matmul(score, few_omega(J, r))
+        Y = score * few_omega(J, r)
         W = sum(w)
         for l in 1:r
             m = 0.0
@@ -76,7 +76,7 @@
     P
 end
 
-@traceable few_design(T, P) = few_wide(size(T, 2)) ? few_matmul(T, P) : T
+@traceable few_design(T, P) = few_wide(size(T, 2)) ? T * P : T
 
 @traceable function few_slopes(A, P)
     J = size(A, 1)
@@ -95,35 +95,18 @@ end
     B
 end
 
-@traceable function few_predict(theta, B, J)
+# The slopes of a wide chart have the predictors' matrix P below them (`few_slopes`): the predictors are P'theta. In
+# a narrow chart they are the shared values themselves. (The slices are copies of P: C++ has no view of some rows.)
+@traceable few_predict(theta, B, J) = size(B, 1) == J ? copy(theta) : B[J+1:size(B, 1), :]' * theta
+
+# A copy in both arms: a prepared gradient keeps the storage of an array its helper returns only if `zeros` or `copy` made it.
+@traceable few_pull_slopes(B, J, v) = size(B, 1) == J ? copy(v) : copy(B[J+1:size(B, 1), :] * v)
+
+# The pullback of the slopes' part of the effects' location (`few_parts`).
+@traceable function few_slope_cotangents(B, cbar)
     out = zeros(size(B, 2))
     for l in 1:size(B, 2)
-        if size(B, 1) == J
-            out[l] = theta[l]
-        else
-            v = 0.0
-            for k in 1:length(theta)
-                v = v + B[J + k, l] * theta[k]
-            end
-            out[l] = v
-        end
-    end
-    out
-end
-
-@traceable function few_pull_slopes(B, J, v)
-    p = ifelse(size(B, 1) == J, length(v), size(B, 1) - J)
-    out = zeros(p)
-    for k in 1:p
-        if size(B, 1) == J
-            out[k] = v[k]
-        else
-            s = 0.0
-            for l in 1:length(v)
-                s = s + B[J + k, l] * v[l]
-            end
-            out[k] = s
-        end
+        out[l] = dot(view(B, 1:length(cbar), l), cbar)
     end
     out
 end

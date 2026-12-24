@@ -1,4 +1,4 @@
-using Test, LinearAlgebra, PreWarmupHMC, ReactiveKernels, ReactiveKernelsPPL, ReactiveKernelMethods
+using Test, LinearAlgebra, Random, PreWarmupHMC, ReactiveKernels, ReactiveKernelsPPL, ReactiveKernelMethods
 
 # The gradient site a NUTS leaf and the step-size search call (`NativeFrameOracle` on the few chart's frame, as
 # `advance_prepared` binds it) fills the caller's gradient. Once warm, with the model, the sizes and the chart the same,
@@ -31,7 +31,8 @@ end
 @testset "few-chart frame gradient into the caller's buffer" begin
     ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
     P = PreWarmupHMC
-    for (p, J) in ((3, 12), (6, 200))
+    # the last has more shared values than a dense chart takes (64): its slopes are on fewer predictors
+    for (p, J) in ((3, 12), (6, 200), (70, 90))
         d = p + J
         t = P.Target(string.(1:d), p+1:d, ones(J), frame_gaussian!, frame_prior!, frame_pullback!;
                      coupled = trues(J))
@@ -105,6 +106,49 @@ end
         @test b == oracle(out, points[2], chart)
         @test warmed_bytes(r -> (oracle(out, r, chart); oracle2(out2, r, cold)), points) == 0
         @test (points, chart, cold) == frozen
+    end
+end
+
+# The gradient of a chart with every part in use (directions, slopes, both forms of an effect, prior locations and scales
+# that move with the shared values) is the derivative of its value, which is the model's density plus the map's log volume.
+# Narrow and wide charts, one or several directions, one effect or many.
+@testset "few-chart gradient against its value" begin
+    ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
+    P = PreWarmupHMC
+    rng = Xoshiro(20)
+    for (p, J, K) in ((3, 12, 1), (4, 30, 6), (2, 1, 1), (70, 90, 3))
+        d = p + J
+        slopes, scales = randn(rng, J), 0.5 .* randn(rng, J)
+        moving_prior!(mu, ls, x) = (mu .= slopes .* x[1]; ls .= scales .+ 0.3 .* x[2]; 0.0)
+        moving_pullback!(out, x, a, b, l) = (fill!(out, 0.0); out[1] = dot(slopes, a); out[2] = 0.3 * sum(b); nothing)
+        t = P.Target(string.(1:d), p+1:d, Float64.(isodd.(1:J)), frame_gaussian!, moving_prior!, moving_pullback!;
+                     coupled = trues(J))
+        methods = ext.few_methods(t; directions = K, rows = 8)
+        empty = ext.few_chart_of(ext.online_default_control(t, P.FewChartFamily(K)), J, K, p)
+        Lp = copy(empty.Lp)
+        if size(Lp, 2) == p
+            Lp .+= 0.2 .* LowerTriangular(randn(rng, p, p))
+        else
+            Lp[:, 1] .= exp.(0.2 .* randn(rng, p))
+            Lp[:, 2:end-1] .= Matrix(qr(randn(rng, p, size(Lp, 2) - 2)).Q)
+            Lp[1:size(Lp, 2)-2, end] .= exp.(0.2 .* randn(rng, size(Lp, 2) - 2))
+        end
+        chart = ext.FewChart(exp.(randn(rng, J)), randn(rng, J, K), randn(rng, J), 0.2 .* randn(rng, size(empty.B)...),
+                             0.1 .* randn(rng, p), Lp)
+        r = 0.4 .* randn(rng, d)
+        at(r) = ext.few_frame(methods, chart, r)
+        here = at(r)
+        @test ext.few_inverse(methods, chart, here.x) ≈ r atol = 1e-10
+        h = 1e-5
+        for _ in 1:12
+            v = normalize!(randn(rng, d))
+            @test dot(here.g, v) ≈ (at(r .+ h .* v).f - at(r .- h .* v).f) / 2h rtol = 1e-6 atol = 1e-7
+        end
+        volume(r) = (m = at(r); m.f - m.lp)
+        if d < 40
+            jac = reduce(hcat, ((at(r .+ h .* (1:d .== i)).x .- at(r .- h .* (1:d .== i)).x) ./ 2h for i in 1:d))
+            @test volume(r) ≈ logabsdet(jac)[1] atol = 1e-7
+        end
     end
 end
 

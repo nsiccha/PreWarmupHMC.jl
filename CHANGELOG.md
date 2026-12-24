@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.1.80
+
+- **The few-directions chart costs less per gradient.** Its matrix steps were loops that walked matrices by row, one
+  element at a time, while Julia stores them by column. They are now matrix products, which run in BLAS. For a chart
+  with 3,800 effects, 79 shared values and 8 directions the chart's own share of a gradient falls from 1.6 ms to
+  0.35 ms (x86, one BLAS thread); with 200 effects and 6 shared values from 39 to 13 microseconds. A warmed call still
+  allocates nothing. The refits' products of draws and slopes are matrix products too. JAX gains most, because it ran
+  those loops one iteration at a time: on one CPU core the large chart's gradients for 24 chains take 23 ms, not 1.7 s.
+- The new arithmetic rounds differently in the last digits, so a run with the same seed draws other numbers than before.
+- **The C++ of this chart's gradient and refit has matrix-vector products now**, as the per-effect chart's refit has had
+  since 0.1.13. The portable source then includes `Eigen/Core` unless compiled with `-DRK_CPP_MATVEC_LOOP` (plain loops)
+  or `-DRK_CPP_MATVEC_BLAS`. ReactiveKernels' and ReactiveKernelMethods' own builds already choose one.
+- Where the square of an effect's prior scale overflows, the gradient for that log scale is now 0, its limit. It was 1.
+
 ## 0.1.79
 
 - **Breaking, for callers of unexported names:** the package's second warm-up, the plain Julia loop, is gone. Production

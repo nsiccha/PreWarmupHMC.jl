@@ -243,13 +243,13 @@ function few_level_frame_kernel(L, compact)
     end
     features!(b, :F, at, L)
     push!(b, :(ef = few_feature_location(e, DF, F)),
-          :(parts = few_parts(s, theta, dl, UF, ef, B)), :(c = parts[1]), :(dg = parts[2]), :(h = parts[3]),
+          :(parts = few_parts(s, theta, dl, UF, ef, B)), :(dg = parts[2]), :(h = parts[3]),
           :(A = parts[4]), :(Lg = parts[5]), :(w = parts[6]), :(beta = parts[7]), :(a = parts[8]),
           :(way = few_to_model(q, mu, fe, form, a, h, A, Lg, effects)), :(x = way[1]),
           :(model = density(x, data)), :(lp = model[1]), :(gx = model[2]),
           :(volume = few_log_volume(ls, form, dg, Lg, cL)), :(f = lp + volume))
-    cotangents(g) = :(few_cotangents($g, mu, s, fe, form, dl, UF, B, c, dg, h, A, Lg, w, beta, a, way[2], way[3],
-                                     way[4], way[5], way[6], way[7], effects))
+    cotangents(g) = :(few_cotangents($g, s, fe, form, B, dg, h, A, Lg, w, beta, way[2], way[3], way[4], way[5],
+                                     effects))
     g = :gx
     for k in 1:L-1
         cot, CF, fp, gk = Symbol(:cot_, k), Symbol(:CF_, k), Symbol(:fp_, k), Symbol(:gx_, k)

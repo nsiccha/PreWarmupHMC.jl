@@ -39,11 +39,11 @@
         end
     end
     # the rows' covariances and the candidates' Gram matrix in the candidates' span
-    YC = few_matmul(Y, C)
-    HC = few_matmul(H, C)
-    Ay = few_tmatmul(YC, YC)
-    Ah = few_tmatmul(HC, HC)
-    Gc = few_tmatmul(C, C)
+    YC = Y * C
+    HC = H * C
+    Ay = YC' * YC
+    Ah = HC' * HC
+    Gc = C' * C
     n = 2 * m
     A = zeros(n, k)
     S = ones(k)
@@ -108,7 +108,7 @@
         end
         active = take
     end
-    U = few_matmul(C, A)
+    U = C * A
     (U, S, count)
 end
 
@@ -116,15 +116,15 @@ end
 # and two power iterations, as `few_effects_fit_features`: `(ev, V)`, the L values (unordered) and their vectors
 # (d × L, columns in the same order).
 @traceable function online_range_eigen(M, omega)
-    QR = few_qr(few_tmatmul(M, few_matmul(M, omega)))
+    QR = few_qr(M' * (M * omega))
     Q = QR[1]
     for it in 1:2
-        QR = few_qr(few_tmatmul(M, few_matmul(M, Q)))
+        QR = few_qr(M' * (M * Q))
         Q = QR[1]
     end
-    MQ = few_matmul(M, Q)
-    eig = online_eigen(few_tmatmul(MQ, MQ))
-    (eig[1], few_matmul(Q, eig[2]))
+    MQ = M * Q
+    eig = online_eigen(MQ' * MQ)
+    (eig[1], Q * eig[2])
 end
 
 # The `m` leading eigenvectors of M'M, largest first (`online_range_eigen`; L ≥ m, the columns beyond m make the
@@ -219,8 +219,8 @@ end
     Y = scaled[1]
     H = scaled[2]
     # z = y + U ((S^-½ − 1) .* (Uᵀ y)) and g_z = h + U ((S^½ − 1) .* (Uᵀ h)), row by row
-    YU = few_matmul(Y, U)
-    HU = few_matmul(H, U)
+    YU = Y * U
+    HU = H * U
     Z = copy(Y)
     GZ = copy(H)
     for b in 1:N
