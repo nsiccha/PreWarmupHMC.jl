@@ -1,4 +1,4 @@
-# The warm-up that learns its chart (`online_warmup` with `ending = :evidence`) and its kept draws as resumable
+# The warm-up that learns its chart and its kept draws as resumable
 # entries over all chains, written so that they emit to portable C++ (ReactiveKernels' record ABI):
 #
 # - `start(inputs, X0) -> state`: every chain's log density and gradient at its starting point, the rest of the
@@ -24,9 +24,9 @@
 #   passes `stop = true` to its next call: that call ends the run as the evidence would (a last look, the counted
 #   chains, `X`, `next_control`) and reports `stopped`.
 #
-# The variates are counter-based (`nuts_variates`, one seed per chain, see `PreWarmupHMC.OnlineSeeds`): chain `c`'s
+# The variates are counter-based (`nuts_variates`, one seed per chain): chain `c`'s
 # k-th draw is number k of `seeds[c]`, a NUTS transition's or a step-size search's, so a run is the same whatever calls
-# it is cut into, and `online_warmup` with `OnlineSeeds` and `segment_online_nuts` takes the same steps.
+# it is cut into.
 #
 # What the model and its chart contribute enters through bindings (`online_native_bindings` and
 # `online_closed_bindings` in online_entries_build.jl): the NUTS segment and the log density with its gradient, in the
@@ -510,7 +510,7 @@ end
 online_statements(blocks...) =
     Any[s for b in blocks for s in (b isa Expr && b.head === :block ? b.args : Any[b])]
 
-# Stan's first-step heuristic (`first_step_size`) for the chains `todo`, from each chain's current step size:
+# Stan's first-step heuristic for the chains `todo`, from each chain's current step size:
 # ReactiveKernelMethods' step-size search with `rule = :prewarmuphmc` (`search_model`, `search_frame`), one chain a
 # call, on the chains' metric with acceptance threshold `target` and the rule's own bounds
 # (220 rounds, 1e6, 1e-250, the floor 1e-290). Each searched chain reads the standard normals of its next number.
@@ -674,7 +674,7 @@ end
 
 # At a batch end once the chains have ended at least `n_seg` transitions a chain since the last barrier, together (a
 # chain stuck in a long trajectory may have ended none): the window, the refit where one is due, the step sizes and the evidence that
-# ends learning (`online_warmup`'s loop body from the window on), from the learning buffer. A chain's
+# ends learning, from the learning buffer. A chain's
 # acceptance is its mean since the last barrier, or `target` (which leaves its step size as it is) if it ended no
 # transition. The clock `transitions` moves by the transitions a chain on average. The buffer is emptied for the next.
 const LEARN_BARRIER = quote
@@ -948,7 +948,8 @@ end)
 # One leapfrog step of chain c's tree (ReactiveKernelMethods' `nuts_advance_kernel`, `advance_frame` in a chart and
 # `advance_model` without one): in its pinned chart and metric, at its step size, from the integrator's point. On the
 # call that ends the transition the tree's flag `in_transition` falls (`online_tree_done`) and `PR`, `PF`, `PG`, `Pacc`,
-# `Pn`, `Pdiv` hold the transition's draw and record, as the NUTS segment gives them for the same variates.
+# `Pn`, `Pdiv` hold the transition's draw and record, as the NUTS segment gives them for the same variates. Each result
+# (`ADVANCE_RESULT`) has a name of its own: ReactiveKernelMethods refuses more than eight under one that it needs whole.
 const ROUTINE_ADVANCE = :(advance!(c) = begin
     dim = size(R, 1)
     seed_c = seeds[c]
@@ -968,25 +969,21 @@ const ROUTINE_ADVANCE = :(advance!(c) = begin
     threshold = 1000.0
     pinned_flag = Tcontrol[1, c]
     if pinned_flag != 0.0
-        leaf = advance_frame(tree_c, leaf_variates, leaf_column, q_c, lp_c, g_c, step_c, im_c, U_c, S_c, Tcontrol, c,
-                             t_c, effects, shared, form, data, max_depth, threshold)
+        leaf_tree, new_PR, new_PF, new_PG, leaf_done, new_Pn, leaf_depth, new_Pdiv, new_Pacc =
+            advance_frame(tree_c, leaf_variates, leaf_column, q_c, lp_c, g_c, step_c, im_c, U_c, S_c, Tcontrol, c,
+                          t_c, effects, shared, form, data, max_depth, threshold)
     else
-        leaf = advance_model(tree_c, leaf_variates, leaf_column, q_c, lp_c, g_c, step_c, im_c, U_c, S_c, Tcontrol, c,
-                             t_c, effects, shared, form, data, max_depth, threshold)
+        leaf_tree, new_PR, new_PF, new_PG, leaf_done, new_Pn, leaf_depth, new_Pdiv, new_Pacc =
+            advance_model(tree_c, leaf_variates, leaf_column, q_c, lp_c, g_c, step_c, im_c, U_c, S_c, Tcontrol, c,
+                          t_c, effects, shared, form, data, max_depth, threshold)
     end
-    tree_new = online_tree_pack(leaf[1])
+    tree_new = online_tree_pack(leaf_tree)
     Ttree[:, c] = tree_new
-    new_PR = leaf[2]
     PR[:, c] = new_PR
-    new_PF = leaf[3]
     PF[c] = new_PF
-    new_PG = leaf[4]
     PG[:, c] = new_PG
-    new_Pn = leaf[6]
     Pn[c] = new_Pn
-    new_Pdiv = leaf[8]
     Pdiv[c] = new_Pdiv
-    new_Pacc = leaf[9]
     Pacc[c] = new_Pacc
 end)
 
@@ -1040,7 +1037,7 @@ const ROUTINE_LAND = :(land!(c) = begin
     end
 end)
 
-# The stream's start (`pooled_stream!` before its loop): search any bad/missing `log_step` entry in the active
+# The stream's start: search any bad/missing `log_step` entry in the active
 # frame, reset the window so it holds only stationary kept draws for the post-sampling `next_control` refresh,
 # build the pooled step size from every chain's step size, and start every chain's first trajectory in round 1.
 const ROUTINE_STREAM_START = :(stream_start!() = begin
@@ -1073,11 +1070,11 @@ const ROUTINE_STREAM_START = :(stream_start!() = begin
     phase = 3
 end)
 
-# A barrier, at the end of the batch in round `b` (`pooled_stream!` with `barrier = true`): with the
-# pool settled, every warming chain in the bulk (read from every chain's log density now) that was pooled in the
-# round the pool settled, or whose own step size is close enough to the shared one, ends its warm-up
-# (`online_barrier_end`): it takes the shared step size and abandons its pending trajectory for one that starts in
-# the round after. A chain outside the chart whose point now sits in it joins (`JOIN_CHAINS`) and starts afresh there.
+# A barrier, at the end of the batch in round `b`: with the pool settled, every warming chain in the bulk (read from
+# every chain's log density now) that was pooled in the round the pool settled, or whose own step size is close enough
+# to the shared one, ends its warm-up (`online_barrier_end`): it takes the shared step size and abandons its pending
+# trajectory for one that starts in the round after. A chain outside the chart whose point now sits in it joins
+# (`JOIN_CHAINS`) and starts afresh there.
 const ROUTINE_BARRIER = :(barrier!(b) = begin
     C = length(seeds)
     if (online_sum(warming) > 0.0) & pool_settled
@@ -1120,34 +1117,37 @@ end)
 # A round's reports to the pooled step size (`book_pooled`, POOLED_OUTPUTS): the trajectories `ended_mask` of the warming
 # chains, their acceptances `ended_acc`, and the step sizes each ran at, in the local `steps`. Then the chains pooled in
 # the round the pool settles.
+# Each result has a name of its own (`POOLED_NAMES`), as the leapfrog step's have (`ROUTINE_ADVANCE`).
+const POOLED_NAMES = map(o -> Symbol(:pooled_, o), POOLED_OUTPUTS)
 pool_reports(steps::Symbol) = online_statements(quote
     was_settled = pool_settled & true
-    pooled = book_pooled(ended_mask, ended_acc, $steps, pool_count, metric_since, step_count, step_weight, inverse_step,
-                         pool_log_step, step_lag, step_since, own_reports, own_steps, own_metric_since, own_step_since,
-                         own_start, completed, own_step, anchor, pool_settled, warming, nobody_arrived, member,
-                         own_gain, tolerance, target, growth)
-    pool_count = pooled[1] + 0.0
-    metric_since = pooled[2] + 0.0
-    step_count = pooled[3] + 0.0
-    step_weight = pooled[4] + 0.0
-    inverse_step = pooled[5] + 0.0
-    pool_log_step = pooled[6] + 0.0
-    step_lag = pooled[7] + 0.0
-    step_since = pooled[8] + 0.0
-    own_reports = online_copy(pooled[9])
-    own_steps = online_copy(pooled[10])
-    own_metric_since = online_copy(pooled[11])
-    own_step_since = online_copy(pooled[12])
-    own_start = online_copy(pooled[13])
-    completed = online_copy(pooled[14])
-    own_step = online_copy(pooled[15])
-    anchor = pooled[16] + 0.0
-    pool_settled = pooled[17] & true
-    warming = online_copy(pooled[18])
-    pool_change = pooled[19] + 0.0
-    pool_error = pooled[20] + 0.0
+    $(Expr(:tuple, POOLED_NAMES...)) =
+        book_pooled(ended_mask, ended_acc, $steps, pool_count, metric_since, step_count, step_weight, inverse_step,
+                    pool_log_step, step_lag, step_since, own_reports, own_steps, own_metric_since, own_step_since,
+                    own_start, completed, own_step, anchor, pool_settled, warming, nobody_arrived, member,
+                    own_gain, tolerance, target, growth)
+    pool_count = pooled_next_count + 0.0
+    metric_since = pooled_next_metric_since + 0.0
+    step_count = pooled_next_step_count + 0.0
+    step_weight = pooled_next_step_weight + 0.0
+    inverse_step = pooled_next_inverse_step + 0.0
+    pool_log_step = pooled_next_log_step + 0.0
+    step_lag = pooled_next_step_lag + 0.0
+    step_since = pooled_next_step_since + 0.0
+    own_reports = online_copy(pooled_next_own_reports)
+    own_steps = online_copy(pooled_next_own_steps)
+    own_metric_since = online_copy(pooled_next_own_metric_since)
+    own_step_since = online_copy(pooled_next_own_step_since)
+    own_start = online_copy(pooled_next_own_start)
+    completed = online_copy(pooled_next_completed)
+    own_step = online_copy(pooled_next_own_step)
+    anchor = pooled_next_anchor + 0.0
+    pool_settled = pooled_next_pool_settled & true
+    warming = online_copy(pooled_next_warming)
+    pool_change = pooled_change + 0.0
+    pool_error = pooled_error + 0.0
     if pool_settled & !was_settled
-        settled_pooled = online_copy(pooled[22])
+        settled_pooled = online_copy(pooled_pooled)
     end
 end)
 
@@ -1406,7 +1406,7 @@ end
     $ROUTINE_SEARCH
 
     # One batch of learning rounds of every chain, then, once they have ended enough transitions, the window, the
-    # refit, the step sizes and the evidence that ends learning (`online_warmup`'s loop body).
+    # refit, the step sizes and the evidence that ends learning.
     learn!() = begin
         $(online_statements(SEGMENT_HEAD, LEARN_ROUNDS)...)
         rounds = next_batch + 0
@@ -1422,7 +1422,7 @@ end
     $ROUTINE_STREAM_START
     $ROUTINE_BARRIER
 
-    # The stream to its next barrier (`pooled_stream!` with `barrier = true`): round by round up to the end of the
+    # The stream to its next barrier: round by round up to the end of the
     # batch, every `rounds_per_batch` rounds, each round one leapfrog step of every chain (`advance!`), then the
     # trajectories that ended in it, in chain order. A warming chain's report goes to
     # the pooled step size and sets its own next step size; a sampling chain's trajectory ends are kept draws. No

@@ -80,7 +80,7 @@ const SEARCH_ARGUMENTS = (:normals, :position, :inverse_mass, :metric_directions
                           :acceptance_threshold, :max_iterations, :max_step_size, :min_step_size, :step_size_floor)
 const SEARCH_FOUND = (:step_size, :search_iterations)
 
-# ReactiveKernelMethods' step-size search with PreWarmupHMC's rule (Stan's heuristic, `first_step_size`) on `target`.
+# ReactiveKernelMethods' step-size search with PreWarmupHMC's rule (Stan's heuristic) on `target`.
 online_search_method(target) =
     nuts_step_size_search_method(; value_and_gradient = target, rule = :prewarmuphmc, metric = :lowrank)
 
@@ -242,8 +242,8 @@ end
 """
     online_native_bindings(t, nuts, chart, steps; vg_model, frame, L, rank) -> NamedTuple
 
-The entries' bindings for a target given as Julia functions: the NUTS of `nuts` (a `SegmentOnlineNUTS`, the
-transition the plain loop takes with `OnlineSeeds`) one leapfrog step a call (`advance_bindings`),
+The entries' bindings for a target given as Julia functions: the NUTS of `nuts` (a
+`SegmentOnlineNUTS`) one leapfrog step a call (`advance_bindings`),
 ReactiveKernelMethods' step-size search, the model and frame densities (`vg_model`, `frame`), the chart's bindings
 `chart` (`online_chart_bindings`) and the bookkeeping of `steps` (`online_step_methods`), all run natively. `L` is the
 control's length.
@@ -506,8 +506,8 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol, rank, nu
         pool = (zeros(C), 0.0, zeros(C), 0.0), first_round = 0, yielded = false, next_batch = 0,
         now_round = 0, next_round = 0, was_warming = zeros(C), done = bC, ended = bC, ended_mask = zeros(C),
         ended_acc = zeros(C), in_bulk_now = zeros(C),
-        pooled = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, zeros(C), zeros(C), zeros(C), zeros(C), zeros(C), zeros(C),
-                  zeros(C), 0.0, false, zeros(C), 0.0, 0.0, false, zeros(C)),
+        NamedTuple{POOLED_NAMES}((0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, zeros(C), zeros(C), zeros(C), zeros(C), zeros(C),
+                                  zeros(C), zeros(C), 0.0, false, zeros(C), 0.0, 0.0, false, zeros(C)))...,
         nobody_arrived = zeros(C), was_settled = false, before = zeros(C), after_round = 0,
         got = 0, new_kept_X = v, new_kept_F = 0.0, new_kept_G = v, new_kept_acc = 0.0, new_kept_steps = 0,
         new_kept_div = false, new_kept = 0, kd_add = (zeros(Int, C), 0), new_step = 0.0, warm_over = false, at_batch = false,

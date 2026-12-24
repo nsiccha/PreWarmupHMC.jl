@@ -152,7 +152,7 @@ function PreWarmupHMC.chart_memory(@nospecialize(t::Target); chains::Integer,
     # usable earlier draws only. Filtered draws can still delay a refit.
     minimum_rows = max(I(saved_rows), 2C * settings.segment + layout.training)
     feasible = max(0, fld(budget - fixed, per_row))
-    auto = rows === nothing && settings.window == 0 && settings.ending === :evidence
+    auto = rows === nothing && settings.window == 0
     chosen = auto && feasible >= minimum_rows ? Int(min(feasible, requested)) : requested
     estimate = fixed + chosen * per_row
     fits = estimate <= budget && chosen >= saved_rows && (!auto || chosen >= minimum_rows)

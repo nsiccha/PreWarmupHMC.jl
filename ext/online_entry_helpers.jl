@@ -65,7 +65,7 @@ end
     B
 end
 
-# ---------------------------------------------------------------- the step-size search (`first_step_size`)
+# ---------------------------------------------------------------- the step-size search
 
 # The settings of the dual averaging that ReactiveKernelMethods' step-size search starts from its step size
 # (`dual_averaging_settings` with `target_acceptance = target`); the entries keep only the step size.
@@ -73,7 +73,7 @@ end
     (; target_acceptance = target, gamma = 0.05, t0 = 10, kappa = 0.75)
 end
 
-# ---------------------------------------------------------------- the window (`OnlineWindow`)
+# ---------------------------------------------------------------- the window
 
 # Whether row `b` of `A`, of `B` and entry `b` of `v` are all finite.
 @traceable function online_row_finite(A, B, v, b)
@@ -451,7 +451,7 @@ end
     online_sum(v) / length(v)
 end
 
-# The chart's loss on a segment's new draws (`new_draw_loss`): per frame coordinate the mean of `(g + r)^2` over the
+# The chart's loss on a segment's new draws: per frame coordinate the mean of `(g + r)^2` over the
 # rows `mask` selects, then the largest over the effects and over the shared values; NaN without rows.
 @traceable function online_new_draw_loss(R, G, mask, effects, shared)
     dim = size(R, 2)
@@ -535,7 +535,7 @@ end
     online_new_draw_loss(R, G, mask, effects, shared)
 end
 
-# Which chains count (`pooled_chains`): at least half the median number of kept draws, and 8; and the number each is
+# Which chains count: at least half the median number of kept draws, and 8; and the number each is
 # cut to, and the median number of kept draws.
 @traceable function online_counted(kept)
     C = length(kept)
@@ -622,7 +622,7 @@ end
 
 # ---------------------------------------------------------------- the chart as one vector (`chart_vector`)
 
-# The chart's numbers from `control = [flag; d; vec(beta); rho; m; vec(L)]` (`online_control`).
+# The chart's numbers from `control = [flag; d; vec(beta); rho; m; vec(L)]` (`online_control_length`).
 @traceable function online_chart_unpack(control, J, p)
     cd = zeros(J)
     cbeta = zeros(J, p)
@@ -656,7 +656,7 @@ end
     (cd, cbeta, crho, cm, cL)
 end
 
-# `online_control` of a chart: `[1; d; vec(beta); rho; m; vec(L)]`, into a vector shaped as `control`.
+# The control of a chart: `[1; d; vec(beta); rho; m; vec(L)]`, into a vector shaped as `control`.
 @traceable function online_chart_pack(control, cd, cbeta, crho, cm, cL)
     out = copy(control)
     J = length(cd)
@@ -693,7 +693,7 @@ end
 
 # Which chains are in the bulk as a round of the stream ends, as a Float64 mask: the log density each
 # chain has after the round (its trajectory's end `PF` if the trajectory ended in it, `done`, else `F`) within
-# `bulk_band` of the chains' upper quartile, as `in_bulk` has it. A chain's warm-up ends only while it is.
+# `bulk_band` of the chains' upper quartile. A chain's warm-up ends only while it is.
 @traceable function online_arrived(F, PF, done, bulk_band)
     C = length(F)
     lp = copy(F)
@@ -742,7 +742,7 @@ end
     ok
 end
 
-# The fields of a learning segment's row of the trace (`online_warmup`'s `trace`), in this order; NaN where the row
+# The fields of a learning segment's row of the trace, in this order; NaN where the row
 # has no such field.
 const ONLINE_TRACE_FIELDS = ("transition", "step_size_median", "step_size_min", "step_size_max", "acceptance",
     "steps_per_transition", "divergent", "nuts", "chains_arrived", "chains_in_bulk", "rows_watched", "window",
@@ -825,7 +825,7 @@ end
     out
 end
 
-# How close learning is to ending if the chart improves no further: `online_end`'s rule read as a fraction. 0 while too
+# How close learning is to ending if the chart improves no further: `online_end_point`'s rule read as a fraction. 0 while too
 # few chains are in the bulk for the evidence to count (`in_since` -1). Then the smaller of the losses watched over the
 # `2 flat_segments` the rule needs and, once there is a mark (`since` >= 0), the transitions since the start
 # (`in_since`, or the chains' last move if that came later) over twice those from the start to the mark; before the mark
@@ -855,7 +855,7 @@ end
 
 # ---------------------------------------------------------------- the stream
 
-# The endings of warm-up at a barrier (`pooled_barrier!` in src/online/pooled.jl), as Float64 masks: with
+# The endings of warm-up at a barrier, as Float64 masks: with
 # the pool settled, a warming chain in the bulk (`arrived`) that was pooled in the round the pool settled
 # (`settled_pooled`), or whose own step size is at least a quarter of the shared one, ends its warm-up, as the pooled
 # step size's method ends them in a round (`online_pooled_point`). The chains still warming.
@@ -1098,7 +1098,7 @@ end
     end
     some & ok
 end
-# The starts in the bulk: a finite log density within `band` of the upper quartile of the starts' (`in_bulk`).
+# The starts in the bulk: a finite log density within `band` of the upper quartile of the starts'.
 @traceable function online_start_bulk(LP, band)
     lp = copy(LP)
     for c in 1:length(LP)

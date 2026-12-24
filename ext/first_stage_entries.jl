@@ -7,7 +7,7 @@
 #   first_start   every lane's log density and gradient at its starting point, and an L-BFGS lane there;
 #   first_step    one state of the lanes in lockstep, from the state the last call returned. Called until `finished`.
 #
-# The random numbers are drawn inside, counter-based as the online entries draw theirs (`PreWarmupHMC.OnlineSeeds`):
+# The random numbers are drawn inside, counter-based as the online entries draw theirs:
 # lane c's k-th number is number k of `seeds[c]` (k = 0, 1, ...; `next_t` holds each lane's next), read through the
 # bound `variates(seed, number, count, dim, depth)`, of which a proposal or a draw uses the `dim` normals. Bound to
 # ReactiveKernelMethods' `nuts_variates` (natively, or `nuts_variates_kernel()` when emitted), a host passes the
@@ -919,13 +919,4 @@ function run_prewarmup(each, t::Target, pool::AbstractMatrix; chains::Integer = 
      left_below = findall(>(0.5), s.left), below = first_below(lp, s.level, s.left, s.stop, s.hi), level = s.level,
      optimizer_level = s.opt_level, timed = r.timed, status = s.status, calls = r.calls, seconds = took, lp,
      state = s, entries = E, metric)
-end
-
-function PreWarmupHMC.prewarmup_warmup(t::Target, pool::AbstractMatrix, nuts, rng;
-                                       settings::PreWarmupHMC.OnlineSettings = PreWarmupHMC.OnlineSettings(),
-                                       seconds::Real = 600, seeds = 1:settings.chains, on_round = nothing,
-                                       on_batch = nothing, kwargs...)
-    stage = PreWarmupHMC.prewarmup(t, pool; chains = settings.chains, seeds, seconds, kwargs...)
-    took = @elapsed warmup = PreWarmupHMC.online_warmup(t, stage.x, nuts, rng; settings, on_round, on_batch)
-    (; stage, warmup, warmup_seconds = took)
 end

@@ -1,8 +1,7 @@
-# One NUTS transition for the warm-up that learns its chart (`PreWarmupHMC.online_warmup`): ReactiveKernelMethods'
-# reactive NUTS (DynamicHMC's stopping rule, unit diagonal metric), run natively, on the sampler's density in the
-# chart's frame. The chart enters as the control, a vector of fixed length, so a new chart compiles nothing.
+# The NUTS of the warm-up that learns its chart (`PreWarmupHMC.online_entries`): ReactiveKernelMethods' reactive NUTS
+# (DynamicHMC's stopping rule), run natively, on the sampler's density in the chart's frame. The chart enters as the control, a vector of fixed length, so a new chart compiles nothing.
 
-using PreWarmupHMC: OnlineTransition, online_control_length, frame_value_and_gradient, ChartFamily, EffectChartFamily
+using PreWarmupHMC: online_control_length, frame_value_and_gradient, ChartFamily, EffectChartFamily
 
 # Non-parametric native frame callables and oracles: keep model and chart-family types out of NUTS and step-size
 # search workspaces, and drive gradient sites through `ReactiveKernelMethods.bind_julia_oracle`.
@@ -115,74 +114,26 @@ function owning_charts(run, leaf::PinnedLeaf)
     end
 end
 
-"""
-    ReactiveOnlineNUTS(t; max_depth = 10, rule = :dynamichmc)
-
-The reactive NUTS of ReactiveKernelMethods on the warm-up's frame density for `t`, prepared natively. Called as
-`nuts(r, f, g, step, control, key)` (see `PreWarmupHMC.OnlineTransition`): a transition reuses the log density and
-gradient it is handed and evaluates the target once per leapfrog step.
-"""
-struct ReactiveOnlineNUTS <: OnlineTransition
-    target::Any
-    native::Any
-    oracle::Any
-    prototypes::NamedTuple
-    outputs::Tuple
-    inputs::Tuple
-    buffers::Vector{Any}            # two sets of output buffers, used in turn
-    turn::Base.RefValue{Int}
-    max_depth::Int
-end
-
 # A frame density `frame(control, r) -> (f, g, ...)` (`online_frame_function`) as a black-box target
 # `(position, control) -> (logdensity, gradient)`, its control a chart's control vector, run natively on Julia
-# functions. For a `Target`: the effects chart's frame density (`frame_value_and_gradient`, `online_control`).
+# functions. For a `Target`: the effects chart's frame density (`frame_value_and_gradient`).
 function online_joint_target(frame)
     wrapped = frame isa NativeFrameFunction ? frame : NativeFrameFunction(frame)
     BlackBoxKernel(:eval; native = NativeBinding(NativeJointTarget(wrapped)),
                    jax = JAXBinding("prewarmuphmc_online", "frame_value_and_gradient"))
-end
-online_joint_target(@nospecialize(t::Target)) = online_joint_target(NativeFrameFunction(NativeEffectFrame(t)))
-
-function PreWarmupHMC.reactive_online_nuts(@nospecialize(t::Target); max_depth::Integer = 10, rule::Symbol = :dynamichmc)
-    d = dimension(t)
-    frame = NativeFrameFunction(NativeEffectFrame(t))
-    method = reactive_nuts_method(; value_and_gradient = online_joint_target(frame), rule)
-    q = zeros(d)
-    control = zeros(online_control_length(t))
-    prototypes = reactive_nuts_prototypes(method; position = q, logdensity = 0.0, gradient = copy(q),
-                                          inverse_mass = ones(d), step_size = 0.1, max_depth, key = UInt64(1), control)
-    inputs, outputs = nuts_inputs(method), nuts_outputs(method)
-    program = resolve_method(method; valid = inputs, outputs)
-    native = prepare_julia(program, prototypes; gradient = :eval)
-    oracle = bind_julia_oracle(native, NativeFrameOracle(frame))
-    buffer() = map(name -> (x = prototypes[name]; x isa AbstractArray ? similar(x) : nothing), outputs)
-    ReactiveOnlineNUTS(t, native, oracle, NamedTuple{inputs}(prototypes), outputs, inputs, Any[buffer(), buffer()], Ref(0),
-                       Int(max_depth))
-end
-
-function (n::ReactiveOnlineNUTS)(r, f, g, step, control, key)
-    args = merge(n.prototypes, (; key = UInt64(key), position = r, logdensity = f, gradient = g, step_size = Float64(step),
-                                  control, max_depth = n.max_depth))
-    n.turn[] = n.turn[] == 1 ? 2 : 1
-    dest = n.buffers[n.turn[]]
-    res = NamedTuple{n.outputs}(transition!(n.native, dest, n.oracle; inputs = Tuple(NamedTuple{n.inputs}(args))))
-    (copy(res.position), Float64(res.logdensity), copy(res.gradient), Float64(res.acceptance_rate), Int(res.n_states),
-     Bool(res.diverged))
 end
 
 """
     SegmentOnlineNUTS
 
 ReactiveKernelMethods' NUTS segment on the warm-up's frame density for a `Target` and a chart family (its
-`online_frame_function`, the control a vector of `control_length` numbers), prepared natively, run one transition at a
-time with the step size fixed (`adapting = false`). Called as `nuts(r, f, g, step, control, key)` with
-`key = (seed, number)`: the transition reads `nuts_variates(seed, number, 1, d, max_depth)`. `run(...)` runs `n`
-transitions at once from `first`, which is the same as `n` calls (the segment continues exactly).
+`online_frame_function`, the control a vector of `control_length` numbers), prepared natively, with
+the step size fixed (`adapting = false`). `segment_run(...)` runs `n` transitions from number `first` of a seed, the
+same as `n` runs of one (the segment continues exactly).
 `segment_advance(...)` takes one leapfrog step of a transition, the form the warm-up's entries run (`advance_bindings`,
 online_tree.jl).
 """
-struct SegmentOnlineNUTS <: OnlineTransition
+struct SegmentOnlineNUTS
     target::Any
     frame::Any              # (control, r) -> (f, g, x, lp, gx)
     control_length::Int
@@ -379,23 +330,3 @@ function native_variates()
         drawn
     end
 end
-
-# `online_warmup`'s `initial_diagonal`: the start's diagonal alone, with no directions.
-PreWarmupHMC.online_diagonal_rules(n::SegmentOnlineNUTS) =
-    (; start = (starts, LP, GX) -> (m = online_start_metric(starts, LP, GX, 0, true); (m[1], m[2], m[5])),
-       fit = online_diagonal_fit, loss = online_diagonal_loss,
-       min_rows = online_min_rows(n.target, EffectChartFamily()))
-
-function (n::SegmentOnlineNUTS)(r, f, g, step, control, key::Tuple{<:Integer,<:Integer};
-                                inverse_mass = ones(length(r)))
-    # online_warmup learns the per-effect chart only: a transition of another family must not read its control
-    length(control) == n.control_length || throw(ArgumentError(
-        "this NUTS transition runs on a chart control of $(n.control_length) numbers and was handed " *
-        "$(length(control)): online_warmup learns the per-effect chart, so build its transition with " *
-        "segment_online_nuts(t; family = EffectChartFamily())"))
-    res = segment_run(n, r, f, g, step, control, key[1], key[2], 1; inverse_mass)
-    (res.positions[:, 1], Float64(res.logdensities[1]), res.gradients[:, 1], Float64(res.acceptance_rates[1]),
-     Int(res.gradient_counts[1]), Bool(res.divergences[1]))
-end
-
-PreWarmupHMC.online_normals(::SegmentOnlineNUTS, key, d) = nuts_variates(key[1], key[2], 1, d, 0)[1][:, 1]

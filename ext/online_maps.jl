@@ -1,13 +1,12 @@
-# The chart's maps on many points at once, as ReactiveKernelMethods methods that can be emitted: what the warm-up's
-# loop does to a chain's state between NUTS transitions, without evaluating the model (src/online/chart.jl and
-# warmup.jl):
+# The chart's maps on many points at once, as ReactiveKernelMethods methods that can be emitted: what the warm-up
+# does to a chain's state between NUTS transitions, without evaluating the model:
 #
 # - `model_rows`: frame positions with their frame densities and gradients to model points with the model's log
-#   densities and gradients (`model_gradient_from_frame`, and `lp = f - chart_log_volume`);
-# - `frame_rows`: model points with the model's log densities and gradients into a chart's frame (`into!`; the rows a
-#   new chart's loss is measured on, `new_draw_losses`);
-# - `sits`: whether every point maps into a chart and back (`chart_sits`);
-# - `model_points`: frame positions to model points (`frame_to_model`).
+#   densities and gradients (the chain rule of `chart_gradient` run backwards, and `lp = f - chart_log_volume`);
+# - `frame_rows`: model points with the model's log densities and gradients into a chart's frame (also the rows a
+#   new chart's loss is measured on);
+# - `sits`: whether every point maps into a chart and back, within `1e-6 (1 + max |x|)`;
+# - `model_points`: frame positions to model points.
 #
 # Points are rows (one per point), as the model's row functions take them: `prior_rows(X, data) -> (MU, LS, LAMBDA)` and
 # `pullback_rows(X, CMU, CLS, CLAMBDA, data) -> OUT` (see online_methods.jl). The per-row arithmetic is that of chart.jl,
@@ -55,7 +54,7 @@ end
     Q
 end
 
-# Every row's frame position from its chart position: `cL \ (theta - cm)` (`whiten` per row).
+# Every row's frame position from its chart position: `cL \ (theta - cm)`.
 @traceable function online_whiten_rows(Q, cm, cL, shared)
     R = copy(Q)
     p = length(shared)
@@ -118,7 +117,7 @@ end
     X
 end
 
-# Every row's chart position from its model point (`chart_from_model` per row).
+# Every row's chart position from its model point, the inverse of `chart_to_model`.
 @traceable function online_from_model_rows(X, MU, LS, A, V, effects, form)
     Q = copy(X)
     for b in 1:size(X, 1)
@@ -262,7 +261,7 @@ end
 end
 
 # Whether every row maps into the chart and back: finite both ways, and back within `1e-6 (1 + max |x|)`
-# (`chart_sits`).
+# (the test before a new chart is taken).
 @traceable function online_sits_test(X, R, BACK)
     ok = true
     worst = 0.0

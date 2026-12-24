@@ -203,14 +203,12 @@ A wider pool can take longer to score. With more than 16 candidates, the sampler
 above 16 so the two validation folds cannot reserve space for the whole pool. The limit leaves all declared
 terms in place.
 
-Both the resumable entries and `online_warmup` with `ending = :evidence` fit chart candidates without the
-newest segment, then compare them on that segment. They check changes in shared positions and gradients,
-using independent chains to measure uncertainty. Material movement resets the plateau clock.
-Checking shared-coordinate stability needs at least two contributing chains. The learning cap still ends
-learning without claiming it settled. A chart stays frozen throughout the retained stream. The resumable
-entries end that stream on ESS and R-hat thresholds. By default `online_warmup` ends it on a draw count.
-In the resumable entries the first chart must match or improve the diagonal benchmark's loss on the
-newest segment.
+The resumable entries fit chart candidates without the newest segment, then compare them on that segment.
+They check changes in shared positions and gradients, using independent chains to measure uncertainty.
+Material movement resets the plateau clock. Checking shared-coordinate stability needs at least two
+contributing chains. The learning cap still ends learning without claiming it settled. A chart stays frozen
+throughout the retained stream, which ends on ESS and R-hat thresholds. The first chart must match or improve
+the diagonal benchmark's loss on the newest segment.
 
 The resumable entries adapt a diagonal and up to eight directions in the coordinates NUTS uses.
 Set `OnlineSettings(metric_rank = 0)` for a diagonal alone. A first stage can supply its estimate
@@ -220,11 +218,6 @@ the latest segment to compare them with the current metric and the unit metric. 
 frame or metric changes, it searches for step sizes again. The sampling stream keeps both fixed.
 A saved chart starts with its own diagonal and no directions. If it fails its checks, the sampler uses
 the cold start's metric.
-
-The plain `online_warmup` loop runs NUTS with the unit metric and has no diagonal benchmark by default.
-With `initial_diagonal = true`, `ending = :evidence`, `OnlineSeeds` and the per-effect `segment_online_nuts`
-transition it fits a diagonal from the starts, uses it until the first chart, and takes that chart only if it
-matches or improves the diagonal's loss on the newest segment. It uses unit mass in the chart's frame.
 
 ```julia
 using ReactiveKernelMethods

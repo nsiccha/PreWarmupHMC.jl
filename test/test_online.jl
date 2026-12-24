@@ -1,9 +1,12 @@
-# The warm-up that learns its chart (src/online/): its maps and their gradients, the refit's arithmetic, the step-size
-# pieces, and a short run with ReactiveKernelMethods' NUTS on a toy.
+# The warm-up that learns its chart: the frame density of the per-effect chart (src/online/chart.jl) and its gradient,
+# the refit, the end of learning and the step size as methods (ext/online_methods.jl), and whole runs of the resumable
+# entries on a toy.
 using Random
+using Statistics: quantile
 
 const P_ONLINE = PreWarmupHMC
 include("psis_reference.jl")
+include("online_reference.jl")
 
 # A chart with every part away from its trivial value, for a target with J effects and p shared parameters.
 function some_chart(rng, J, p)
@@ -12,11 +15,495 @@ function some_chart(rng, J, p)
     P_ONLINE.Chart(randn(rng, J), 0.3 .* randn(rng, J, p), 0.5 .* randn(rng, J), randn(rng, p), L)
 end
 
-# A chain of a stand-in transition for the step size without a budget: `r[1]` is how far out it is.
-mutable struct PooledTestChain
-    r::Vector{Float64}
-    f::Float64
-    g::Vector{Float64}
+# What the frame positions `R` and the model gradients `GD` (columns) are in the per-effect chart `ch`, by the frame
+# density: the model points of `R`, and the frame gradients of a density that is linear with each gradient of `GD`.
+function through_frame(t, ch, R, GD)
+    slope, X, G = zeros(size(R, 1)), zeros(size(R)), zeros(size(R))
+    linear = Target(t.names, t.effects, t.form, (g, x) -> (g .= slope; dot(slope, x)), t.prior, t.pullback)
+    for i in axes(R, 2)
+        slope .= GD[:, i]
+        X[:, i] = P_ONLINE.frame_density!(view(G, :, i), linear, ch, R[:, i])[2]
+    end
+    X, G
+end
+
+# The per-effect refit's rule computed the long way: for every effect and candidate `rho`, the weighted least squares of
+# the pseudo-observations on [1, theta] by QR, over the same four zooms of 33 points.
+function refit_by_least_squares(t, X, GX, w)
+    N, J = size(X, 1), length(t.effects)
+    MU, LS, lambda = zeros(N, J), zeros(N, J), zeros(N)
+    for b in 1:N
+        mu, ls = zeros(J), zeros(J)
+        lambda[b] = t.prior(mu, ls, X[b, :])
+        MU[b, :], LS[b, :] = mu, ls
+    end
+    map(1:J) do j
+        x, gx, mu, ls = X[:, t.effects[j]], GX[:, t.effects[j]], MU[:, j], LS[:, j]
+        centered = mu .+ (x .- t.form[j] .* mu) .* exp.((1 - t.form[j]) .* ls)
+        glik = gx .* exp.((t.form[j] - 1) .* ls) .+ (centered .- mu) .* exp.(-2 .* ls)
+        function profile(rho)
+            r = exp.(-2 .* (rho .+ lambda))
+            sw = sqrt.(w ./ (exp.(-2 .* ls) .+ r)) .* r
+            A, target = sw .* [ones(N) X[:, t.shared]], sw .* (glik ./ r .+ centered)
+            coef = A \ target
+            coef, sum(abs2, target .- A * coef) / sum(w)
+        end
+        lo, hi = extrema((ls .- lambda)[w .> 0]) .+ (-6, 6)
+        rho = 0.0
+        for _ in 1:4
+            points = lo .+ (hi - lo) .* P_ONLINE.ONLINE_GRID
+            at = argmin([last(profile(q)) for q in points])
+            rho, lo, hi = points[at], points[max(at - 1, 1)], points[min(at + 1, end)]
+        end
+        coef, loss = profile(rho)
+        (; d = coef[1], beta = coef[2:end], rho, loss)
+    end
+end
+
+# The evidence `E` carried over one segment `s` as the entries carry it: a move of the chains first forgets what was
+# watched, then `online_ending` gives the rest.
+function end_segment!(steps, E, s)
+    if s.moved
+        scored = s.loss !== nothing && isfinite(s.loss)
+        E.recent, E.last_move = Float64[], s.transitions
+        E.mark, E.since = scored ? s.loss : nothing, scored ? s.transitions : nothing
+    end
+    out = P_ONLINE.online_ending(steps, E, s.transitions, s.most, s.n_in, s.loss)
+    n = min(out.losses, length(out.ring))
+    E.recent = [fill(NaN, out.losses - n); out.ring[end-n+1:end]]
+    E.in_since, E.mark, E.since, E.learned, E.held_since = out.in_since, out.mark, out.since, out.learned, out.held_since
+    E.most, E.held = s.most, s.n_in
+    E
+end
+
+# The step size's warm-up of stand-in chains, round by round (one leapfrog step per chain a round): chain `c`'s `n`-th
+# trajectory at step size `step` is `nuts(c, n, step) -> (acceptance, leapfrog steps)`. A chain runs at its own step size
+# until its warm-up ends. Returns the shared step size, the last state, and the state after every round with a report.
+function settle_steps(steps, start, nuts; target = P_ONLINE.ONLINE_TARGET)
+    C = length(start)
+    P = P_ONLINE.PooledStep(log.(start); target)
+    at, number = collect(Float64, start), ones(Int, C)
+    running = [nuts(c, 1, at[c]) for c in 1:C]
+    ends, trace = last.(running), []
+    for round in 1:100_000
+        ended = P.warming .& (ends .== round)
+        any(ended) || continue
+        settled, P = P_ONLINE.online_pooled(steps, P, ended, first.(running), at)
+        push!(trace, (; round, P))
+        settled && return exp(P.log_step), P, trace
+        for c in findall(ended .& P.warming)
+            at[c], number[c] = 1 / sqrt(P.own_step[c]), number[c] + 1
+            number[c] < 800 || error("step adaptation did not settle")
+            running[c] = nuts(c, number[c], at[c])
+            ends[c] = round + last(running[c])
+        end
+    end
+    error("step adaptation did not settle")
+end
+
+# The refit, the end of learning and the step size as methods. A function, so that it runs in the world in which
+# ReactiveKernelMethods is loaded.
+function online_method_tests(rng)
+    ext = Base.get_extension(P_ONLINE, :PreWarmupHMCReactiveKernelMethodsExt)
+    rel(a, b) = maximum(abs.(a .- b) ./ max.(abs.(b), 1.0))
+    @testset "pool clocks and strict log-step limits" begin
+        limit = log(1.1)
+        checks = ext.online_pool_checks
+        @test checks(0, 0, 0, 0, NaN, 1, NaN, limit) == (false, false, false, false, false)
+        @test checks(6, 3, 5, 3, limit, 2, limit / 2, limit) == (true, false, false, true, false)
+        @test all(checks(6, 3, 6, 3, prevfloat(limit), 2, prevfloat(limit / 2), limit))
+        # Restarting the step estimate leaves the metric clock alone.
+        @test ext.online_chain_lag(9, 4, 8, 6) == (false, true)
+        @test ext.online_chain_lag(10, 4, 8, 6) == (false, false)
+        @test ext.online_chain_lag(10, 6, 8, 6) == (true, false)
+    end
+    @testset "kept divergence reports" begin
+        # Two chains contribute three divergences. The last slot is padding left by a previous batch.
+        counts = [2, 0, 1]
+        updated, added = ext.online_add_kept_div(counts, [2, 1, 2, 3, 0], [true, false, true, true, true], 4)
+        @test counts == [2, 0, 1] && updated == [2, 2, 2] && added == 3
+    end
+    for reference in REFERENCE_REFITS
+        t = reference_toy(reference.noisy)
+        J, p, d = length(t.effects), length(t.shared), length(t.names)
+        m = P_ONLINE.online_methods(t; rows = 50)
+        maps = ext.online_chart_maps(t, P_ONLINE.EffectChartFamily(); data = (;))
+        record(ch) = ext.online_frame_control([1.0; P_ONLINE.chart_vector(ch)], t.effects, t.shared, t.form, (;))
+        @testset "the frame and the chart's maps (noisy = $(reference.noisy))" begin
+            for _ in 1:5
+                ch = some_chart(rng, J, p)
+                r = randn(rng, d)
+                got = P_ONLINE.online_frame(m, ch, r)
+                g = zeros(d)
+                f, x, lp, gx = P_ONLINE.frame_density!(g, t, ch, r)
+                @test rel(got.f, f) < 1e-12 && rel(got.g, g) < 1e-10 && rel(got.x, x) < 1e-12 && rel(got.gx, gx) < 1e-10
+                # from the frame to the model and back, without an evaluation of the model
+                rows(v) = reshape(v, 1, :)
+                X, GX, LP = maps.model_rows(rows(r), rows(g), [f], record(ch))
+                @test vec(X) ≈ x rtol = 1e-12
+                @test vec(GX) ≈ gx rtol = 1e-9 atol = 1e-9
+                @test LP[1] ≈ lp rtol = 1e-12
+                @test vec(maps.model_points(rows(r), record(ch))) ≈ x rtol = 1e-12
+                R, F, G = maps.frame_rows(rows(x), rows(gx), [lp], record(ch))
+                @test vec(R) ≈ r rtol = 1e-10
+                @test vec(G) ≈ g rtol = 1e-9 atol = 1e-9
+                @test F[1] ≈ f rtol = 1e-12
+                @test maps.sits(rows(x), record(ch)) && !maps.sits(fill(1e200, 1, d), record(ch))
+            end
+        end
+        @testset "the refit (noisy = $(reference.noisy))" begin
+            i = reference_refit_inputs(t, reference.seed)
+            new, info = P_ONLINE.online_refit(m, i.X, i.GX, i.w, P_ONLINE.Chart(i.old...))
+            @test info.effects_kept == 0 && !info.gaussian_kept
+            # the recorded values of the plain version
+            @test rel(P_ONLINE.chart_vector(new), reference.chart) < 1e-10
+            @test rel(info.effect_loss, reference.effect_loss) < 1e-10 && rel(info.pop_loss, reference.pop_loss) < 1e-10
+            # the effects' rule computed the long way
+            for (j, e) in enumerate(refit_by_least_squares(t, i.X, i.GX, i.w))
+                @test new.rho[j] ≈ e.rho rtol = 1e-10 atol = 1e-10
+                @test new.d[j] ≈ e.d rtol = 1e-7 atol = 1e-7
+                @test new.beta[j, :] ≈ e.beta rtol = 1e-7 atol = 1e-7
+                @test info.effect_loss[j] ≈ e.loss rtol = 1e-7 atol = 1e-12
+            end
+            # Batch-and-Match's full step from N(zbar, C) solves S U S + S = V with U = lambda Gam + lambda /
+            # (1 + lambda) gbar gbar' and V = (1 + lambda) C, lambda = 1e9: so S Gam S = C, Gam the gradients' covariance
+            # about their mean, up to a relative 1e-9 times the size of S gbar
+            bare = P_ONLINE.Chart(new.d, new.beta, new.rho, zeros(p), Matrix(1.0I, p, p))
+            z, gz = i.X[:, t.shared], maps.frame_rows(i.X, i.GX, zeros(50), record(bare))[3][:, t.shared]
+            wn = i.w ./ sum(i.w)
+            zbar, gbar = vec(wn' * z), vec(wn' * gz)
+            C = (z .- zbar')' * ((z .- zbar') .* wn)
+            Gam = (gz .- gbar')' * ((gz .- gbar') .* wn)
+            Sg = new.L * new.L'
+            @test Sg * Gam * Sg ≈ C rtol = 1e-6
+            @test new.m ≈ Sg * gbar .+ zbar rtol = 1e-6
+        end
+    end
+    @testset "the diagonal metric before the first chart" begin
+        # Before the first chart the chains run with a diagonal metric: per coordinate
+        # Batch-and-Match's variance v = sqrt(var(x) / var(g)) and centre mean(x) + v mean(g). On a diagonal Gaussian's
+        # exact gradients these are its own variances and mean, from any rows; a row without weight is not read.
+        mu_d, v_d = [1.0, -2.0, 0.5], [0.25, 4.0, 1.0]
+        Xd = mu_d' .+ sqrt.(v_d)' .* randn(rng, 9, 3)
+        Gd = -(Xd .- mu_d') ./ v_d'
+        wd = [0.0; 0.5 .+ rand(rng, 8)]
+        Xd[1, :] .= NaN
+        fit_d = ext.online_diagonal_fit(Xd, Gd, wd)
+        @test fit_d[1] ≈ mu_d && fit_d[2] ≈ v_d
+        # a coordinate that does not move keeps the unit metric and its mean; rows without weight give the unit
+        # metric at 0
+        Xc = copy(Xd)
+        Xc[2:end, 2] .= 3.0
+        fit_c = ext.online_diagonal_fit(Xc, Gd, wd)
+        @test fit_c[2][2] == 1.0 && fit_c[1][2] ≈ 3.0 && fit_c[2][[1, 3]] ≈ v_d[[1, 3]]
+        @test ext.online_diagonal_fit(Xd, Gd, zeros(9)) == (zeros(3), ones(3))
+        # the start's rows: the chains whose log density, position and gradient are finite
+        initial = ext.online_start_metric([1.0 2.0 3.0 4.0; 1.0 NaN 3.0 4.0], [0.0, 0.0, -Inf, 0.0],
+                                          [1.0 2.0 3.0 Inf; 1.0 2.0 3.0 4.0], 1, true)
+        @test initial == (ones(2), ones(2), zeros(2, 1), ones(1), 1)
+        # Unequal weights can round a constant's weighted mean away from its value.
+        flat_x = [3.0 1.0; 3.0 2.0]
+        flat_fit = ext.online_diagonal_fit(flat_x, reverse(flat_x; dims = 2), [0.1, 0.2])
+        @test flat_fit[1] ≈ [3.0, 5/3] && flat_fit[2] == ones(2)
+        @test maximum(ext.online_diagonal_loss(Xd, Gd, wd .> 0, mu_d, v_d, [1, 2], [3])) < 1e-25
+        # how much of the shared values' slopes the rows support: 1 from twice every regressor (the fewest rows
+        # under the old rule), 0 at twice the others (the fewest now), linear between; the ridge on the slopes 1/support - 1
+        sup(n, p, fixed) = ext.online_support(ones(n), p, fixed)
+        @test sup(16, 4, 4.0) == 1.0 && sup(40, 4, 4.0) == 1.0 && sup(8, 4, 4.0) == 0.0 && sup(12, 4, 4.0) == 0.5 &&
+              sup(5, 0, 4.0) == 1.0
+        @test ext.online_support([1.0, 1.0, 0.0, 0.0], 1, 0.0) == 1.0     # rows of weight 0 are not counted
+        # the window's recency weights do not lower it: at the former fewest rows nothing is shrunk, as in 0.1.18
+        @test ext.online_support(collect(range(0.1, 1.0; length = 16)), 4, 4.0) == 1.0
+        @test ext.online_ridge(1.0) == 0.0 && ext.online_ridge(0.5) == 1.0 && ext.online_ridge(0.0) == 1e12
+    end
+    @testset "the step-size search" begin
+        # On a standard normal Stan's heuristic doubles from a small step until one leapfrog step is rejected. The
+        # one-step acceptance it asks for is the target: from 1.0 the first chain accepts step 2.0 with probability 0.835
+        # (enough for 0.8, not for 0.95) and step 4.0 not at all; the second rejects 2.0 for both.
+        normal = Target(["a", "b"], Int[], Float64[], (g, x) -> (g .= .-x; -0.5 * sum(abs2, x)),
+                        (mu, ls, x) -> 0.0, (out, x, cmu, cls, clambda) -> (fill!(out, 0.0); nothing))
+        L = P_ONLINE.online_control_length(normal)
+        frame = ext.online_frame_function(normal, P_ONLINE.EffectChartFamily())
+        search = ext.NativeSearchCall(ext.online_native_search(normal, frame, L, 0), L, false)
+        found(position, normals, step, target) = first(search(normals, position, ones(2), zeros(2, 0), zeros(0), (;),
+            ext.online_search_settings(target), step, target, 220, 1e6, 1e-250, 1e-290))
+        first_chain, second_chain = ([1.0, 0.3], [0.1, -0.3]), ([-0.5, 0.2], [0.2, 0.4])
+        @test all(0.1 < found(chain..., 1e-3, 0.8) < 10 for chain in (first_chain, second_chain))
+        @test found(first_chain..., 1.0, 0.8) == 2.0 && found(second_chain..., 1.0, 0.8) == 1.0
+        @test found(first_chain..., 1.0, 0.95) == found(second_chain..., 1.0, 0.95) == 1.0
+    end
+    d, C, N = 7, 6, 30
+    settings = P_ONLINE.OnlineSettings()
+    steps = P_ONLINE.online_step_methods(d, C, N)
+    @testset "a segment's bookkeeping" begin
+        # numpy 2.5's _lerp: NaN between -Inf and -Inf and from -Inf below weight 1/2
+        @test ext.online_upper_quartile([4.0, 1.0, 3.0, 2.0]) == 3.25
+        @test ext.online_upper_quartile([0.1, 0.2, 0.7]) === 0.44999999999999996
+        @test isnan(ext.online_upper_quartile(fill(-Inf, 16)))
+        @test isnan(ext.online_upper_quartile([fill(-Inf, 12); 1.0:4.0]))
+        aimed = P_ONLINE.online_step_methods(d, C, N; settings = P_ONLINE.OnlineSettings(target = 0.95, learn = :band))
+        S_, LP_ = collect(1.0:N), -150 .* rand(rng, N)
+        acceptance, log_step = rand(rng, C), randn(rng, C)
+        log_step[1] = log(1e-290)                                          # at the floor
+        lp_now = [-10.0, -3.0, -200.0, -1.0, -5.0, -2.0]
+        weighed = Set{Vector{Float64}}()
+        for lp in (lp_now, fill(-3.0, C), [-1.0, -2.0, -100.0, -200.0, -300.0, -400.0]), since in (nothing, 15, 35),
+            evidence in (false, true), (method, target, band) in ((steps, 0.8, false), (aimed, 0.95, true))
+            got = P_ONLINE.online_segment(method, lp, acceptance, log_step, S_, LP_, 40; in_since = since, evidence)
+            top = quantile(lp, 0.75)
+            edge, bulk = top - (50 + 10d), top - settings.bulk * sqrt(d / 2)
+            inside = lp .>= bulk
+            most = 2 * count(inside) > C
+            from = evidence && most ? something(since, 40) : 0
+            @test got.edge ≈ edge && got.arrived == (lp .>= edge) && got.inside == inside && got.most == most
+            @test got.learn_from == from
+            @test got.w == [S_[i] > 20 && LP_[i] >= (band ? edge : bulk) && S_[i] >= from ? S_[i] / 40 : 0.0 for i in 1:N]
+            @test got.log_step ≈ max.(log_step .+ 1.5 .* (acceptance .- target), log(1e-290)) rtol = 1e-14
+            push!(weighed, got.w)
+        end
+        @test length(weighed) >= 5                                         # the cases do weigh the rows differently
+        # five of six chains in the bulk, two of six, none (every log density -Inf)
+        bulk_of(lp) = (o = P_ONLINE.online_segment(steps, lp, acceptance, log_step, S_, LP_, 40); (o.inside, o.most))
+        @test bulk_of(lp_now) == (lp_now .!= -200.0, true)
+        @test bulk_of([-1.0, -2.0, -100.0, -200.0, -300.0, -400.0]) == ([true, true, false, false, false, false], false)
+        @test bulk_of(fill(-Inf, C)) == (falses(C), false)
+        @test_throws ArgumentError P_ONLINE.online_step_methods(d, C, N; settings = P_ONLINE.OnlineSettings(target = 1.0),
+                                                                prepare = false)
+    end
+    @testset "the evidence that ends learning" begin
+        few = 0                                                            # segments a minority's evidence counted
+        for (trial, reference) in enumerate(REFERENCE_EVIDENCE)
+            E, majority = P_ONLINE.OnlineEnd(), P_ONLINE.OnlineEnd()       # the second without evidence from a minority
+            digest, learned = 0, 0
+            for s in reference_segments(trial)
+                end_segment!(steps, E, s)
+                end_segment!(steps, majority, merge(s, (; n_in = s.most ? s.n_in : 0)))
+                now = Int[something(E.in_since, -1), length(E.recent), something(E.since, -1), E.held_since, E.learned]
+                digest, learned = reference_digest(digest, now), learned + E.learned
+                # with a majority in the bulk, what a minority gathered before leaves no trace
+                @test !s.most || isequal((E.in_since, E.recent, E.mark, E.since, E.learned),
+                                         (majority.in_since, majority.recent, majority.mark, majority.since, majority.learned))
+                @test majority.in_since === nothing || s.most
+                few += !s.most && E.in_since !== nothing
+            end
+            @test (something(E.in_since, -1), length(E.recent), something(E.since, -1), E.held_since, learned) == reference[1:5]
+            @test isequal(something(E.mark, NaN), reference[6]) && digest == reference[7]
+        end
+        @test few > 0
+        # two of four chains in the bulk from transition 100 on, the others never: after as long again the evidence
+        # counts, a flat loss ends it 16 losses later, and the wait for the other two 4 times the time to its mark. One
+        # chain alone never starts it, and a third chain's arrival starts it afresh.
+        segment(k, n_in, loss; most = false, moved = false) = (; transitions = 5k, n_in, most, loss, moved)
+        waited(E, k) = E.since !== nothing && ext.online_outwaited(5.0k, Float64(E.in_since),
+                                                                   Float64(something(E.last_move, -1)), Float64(E.since))
+        E, one = P_ONLINE.OnlineEnd(), P_ONLINE.OnlineEnd()
+        ended, over = Int[], Int[]
+        for k in 1:100
+            end_segment!(steps, E, segment(k, k < 20 ? 1 : 2, 1.0))
+            end_segment!(steps, one, segment(k, 1, 1.0))
+            @test E.in_since == (k < 40 ? nothing : 200) && one.in_since === nothing && !one.learned
+            E.learned && push!(ended, k)
+            E.learned && waited(E, k) && push!(over, k)
+        end
+        @test first(ended) == 55 && first(over) == 68
+        end_segment!(steps, E, segment(101, 3, 1.0; most = true))
+        @test E.in_since == 505 && E.recent == [1.0] && E.since === nothing && !E.learned
+        # a late move of the chains: learning ends 16 losses later, not only once the whole run's length has doubled
+        E, ended = P_ONLINE.OnlineEnd(), Int[]
+        for k in 1:140
+            end_segment!(steps, E, segment(k, C, k < 100 ? 0.8^k : 1.0; most = true, moved = k == 100))
+            E.learned && push!(ended, k)
+        end
+        @test first(ended) == 115
+    end
+    @testset "the pooled step size, beside recorded rounds" begin
+        for (trial, reference) in enumerate(REFERENCE_POOLS)
+            r = reference_rounds(trial)
+            P, digest = P_ONLINE.PooledStep(log.(r.steps); r.member), 0
+            for o in r.rounds
+                settled, P = P_ONLINE.online_pooled(steps, P, o.ended, o.acceptance, o.step; o.arrived, r.member)
+                digest = reference_digest(digest, reference_pool_counts(P, settled))
+            end
+            got, want = reference_pool_numbers(P), reference[2]
+            @test digest == reference[1]
+            @test isnan.(got) == isnan.(want) && isinf.(got) == isinf.(want)
+            finite = isfinite.(want)
+            @test rel(got[finite], want[finite]) < 1e-12
+            # the two stuck chains warm on beside the four that settle; the chain outside the chart gives nothing and
+            # does not end, though its own step size would let a member end
+            trial == 11 && @test P.pool_settled && P.warming == [true; true; falses(4)] && exp(P.log_step) ≈ 0.3
+            trial == 12 && @test P.pool_settled && P.warming == [falses(5); true] && exp(P.log_step) ≈ 0.3
+        end
+    end
+    Base.invokelatest(pooled_step_tests, ext)
+end
+
+# Whole streams from a carried chart. Cases 1 to 3 beside the recorded ones, call by call: every count and flag, and the
+# numbers after the last call. Case 4, in which rounding decides the path, by what every such stream must do. `E` are the
+# entries for `reference_stream`'s target and settings.
+function recorded_stream_tests(E)
+    apart(a, b) = maximum(ifelse.(isequal.(a, b), 0.0, abs.(a .- b) ./ max.(abs.(b), 1.0)))
+    @testset "a carried stream beside the recorded one (case $case)" for (case, want) in enumerate(REFERENCE_STREAMS)
+        r = reference_stream(case)
+        u = P_ONLINE.carried_start(E, r.x0, r.control, r.log_step)
+        @test u.phase == 2 && u.in_chart == [true, true, true, case != 3]
+        calls, digest = 0, 0
+        while u.phase != 4 && calls < 2 * want.calls
+            u, _ = P_ONLINE.online_step(E, r.seeds, u)
+            calls, digest = calls + 1, reference_digest(digest, reference_stream_counts(u))
+        end
+        @test calls == want.calls && digest == want.digest
+        @test findall(u.counted) == want.counted && u.cut == want.cut && u.pool_round == want.pool_round
+        @test u.n_nuts == want.gradients && u.n_kept_nuts == want.kept_gradients
+        @test apart(reference_stream_numbers(u), want.numbers) < 1e-8
+        @test apart(u.next_control, want.next_control) < 1e-8 && apart(vec(u.X), want.X) < 1e-8
+        @test u.status == 0 && u.control == r.control
+    end
+    @testset "a carried stream whose last chain starts outside the chart and joins it (case 4)" begin
+        r = reference_stream(4)
+        u = P_ONLINE.carried_start(E, r.x0, r.control, r.log_step)
+        @test u.phase == 2 && u.in_chart == [true, true, true, false]
+        joined = 0
+        for call in 1:400
+            u.phase == 4 && break
+            u, _ = P_ONLINE.online_step(E, r.seeds, u)
+            joined == 0 && u.in_chart[4] && (joined = call)
+            @test all(u.in_chart[1:3]) && u.in_chart[4] == (joined > 0)      # it joins once and stays
+        end
+        @test u.phase == 4 && u.status == 0 && joined > 0 && u.control == r.control
+        @test all(u.counted[1:3]) && all(>=(u.cut), u.kept[1:3])
+        @test all(isfinite, u.X) && all(isfinite, u.next_control) && u.next_control[1] == 1
+    end
+end
+
+# The rule of the pooled step size: batched-nuts' tests of it, and the entries' two additions.
+function pooled_step_tests(ext)
+    two, four, eight = (P_ONLINE.online_step_methods(2, C, 4) for C in (2, 4, 8))
+    @testset "the pooled step size" begin
+        # every chain reports the target acceptance at step size 0.3: the estimate is 0.3 at once, and it settles in the
+        # second round, when the clock has doubled and every chain has completed two transitions
+        P, settled = P_ONLINE.PooledStep(log.([0.1, 0.2, 0.3, 0.5])), Bool[]
+        for _ in 1:3
+            done, P = P_ONLINE.online_pooled(four, P, trues(4), fill(0.8, 4), fill(0.3, 4))
+            push!(settled, done)
+        end
+        @test exp(P.log_step) ≈ 0.3 && abs(P.error) < 1e-12 && settled == [false, true, true]
+        # a chain that has not reported holds the stop back
+        P = P_ONLINE.PooledStep(zeros(4))
+        for _ in 1:5
+            done, P = P_ONLINE.online_pooled(four, P, [true, true, true, false], fill(0.8, 4), fill(0.3, 4))
+            @test !done
+        end
+        @test P.completed == [5, 5, 5, 0]
+        @test !P_ONLINE.online_pooled(four, P, [false, false, false, true], fill(0.8, 4), fill(0.3, 4)).settled
+        # An estimate that moved restarts its lagged value, and is compared with itself from that round on (batched-nuts
+        # 0.1.22, kept by 0.1.23). Two chains report each round at acceptance 0.2, at the step sizes at which that implies
+        # `a` and `b`. Their spread keeps twice the standard error above the tolerance, so the pool never settles and
+        # `held` is `_pool_stream`'s test alone; their own step sizes stay within the factor four of the anchor, so no
+        # evidence is dropped until the last report.
+        held(P) = P.metric_since > 0 && P.step_since > 0 && P.count >= 2 * P.metric_since &&
+                  P.step_count >= 2 * P.step_since && P.change < log(P.tolerance)
+        report(P, a, b) = P_ONLINE.online_pooled(two, P, [true, true], [0.2, 0.2], [sqrt(4 / a), sqrt(4 / b)]).P
+        P = P_ONLINE.PooledStep(fill(-0.5 * log(16.0), 2))
+        anchor = P.anchor
+        for _ in 1:6
+            P = report(P, 4.0, 6.0)
+        end
+        @test held(P) && !P.pool_settled
+        P = report(P, 200.0, 220.0)
+        @test !held(P) && P.change > log(1.1) && P.step_since == P.step_count == 14 && P.step_lag == P.log_step
+        for clock in 8:14
+            P = report(P, 0.7 * P.inverse_step, 1.3 * P.inverse_step)
+            @test P.change < 1e-12 && held(P) == (clock >= 14)
+        end
+        @test P.anchor == anchor && !P.pool_settled
+        # A median that moves from the anchor by more than the factor four in step size drops all step-size evidence:
+        # only this round's two reports remain, and the anchor moves to the median.
+        P = report(P, 1e5, 1.1e5)
+        @test P.step_count == P.step_since == 2 && P.own_reports == [1.0, 1.0]
+        @test P.inverse_step ≈ 1.05e5 && abs(P.anchor - log(P.own_step[1])) < 1e-6
+        # 0.1.23's lane median, mirrored from batched-nuts' tests: the lower middle of an even number
+        middle(values, take) = ext.online_lane_median(values, Float64.(take))
+        values = [3.0, -1.0, 10.0, 0.5, 7.0, 100.0]
+        @test middle(values, [1, 1, 1, 1, 1, 0]) ≈ 3.0 atol = 1e-6
+        @test middle(values, [1, 1, 1, 1, 0, 0]) ≈ 0.5 atol = 1e-6
+        @test middle(values, [0, 0, 0, 0, 0, 1]) == 100.0
+        # Only finite values take part: one infinite own 1 / step^2 made the median
+        # infinite, so that no chain agreed with it and none ever ended its warm-up.
+        @test middle([1.0, 2.0, 3.0, Inf], ones(4)) ≈ 2.0 atol = 1e-6
+        @test middle([fill(2.6, 8); fill(Inf, 8)], ones(16)) == 2.6
+        @test middle([1.0, NaN, 3.0, -Inf, 5.0], ones(5)) ≈ 3.0 atol = 1e-6
+        # 0.1.26: a chain whose trajectory was rejected outright, so that its own step size leaves the factor-four range,
+        # leaves the step-size evidence as a chain that did not report would: it adds nothing and keeps what it gave.
+        # Four chains whose spread keeps the pool from settling, aimed at 0.95.
+        P, acc = P_ONLINE.PooledStep(fill(log(0.3), 4); target = 0.95), [0.97, 0.985, 0.96, 0.97]
+        for _ in 1:3
+            P = P_ONLINE.online_pooled(four, P, trues(4), acc, fill(0.3, 4)).P
+        end
+        @test !P.pool_settled && P.own_reports ≈ fill(2.0, 4)
+        left = P_ONLINE.online_pooled(four, P, trues(4), [acc[1:3]; 0.0], fill(0.3, 4)).P
+        quiet = P_ONLINE.online_pooled(four, P, [true, true, true, false], acc, fill(0.3, 4)).P
+        centre = sum(sort(log.(left.own_step))[2:3]) / 2
+        @test abs(log(left.own_step[4]) - centre) > 2 * log(P_ONLINE.POOLED_STEP_GROWTH)
+        @test left.own_reports ≈ quiet.own_reports ≈ [2.6, 2.6, 2.6, 1.6] && left.own_steps ≈ quiet.own_steps
+        @test left.step_weight ≈ quiet.step_weight ≈ 9.4 && left.inverse_step ≈ quiet.inverse_step &&
+              left.step_count == quiet.step_count
+        # a charted segment's update of a chain's own step size is the first report's
+        for target in (0.8, 0.95)
+            a, old = [1.0, 0.998, target, 0.0], log.([0.03, 0.03, 0.3, 0.1])
+            got = P_ONLINE.online_chart_steps(old, old, falses(4), a, target, P_ONLINE.POOLED_STEP_GROWTH,
+                                              P_ONLINE.POOLED_OWN_GAIN, log(1e-290))
+            @test got ≈ -0.5 .* log.(P_ONLINE.online_pooled(four, P_ONLINE.PooledStep(old; target), trues(4), a, exp.(old)).P.own_step)
+        end
+    end
+    @testset "a warm-up of the step size" begin
+        # First steps 1,000 times too small or 100 times too large must be followed promptly. Acceptance falls with the
+        # step size and is the target at 0.3, or at `careful` for a target of 0.95.
+        accept(step, best) = 0.8^((step / best)^2)
+        plain(c, n, step) = (accept(step, 0.3), 3)
+        careful = 0.3 * sqrt(log(0.95) / log(0.8))
+        for (target, best) in ((0.8, 0.3), (0.95, careful)), factor in (1.0, 1e-3, 1e2)
+            tuned, P, _ = settle_steps(eight, fill(factor * 0.3, 8), plain; target)
+            @test maximum(P.completed) < 60 && abs(log(tuned / best)) < 0.15
+        end
+        # One chain needs small steps for 32 transitions. The other seven finish together first, and their shared
+        # estimate stays fixed.
+        narrow(c, n, step) = (accept(step, c == 1 && n <= 32 ? 0.003 : 0.3), c == 1 ? 1 : 7)
+        tuned, P, trace = settle_steps(eight, [0.003; fill(0.3, 7)], narrow)
+        first_done = first(o for o in trace if !any(o.P.warming[2:end]))
+        @test first_done.P.warming[1] && first_done.round == 14
+        @test P.completed[2:end] == fill(2, 7) && P.completed[1] > 32
+        @test all(o.P.log_step == first_done.P.log_step for o in trace if o.round >= first_done.round)
+        # Chains that start far out settle on the step size of chains that start in place. A chain's trajectories are
+        # accepted in full while it is far out, each one brings it four times closer, and a trajectory has about
+        # 3 / step leapfrog steps.
+        from(out) = settle_steps(eight, fill(50^-0.25, 8), (c, n, step) ->
+            (out && c / 4^(n - 1) > 1 ? 1.0 : accept(step, 0.3), clamp(round(Int, 3 / step), 1, 63)))
+        (far, P_far, _), (near, _, _) = from(true), from(false)
+        @test maximum(P_far.completed) < 200 && abs(log(far / near)) < 0.15
+        # A chain not yet in the bulk warms on when the others end, and ends once it has arrived.
+        P = P_ONLINE.PooledStep(fill(log(0.3), 8))
+        for k in 1:6
+            done, P = P_ONLINE.online_pooled(eight, P, P.warming, fill(0.8, 8), fill(0.3, 8); arrived = [k > 5; trues(7)])
+            @test P.warming == [k < 6; fill(k < 2, 7)] && done == (k == 6)
+        end
+    end
+    @testset "the stream's barrier and the chains that count" begin
+        # at a barrier a chain ends its warm-up in the bulk only, if it was pooled when the pool settled or its own step
+        # size is at least a quarter of the shared one
+        growth, shared = P_ONLINE.POOLED_STEP_GROWTH, log(0.3)
+        own(step) = 1 / step^2
+        ends(pooled, step, arrived, settled) = ext.online_barrier_end([1.0], [pooled], [own(step)], shared, [arrived],
+                                                                      settled, growth) == [0.0]
+        @test ends(1.0, 0.003, 1.0, true) && ends(0.0, 0.08, 1.0, true) && !ends(0.0, 0.07, 1.0, true)
+        @test !ends(1.0, 0.3, 0.0, true) && !ends(1.0, 0.3, 1.0, false)
+        # at least half the median number of kept draws, and no fewer than eight, cut to the shortest
+        counts(kept) = ext.online_counted(kept)[1:2]
+        @test counts([10, 10, 10, 10]) == (trues(4), 10)
+        @test counts([0, 3, 20, 20, 25]) == (Bool[0, 0, 1, 1, 1], 20)
+        @test counts([9, 30, 40, 50]) == (Bool[0, 1, 1, 1], 30)
+        @test !any(counts([5, 5, 5])[1])
+    end
 end
 
 @testset "online warm-up" begin
@@ -25,173 +512,40 @@ end
     for (noisy, form) in ((false, [1.0, 1.0, 0.0, 1.0, 0.0]), (true, [0.0, 1.0, 1.0, 0.0, 1.0]))
         t = toy_target(y, s, c, form; noisy)
         J, p, d = length(t.effects), length(t.shared), length(t.names)
-        @testset "maps and gradients (noisy = $noisy)" begin
+        @testset "the frame density and its gradient (noisy = $noisy)" begin
             for _ in 1:5
                 ch = some_chart(rng, J, p)
-                x = randn(rng, d)
-                r = P_ONLINE.model_to_frame(t, ch, x)
-                @test P_ONLINE.frame_to_model(t, ch, r) ≈ x rtol = 1e-12
-                @test P_ONLINE.chart_sits(t, ch, reshape(x, :, 1))
+                r = randn(rng, d)
                 frame(r_) = first(P_ONLINE.frame_density!(zeros(d), t, ch, r_))
-                g = zeros(d)
-                f, x2, lp, gx = P_ONLINE.frame_density!(g, t, ch, r)
-                @test x2 ≈ x rtol = 1e-12
+                g, gm = zeros(d), zeros(d)
+                f, x, lp, gx = P_ONLINE.frame_density!(g, t, ch, r)
                 @test g ≈ numerical_gradient(frame, r) rtol = 1e-6 atol = 1e-6
-                # the chart position's gradient, and the frame gradient's way back to the model's
-                q, gq = P_ONLINE.chart_point(t, ch, x, gx)
-                function chartf(q_)
-                    x_, Pq = P_ONLINE.chart_to_model(t, ch, q_)
-                    t.density(zeros(d), x_) + P_ONLINE.chart_log_volume(t, Pq)
-                end
-                @test gq ≈ numerical_gradient(chartf, q) rtol = 1e-6 atol = 1e-6
-                xb, gxb = P_ONLINE.model_gradient_from_frame(t, ch, r, g)
-                @test xb ≈ x rtol = 1e-12
-                @test gxb ≈ gx rtol = 1e-9 atol = 1e-9
-                # the control vector holds the chart
-                control = P_ONLINE.online_control(t, ch)
+                @test lp == t.density(gm, x) && gx == gm
+                # the volume factor is the map's Jacobian determinant, but for the whitening's constant log det L
+                point(r_) = P_ONLINE.frame_density!(zeros(d), t, ch, r_)[2]
+                jacobian = reduce(hcat, [(point(r .+ e) .- point(r .- e)) ./ 2e-6 for e in eachcol(1e-6 .* Matrix(I, d, d))])
+                @test f - lp ≈ logabsdet(jacobian)[1] - logdet(LowerTriangular(ch.L)) rtol = 1e-6 atol = 1e-6
+                # the control vector holds the chart, or the model's own coordinates
+                control = [1.0; P_ONLINE.chart_vector(ch)]
                 @test length(control) == P_ONLINE.online_control_length(t)
-                fv, gv = P_ONLINE.frame_value_and_gradient(t, control, r)
-                @test fv == f && gv == g
-                own = P_ONLINE.frame_value_and_gradient(t, P_ONLINE.online_control(t, nothing), x)
-                @test own[1] == t.density(zeros(d), x)
-            end
-        end
-
-        @testset "refit arithmetic (noisy = $noisy)" begin
-            N = 200
-            X = randn(rng, N, d)
-            GX = zeros(N, d)
-            for b in 1:N
-                g = zeros(d)
-                t.density(g, X[b, :])
-                GX[b, :] = g
-            end
-            w = rand(rng, N)
-            w[1:20] .= 0
-            E = P_ONLINE.effect_inputs(t, X, GX)
-            S = P_ONLINE.effect_sums(E, w)
-            # the profile is the weighted least squares of glik / r + xc on [1, theta], with weights v r^2
-            for j in 1:J, rho in (-1.0, 0.3)
-                coef, loss = P_ONLINE.effect_profile(rho, S, E, j)
-                r = exp.(-2 .* (rho .+ E.lambda))
-                v = 1 ./ (exp.(-2 .* E.ls[:, j]) .+ r)
-                sw = sqrt.(w .* v .* r .^ 2)
-                target = E.glik[:, j] ./ r .+ E.xc[:, j]
-                direct = (sw .* S.X) \ (sw .* target)
-                @test coef ≈ direct rtol = 1e-8
-                @test loss ≈ sum(abs2, sw .* (target .- S.X * direct)) / sum(w) rtol = 1e-8
-            end
-            d_, beta, rho, loss = P_ONLINE.refit_effects(E, w)
-            @test all(isfinite, loss) && all(isfinite, beta)
-            # each zoom keeps the best point so far, so the chosen rho is no worse than the best of the first grid
-            for j in 1:J
-                lo, hi = extrema(E.ls[w .> 0, j] .- E.lambda[w .> 0])
-                first_grid = (lo - 6) .+ ((hi + 6) - (lo - 6)) .* P_ONLINE.ONLINE_GRID
-                best = minimum(g -> P_ONLINE.effect_profile(g, S, E, j)[2], first_grid)
-                @test loss[j] <= best + 1e-9 * (1 + abs(best))
-            end
-            # Batch-and-Match's full step from N(zbar, C) solves S U S + S = V with U = lambda Gam + lambda / (1 + lambda)
-            # gbar gbar' and V = (1 + lambda) C, lambda = 1e9: so S Gam S = C, Gam the gradients' covariance about their
-            # mean, up to a relative 1e-9 times the size of S gbar
-            z, gz = randn(rng, N, p), randn(rng, N, p)
-            wn = w ./ sum(w)
-            zbar = vec(wn' * z)
-            C = (z .- zbar')' * ((z .- zbar') .* wn)
-            m, Sg = P_ONLINE.bam_full_step(zbar, C, z, gz, w)
-            gbar = vec(wn' * gz)
-            Gam = (gz .- gbar')' * ((gz .- gbar') .* wn)
-            @test Sg * Gam * Sg ≈ C rtol = 1e-6
-            @test m ≈ Sg * gbar .+ zbar rtol = 1e-6
-            new, info = P_ONLINE.refit_chart(t, X, GX, w, P_ONLINE.Chart(t))
-            @test all(isfinite, new) && info.effects_kept == 0 && !info.gaussian_kept
-            # Multi-threading and structured-scale paths in `refit_effects` / `refit_chart`
-            @test_throws ArgumentError P_ONLINE.refit_effects(E, w; tasks = 0)
-            @test_throws ArgumentError P_ONLINE.refit_chart(t, X, GX, w, P_ONLINE.Chart(t); tasks = 0)
-            for nt in (3, 8)
-                dt, bt, rt, lt = P_ONLINE.refit_effects(E, w; tasks = nt)
-                @test rt == rho
-                @test dt ≈ d_ rtol = 1e-12 atol = 1e-12
-                @test bt ≈ beta rtol = 1e-12 atol = 1e-12
-                @test lt ≈ loss rtol = 1e-12 atol = 1e-12
-                ct, it = P_ONLINE.refit_chart(t, X, GX, w, P_ONLINE.Chart(t); tasks = nt)
-                @test ct.rho == new.rho
-                @test ct.d ≈ new.d rtol = 1e-12 atol = 1e-12
-                @test ct.beta ≈ new.beta rtol = 1e-12 atol = 1e-12
-                @test ct.m ≈ new.m rtol = 1e-12 atol = 1e-12
-                @test ct.L ≈ new.L rtol = 1e-12 atol = 1e-12
-                @test it.effects_kept == info.effects_kept && it.gaussian_kept == info.gaussian_kept
-            end
-            # Synthetic structured scales: constant, contiguous groups, stride-interleaved groups, and unique varying + lambda
-            let rng2 = Xoshiro(91), Ns = 50, ps = 4, Js = 16
-                th = randn(rng2, Ns, ps)
-                xc_s = randn(rng2, Ns, Js)
-                gl_s = randn(rng2, Ns, Js)
-                ws = [i <= 6 ? 0.0 : 0.5 + rand(rng2) for i in 1:Ns]
-                g2 = 0.25 .* randn(rng2, Ns, 2) .- 0.3
-                ls_const = zeros(Ns, Js)
-                ls_mix = hcat(zeros(Ns, 6), repeat(g2[:, 1:1], 1, 5), repeat(g2[:, 2:2], 1, 5))
-                ls_inter = reduce(hcat, [g2[:, mod1(j, 2)] for j in 1:Js])
-                ls_uniq = 0.3 .* randn(rng2, Ns, Js) .- 0.2
-                lam_v = 0.15 .* randn(rng2, Ns)
-                for (ls_case, lam_case) in ((ls_const, zeros(Ns)), (ls_mix, zeros(Ns)),
-                                            (ls_inter, zeros(Ns)), (ls_uniq, lam_v))
-                    Es = P_ONLINE.EffectInputs(xc_s, gl_s, ls_case, lam_case, th)
-                    Ss = P_ONLINE.effect_sums(Es, ws)
-                    d1, b1, r1, l1 = P_ONLINE.refit_effects(Es, ws; tasks = 1)
-                    d4, b4, r4, l4 = P_ONLINE.refit_effects(Es, ws; tasks = 4)
-                    @test r4 == r1
-                    @test d4 ≈ d1 rtol = 1e-12 atol = 1e-12
-                    @test b4 ≈ b1 rtol = 1e-12 atol = 1e-12
-                    @test l4 ≈ l1 rtol = 1e-12 atol = 1e-12
-                    for j in 1:Js
-                        lo, hi = extrema(ls_case[ws .> 0, j] .- lam_case[ws .> 0])
-                        lo -= 6.0; hi += 6.0
-                        best = 0.5 * (lo + hi)
-                        for _ in 1:4
-                            grid_j = lo .+ (hi - lo) .* P_ONLINE.ONLINE_GRID
-                            vals = [(lv = P_ONLINE.effect_profile(g, Ss, Es, j)[2]; isfinite(lv) ? lv : Inf) for g in grid_j]
-                            at = argmin(vals)
-                            best = grid_j[at]
-                            lo, hi = grid_j[max(at - 1, 1)], grid_j[min(at + 1, length(grid_j))]
-                        end
-                        coef_ref, loss_ref = P_ONLINE.effect_profile(best, Ss, Es, j)
-                        beta_ref = coef_ref[2:end] ./ Ss.scale
-                        d_ref = coef_ref[1] - dot(beta_ref, Ss.centre)
-                        @test r1[j] == best
-                        @test d1[j] ≈ d_ref rtol = 1e-10 atol = 1e-12
-                        @test b1[j, :] ≈ beta_ref rtol = 1e-10 atol = 1e-12
-                        @test l1[j] ≈ loss_ref rtol = 1e-10 atol = 1e-12
-                    end
-                end
+                @test isequal(P_ONLINE.frame_value_and_gradient(t, control, r), (f, g, x, lp, gx))
+                own = P_ONLINE.frame_value_and_gradient(t, zeros(length(control)), x)
+                @test own[1] == own[4] == lp && own[2] == own[5] == gx && own[3] == x
             end
         end
     end
 
     @testset "step size pieces" begin
-        @test P_ONLINE.numpy_quantile([4.0, 1.0, 3.0, 2.0], 0.75) == 3.25
-        # numpy 2.5's _lerp: NaN between -Inf and -Inf and from -Inf below weight 1/2, -Inf from 1/2 on
-        @test isnan(P_ONLINE.numpy_quantile([-Inf, -Inf, 1.0, 2.0], 0.25))
-        @test isnan(P_ONLINE.numpy_quantile(fill(-Inf, 16), 0.75))
-        @test isnan(P_ONLINE.numpy_quantile([fill(-Inf, 12); 1.0:4.0], 0.75))
-        @test P_ONLINE.numpy_quantile([-Inf, 1.0, 2.0, 3.0], 0.25) == -Inf
-        @test P_ONLINE.numpy_quantile([0.1, 0.2, 0.7], 0.75) === 0.44999999999999996
-        @test P_ONLINE.gain_step(0.0, 0.8) == 0.0
-        @test P_ONLINE.gain_step(log(1e-290), 0.0) == log(1e-290)
-        # a caller's own target acceptance: the gain is around it
-        @test P_ONLINE.gain_step(0.0, 0.95, 0.95) == 0.0 && P_ONLINE.gain_step(0.0, 0.8, 0.95) ≈ 1.5 * (0.8 - 0.95)
-        # A charted segment counts as one report to each chain's own step. Search seeds stay on the old gain.
+        # A charted segment counts as one report to each chain's own step. A chain about to search keeps its seed.
         for target in (0.8, 0.95)
             a = [1.0, 0.998, target, 0.0, 0.875, 1.0, 0.0, 1.0]
             old = log.([0.03, 0.03, 0.3, 0.1, 0.1, 0.03, 1e-290, 1e-290])
-            seed = P_ONLINE.gain_step.(old, a, target)
+            seed = max.(old .+ P_ONLINE.ONLINE_GAIN .* (a .- target), log(1e-290))
             got = P_ONLINE.online_chart_steps(old, seed, (1:8) .== 6, a, target, P_ONLINE.POOLED_STEP_GROWTH,
-                                               P_ONLINE.POOLED_OWN_GAIN, log(1e-290))
+                                              P_ONLINE.POOLED_OWN_GAIN, log(1e-290))
             @test got[1] == got[2] && 1.83 < exp(got[1] - old[1]) < 1.84
             @test got[3] == old[3] && got[4] < old[4] && got[6] == seed[6]
             @test got[7] == old[7] && got[8] - old[8] ≈ got[1] - old[1]
-            pool = P_ONLINE.PooledStep(old[1:5]; target)
-            P_ONLINE.pooled_round!(pool, trues(5), a[1:5], exp.(old[1:5]))
-            @test got[1:5] ≈ -0.5 .* log.(pool.own_step)
         end
         @test P_ONLINE.online_target(0.95) === 0.95 && P_ONLINE.OnlineSettings().target == P_ONLINE.ONLINE_TARGET == 0.8
         for bad in (0.0, 1.0, -0.1, 1.5, NaN)
@@ -199,573 +553,34 @@ end
             @test_throws ArgumentError P_ONLINE.PooledStep(zeros(2); target = bad)
         end
         @test P_ONLINE.PooledStep(zeros(2); target = 0.95).target == 0.95
-        # on a standard normal the heuristic doubles from a small step until one leapfrog step is rejected
-        vg(r) = (-0.5 * sum(abs2, r), -r)
-        r0 = [1.0 -0.5; 0.3 0.2]
-        steps, used = P_ONLINE.first_step_size(vg, r0, ones(2), [0.1 0.2; -0.3 0.4], 1e-3)
-        @test all(0.1 .< steps .< 10) && used > 4
-        held, _ = P_ONLINE.first_step_size(vg, r0, ones(2), [0.1 0.2; -0.3 0.4], 1e-3; todo = [true, false])
-        @test held[2] == 1e-3 && held[1] == steps[1]
-        # the one-step acceptance the search asks for is the target: from 1.0 the first chain accepts step 2.0 with
-        # probability 0.835 (enough for 0.8, not for 0.95) and step 4.0 not at all; the second rejects 2.0 for both
-        @test P_ONLINE.first_step_size(vg, r0, ones(2), [0.1 0.2; -0.3 0.4], 1.0)[1] == [2.0, 1.0]
-        @test P_ONLINE.first_step_size(vg, r0, ones(2), [0.1 0.2; -0.3 0.4], 1.0; target = 0.95)[1] == [1.0, 1.0]
-        da = P_ONLINE.DualAveraging(0.5)
-        for a in (0.9, 0.7, 0.85, 0.8)
-            P_ONLINE.dual_step!(da, a)
-        end
-        @test da.iteration == 4 && isfinite(P_ONLINE.final_step(da))
+        @test P_ONLINE.PooledStep(log.([0.1, 0.2, 0.5])).log_step ≈ sum(log.([0.1, 0.2, 0.5])) / 3
+        @test_throws ArgumentError P_ONLINE.PooledStep([0.0])
+        # A trajectory implies a step size at most four times its own (batched-nuts 0.1.22): full acceptance would
+        # imply an infinite one.
+        implied(a) = P_ONLINE.online_implied(a, 0.5, 0.8, P_ONLINE.POOLED_STEP_GROWTH)
+        @test implied(0.5) ≈ 0.5 / (0.2 * 0.25)
+        @test all(implied(a) ≈ 1 / (4 * 0.5)^2 for a in (1.0, 1 - 1e-12, 0.99)) && implied(0.98) > 1 / (4 * 0.5)^2
+        # A saved run holds its settings as Julia writes a struct, field by field without their names: another list of
+        # fields could not read a save of this checkpoint schema.
+        @test fieldnames(P_ONLINE.OnlineSettings) == (:chains, :segment, :ending, :flat_segments, :flat_tol, :cap, :bulk,
+            :learn, :tolerance, :warm, :final, :draws, :keep, :forget, :levels, :metric_rank, :window, :max_depth,
+            :rounds_per_batch, :ess, :rhat, :look, :capacity, :target, :refit_growth)
+        @test P_ONLINE.window_size(P_ONLINE.OnlineSettings()) == 16_000
+        @test P_ONLINE.window_size(P_ONLINE.OnlineSettings(window = 200)) == 200
     end
 
-    @testset "the pooled step size" begin
-        # every chain reports the target acceptance at step size 0.3: the estimate is 0.3 at once, and it settles in the
-        # second round, when the clock has doubled (3 to 6 reports) and every chain has completed two transitions
-        P = P_ONLINE.PooledStep(log.([0.1, 0.2, 0.5]))
-        @test P.log_step ≈ sum(log.([0.1, 0.2, 0.5])) / 3
-        settled = [P_ONLINE.pooled_round!(P, [true, true, true], fill(0.8, 3), fill(0.3, 3)) for _ in 1:3]
-        @test exp(P.log_step) ≈ 0.3 && abs(P.error) < 1e-12
-        @test settled == [false, true, true]
-        # a chain that has not reported holds the stop back
-        P = P_ONLINE.PooledStep(zeros(3))
-        @test !any(P_ONLINE.pooled_round!(P, [true, true, false], fill(0.8, 3), fill(0.3, 3)) for _ in 1:5)
-        @test P.completed == [5, 5, 0]
-        @test P_ONLINE.pooled_round!(P, [false, false, true], fill(0.8, 3), fill(0.3, 3)) == false
-        @test_throws ArgumentError P_ONLINE.PooledStep([0.0])
-        # batched-nuts 0.1.22's tests of the change (tests/test_pooled_streaming.py at 475c8eb). First, a trajectory
-        # implies a step size at most four times its own: full acceptance would imply an infinite one.
-        @test P_ONLINE.implied_inverse_step(0.5, 0.5, 0.8) ≈ 0.5 / (0.2 * 0.25)
-        @test all(P_ONLINE.implied_inverse_step(a, 0.5, 0.8) ≈ 1 / (4 * 0.5)^2 for a in (1.0, 1 - 1e-12, 0.99))
-        @test P_ONLINE.implied_inverse_step(0.98, 0.5, 0.8) > 1 / (4 * 0.5)^2
-        # An estimate that moved restarts its lagged value, and is compared with itself from that round on (0.1.22,
-        # kept by 0.1.23). Two chains report each round at acceptance 0.2, at the step sizes at which that implies `a`
-        # and `b`. Their spread keeps twice the standard error above the tolerance, so the pool never settles and
-        # `held` is `_pool_stream`'s test alone; their own step sizes stay within the factor four of the anchor, so no
-        # evidence is dropped until the last report.
-        held(P) = P.metric_since > 0 && P.step_since > 0 && P.count >= 2 * P.metric_since &&
-                  P.step_count >= 2 * P.step_since && P.change < log(P.tolerance)
-        report!(P, a, b) = P_ONLINE.pooled_round!(P, [true, true], [0.2, 0.2], [sqrt(4 / a), sqrt(4 / b)])
-        P = P_ONLINE.PooledStep(fill(-0.5 * log(16.0), 2))
-        anchor = P.anchor
-        foreach(_ -> report!(P, 4.0, 6.0), 1:6)
-        @test held(P) && !P.pool_settled
-        report!(P, 200.0, 220.0)
-        @test !held(P) && P.change > log(1.1)
-        @test P.step_since == P.step_count == 14
-        @test P.step_lag == P.log_step
-        for clock in 8:14
-            report!(P, 0.7 * P.inverse_step, 1.3 * P.inverse_step)
-            @test P.change < 1e-12
-            @test held(P) == (clock >= 14)
-        end
-        @test P.anchor == anchor && !P.pool_settled
-        # A median that moves from the anchor by more than the factor four in step size drops all step-size evidence:
-        # only this round's two reports remain, and the anchor moves to the median.
-        report!(P, 1e5, 1.1e5)
-        @test P.step_count == P.step_since == 2 && P.own_reports == [1.0, 1.0]
-        @test P.inverse_step ≈ 1.05e5 && abs(P.anchor - log(P.own_step[1])) < 1e-6
-        # 0.1.23's lane median and evidence-removal cases, mirrored from batched-nuts' tests.
-        values = [3.0, -1.0, 10.0, 0.5, 7.0, 100.0]
-        take = [true, true, true, true, true, false]
-        @test P_ONLINE.pooled_lane_median(values, take) ≈ 3.0 atol = 1e-6
-        take[5] = false
-        @test P_ONLINE.pooled_lane_median(values, take) ≈ 0.5 atol = 1e-6
-        @test P_ONLINE.pooled_lane_median(values, [false, false, false, false, false, true]) == 100.0
-        # Only finite values take part: one infinite own 1 / step^2 made the median
-        # infinite, so that no chain agreed with it and none ever ended its warm-up.
-        @test P_ONLINE.pooled_lane_median([1.0, 2.0, 3.0, Inf], trues(4)) ≈ 2.0 atol = 1e-6
-        @test P_ONLINE.pooled_lane_median([fill(2.6, 8); fill(Inf, 8)], trues(16)) == 2.6
-        @test P_ONLINE.pooled_lane_median([1.0, NaN, 3.0, -Inf, 5.0], trues(5)) ≈ 3.0 atol = 1e-6
-        # 0.1.26 (test_only_a_restart_drops_the_step_size_evidence): a chain that leaves keeps its step-size evidence;
-        # only a restart drops it, all of it.
-        P = P_ONLINE.PooledStep(fill(log(0.5), 4))
-        P.own_reports .= [2.0, 3.0, 1.0, 4.0]
-        P.own_steps .= [4.0, 9.0, 50.0, 8.0]
-        P.step_weight, P.inverse_step, P.step_count = 10.0, 7.1, 40.0
-        Q = deepcopy(P)
-        P_ONLINE.drop_step_evidence!(Q, false)
-        @test all(isequal(getfield(Q, f), getfield(P, f)) for f in fieldnames(P_ONLINE.PooledStep))
-        P_ONLINE.drop_step_evidence!(P, true)
-        @test P.step_weight == P.step_count == 0 && all(iszero, P.own_reports) && all(iszero, P.own_steps)
-        @test P.inverse_step == 7.1
-        # In a round, a chain whose trajectory was rejected outright, so that its own step size leaves the factor-four
-        # range, leaves the step-size evidence as a chain that did not report would: it adds nothing and keeps what it
-        # gave. Four chains whose spread keeps the pool from settling, aimed at 0.95.
-        P = P_ONLINE.PooledStep(fill(log(0.3), 4); target = 0.95)
-        acc = [0.97, 0.985, 0.96, 0.97]
-        foreach(_ -> P_ONLINE.pooled_round!(P, trues(4), acc, fill(0.3, 4)), 1:3)
-        @test !P.pool_settled && P.own_reports ≈ fill(2.0, 4)
-        left, quiet = deepcopy(P), deepcopy(P)
-        P_ONLINE.pooled_round!(left, trues(4), [acc[1:3]; 0.0], fill(0.3, 4))
-        P_ONLINE.pooled_round!(quiet, [true, true, true, false], acc, fill(0.3, 4))
-        middle = sum(sort(log.(left.own_step))[2:3]) / 2
-        @test abs(log(left.own_step[4]) - middle) > 2 * log(P_ONLINE.POOLED_STEP_GROWTH)
-        @test left.own_reports ≈ quiet.own_reports ≈ [2.6, 2.6, 2.6, 1.6] && left.own_steps ≈ quiet.own_steps
-        @test left.step_weight ≈ quiet.step_weight ≈ 9.4 && left.inverse_step ≈ quiet.inverse_step &&
-              left.step_count == quiet.step_count
-        # 0.1.24 (2ee460e): each chain's count for the step size starts again with its evidence, mirrored from
-        # test_each_chains_count_starts_again_with_the_step_size_evidence. `short(c)` is batched-nuts' per-chain
-        # `short`: own_clocks! with chain c alone pooled.
-        n = 3
-        function clocks(P, done, ended, metric_moved, step_moved, restart)
-            Q = deepcopy(P)
-            Q.completed .= done .+ ended
-            short = [P_ONLINE.own_clocks!(deepcopy(Q), done, metric_moved, step_moved, restart, (1:n) .== c) for c in 1:n]
-            P_ONLINE.own_clocks!(Q, done, metric_moved, step_moved, restart, falses(n))
-            Q, short
-        end
-        still_short(P, done) = clocks(P, done, falses(n), false, false, false)[2]     # nothing moved or ended
-        old = P_ONLINE.PooledStep(fill(log(0.5), n))
-        done, ended = [1000, 990, 1010], [true, false, true]
-        # without a restart a chain's count runs from the start of warm-up
-        Q, short = clocks(old, done, ended, false, true, false)
-        @test Q.own_step_since == [1001, 990, 1011] && all(iszero, Q.own_start) && all(short)
-        @test all(still_short(Q, 2 .* Q.own_step_since .- 1)) && !any(still_short(Q, 2 .* Q.own_step_since))
-        # after a restart it runs from the chain's total then: two more transitions here
-        Q, short = clocks(old, done, ended, false, true, true)
-        @test Q.own_start == done && Q.own_step_since == [1001, 990, 1011] && all(short)
-        @test all(still_short(Q, done .+ 1)) && !any(still_short(Q, done .+ 2))
-        R = deepcopy(Q)
-        R.own_step_since .= 900                                         # a count from before the restart does not carry over
-        @test !any(still_short(R, done .+ 2))
-        # the metric's evidence does not start again, so neither does its count
-        later, short = clocks(Q, done .+ 5, falses(n), true, false, false)
-        @test later.own_metric_since == done .+ 5 && later.own_start == done && all(short)
-        @test all(still_short(later, 2 .* (done .+ 5) .- 1)) && !any(still_short(later, 2 .* (done .+ 5)))
-        # First steps 1,000 times too small or 100 times too large must be followed
-        # promptly. The transition is controlled here; batched-nuts' test also runs real NUTS.
-        function initial_step(factor)
-            calls = Ref(0)
-            nuts = function (r, f, g, step, control, key)
-                calls[] += 1
-                @assert calls[] < 800 "step adaptation did not settle"
-                (r, f, g, 0.8^((step / 0.3)^2), 3, false)
-            end
-            chains = [PooledTestChain([0.0], 0.0, [0.0]) for _ in 1:8]
-            counts = Dict("nuts" => 0, "divergent" => 0)
-            P_ONLINE.pooled_step_warmup!(chains, fill(factor * 0.3, 8), () -> nothing, nuts, Xoshiro(1), counts)
-        end
-        near, _ = initial_step(1.0)
-        for factor in (1e-3, 1e2)
-            tuned, P = initial_step(factor)
-            @test maximum(P.completed) < 60
-            @test abs(log(tuned[1] / near[1])) < 0.15 && allequal(tuned)
-        end
-        # Aimed at a mean acceptance of 0.95, the same stand-in settles where it
-        # accepts 0.95: 0.8^((step / 0.3)^2) = 0.95. The default stays at 0.8 (`near`, about 0.3).
-        @test abs(log(near[1] / 0.3)) < 0.15
-        careful_step = 0.3 * sqrt(log(0.95) / log(0.8))
-        for factor in (1.0, 1e-3, 1e2)
-            calls = Ref(0)
-            nuts = function (r, f, g, step, control, key)
-                calls[] += 1
-                @assert calls[] < 800 "step adaptation did not settle"
-                (r, f, g, 0.8^((step / 0.3)^2), 3, false)
-            end
-            chains = [PooledTestChain([0.0], 0.0, [0.0]) for _ in 1:8]
-            tuned, P = P_ONLINE.pooled_step_warmup!(chains, fill(factor * 0.3, 8), () -> nothing, nuts, Xoshiro(1),
-                                                    Dict("nuts" => 0, "divergent" => 0); target = 0.95)
-            @test P.target == 0.95 && allequal(tuned) && abs(log(tuned[1] / careful_step)) < 0.15
-        end
-        # One chain needs small steps for 32 transitions. The other seven finish
-        # together first, are no longer advanced, and their shared estimate stays fixed.
-        nuts = function (r, f, g, step, control, key)
-            @assert r[2] < 100 "the narrow chain did not join"
-            narrow = r[1] == 1 && r[2] < 32
-            best = narrow ? 0.003 : 0.3
-            ([r[1], r[2] + 1], f, g, 0.8^((step / best)^2), r[1] == 1 ? 1 : 7, false)
-        end
-        chains = [PooledTestChain([Float64(c), 0.0], 0.0, [0.0, 0.0]) for c in 1:8]
-        counts = Dict("nuts" => 0, "divergent" => 0)
-        trace = []
-        on_round = o -> push!(trace, (; o.round, warming = copy(o.P.warming), completed = copy(o.P.completed), o.P.log_step))
-        tuned, P = P_ONLINE.pooled_step_warmup!(chains, [0.003; fill(0.3, 7)], () -> nothing, nuts, Xoshiro(1), counts; on_round)
-        first_done = first(o for o in trace if !any(o.warming[2:end]))
-        @test first_done.warming[1] && first_done.round == 14
-        @test P.completed[2:end] == fill(2, 7) && P.completed[1] > 32
-        @test all(o.log_step == first_done.log_step for o in trace if o.round >= first_done.round)
-        @test counts["nuts"] == P.completed[1] + 7 * 14 && allequal(tuned)
-        # The same chains in one stream: the seven sample from round 15 at the
-        # shared step size while the narrow chain warms up on, and the stream stops after the batch in which the median
-        # chain has 20 kept draws. Every chain takes transitions until then, the narrow one too (no assertion on its
-        # count here), and it joins on the way.
-        median8(v) = (o = sort(v); fld(o[4] + o[5], 2))
-        stream_nuts = function (r, f, g, step, control, key)
-            best = r[1] == 1 && r[2] < 32 ? 0.003 : 0.3
-            ([r[1], r[2] + 1], f, g, 0.8^((step / best)^2), r[1] == 1 ? 1 : 7, false)
-        end
-        chains = [PooledTestChain([Float64(c), 0.0], 0.0, [0.0, 0.0]) for c in 1:8]
-        counts = Dict("nuts" => 0, "divergent" => 0)
-        batches = []
-        S = P_ONLINE.pooled_stream!(chains, [0.003; fill(0.3, 7)], () -> nothing, stream_nuts, Xoshiro(1), counts;
-                                    draws = 20, on_batch = b -> push!(batches, (; b.round, kept = length.(b.kept), b.stop)))
-        @test S.stopped === :draws && S.ended_round[2:end] == fill(14, 7) && counts["nuts"] == 0
-        @test S.ended_round[1] > 32 && !isempty(S.kept[1])
-        @test all(k.round - S.ended_round[c] == 7 * i for c in 2:8 for (i, k) in enumerate(S.kept[c]))
-        @test first(batches).round == 21 && first(batches).kept == [0; fill(1, 7)]
-        @test last(batches).stop && last(batches).round == S.rounds && !any(b.stop for b in batches[1:end-1])
-        @test median8(last(batches).kept) >= 20 > median8(batches[end-1].kept)
-        @test all(S.step[2:end] .== exp(S.P.log_step)) && S.P.log_step == P.log_step
-        # the stream takes the target too: its pool aims at it, and so smaller steps settle
-        chains = [PooledTestChain([Float64(c), 0.0], 0.0, [0.0, 0.0]) for c in 1:8]
-        T = P_ONLINE.pooled_stream!(chains, [0.003; fill(0.3, 7)], () -> nothing, stream_nuts, Xoshiro(1),
-                                    Dict("nuts" => 0, "divergent" => 0); draws = 20, target = 0.95)
-        @test T.stopped === :draws && T.P.target == 0.95 && S.P.target == P_ONLINE.ONLINE_TARGET
-        @test all(T.step[2:end] .== exp(T.P.log_step)) && abs(T.P.log_step - log(careful_step)) < 0.15
-        # a check's own end in place of `draws` (how the resumable entries' end on evidence is replayed): the same
-        # stream, ended after the batch the rule accepts
-        chains = [PooledTestChain([Float64(c), 0.0], 0.0, [0.0, 0.0]) for c in 1:8]
-        looked = Int[]
-        R = P_ONLINE.pooled_stream!(chains, [0.003; fill(0.3, 7)], () -> nothing, stream_nuts, Xoshiro(1),
-                                    Dict("nuts" => 0, "divergent" => 0);
-                                    stop_rule = (kept, round) -> (push!(looked, round); median8(length.(kept)) >= 20))
-        @test R.stopped === :rule && R.rounds == S.rounds && looked == [b.round for b in batches] && length.(R.kept) == length.(S.kept)
-        @test_throws ArgumentError P_ONLINE.pooled_stream!(chains, fill(0.3, 8), () -> nothing, stream_nuts, Xoshiro(1),
-                                                           Dict("nuts" => 0, "divergent" => 0); draws = 20,
-                                                           stop_rule = (kept, round) -> true)
-        # where sample_batches ends a batch: 2 chains, a buffer of 8 draws, a look every 64 rounds
-        B = P_ONLINE.StreamBatches(2; buffer = 8, rounds_per_batch = 64)
-        @test !P_ONLINE.stream_round!(B, 3, 0, false)                   # nothing waiting
-        @test P_ONLINE.stream_round!(B, 5, 1, false) && !B.first        # the first draw is yielded in its round
-        @test !P_ONLINE.stream_round!(B, 6, 2, false)                   # 2 waiting, room for 2 more
-        @test P_ONLINE.stream_round!(B, 9, 5, false) && B.records == 0  # 7 waiting: no room for another round
-        @test P_ONLINE.stream_round!(B, 64, 0, false)                   # an empty batch at a multiple of 64
-        @test P_ONLINE.stream_round!(B, 70, 1, true)                    # the warm-up loop hands over
-        @test !P_ONLINE.stream_round!(B, 71, 0, true)                   # ... but without draws there is no batch
-        @test P_ONLINE.next_batch_round(B, 0) == 64 && P_ONLINE.next_batch_round(B, 64) == 128 &&
-              P_ONLINE.next_batch_round(B, 71) == 128
-        # the chains that count
-        @test P_ONLINE.pooled_chains([10, 10, 10, 10]) == (trues(4), 10)
-        @test P_ONLINE.pooled_chains([0, 3, 20, 20, 25]) == (Bool[0, 0, 1, 1, 1], 20)
-        @test P_ONLINE.pooled_chains([5, 5, 5]) == (falses(3), 0)
-        @test P_ONLINE.pooled_chains([9, 30, 40, 50]) == (Bool[0, 1, 1, 1], 30)
-        # Chains stuck at a non-finite log density: learning hands them its floor step
-        # size, 1e-290, so their own 1 / step^2 is infinite, and every trajectory of theirs is rejected. The other
-        # chains pool, end their warm-up and keep draws, and the stream ends on them; the stuck ones keep warming and
-        # keep nothing. `max_rounds` bounds the stream for the check: the infinite median stopped it there.
-        stuck_nuts = (r, f, g, step, control, key) ->
-            r[1] <= 3 ? (r, f, g, 0.0, 1, true) : ([r[1], r[2] + 1], f, g, 0.8^((step / 0.3)^2), 7, false)
-        chains = [PooledTestChain([Float64(c), 0.0], c <= 3 ? -Inf : 0.0, [0.0, 0.0]) for c in 1:8]
-        U = P_ONLINE.pooled_stream!(chains, [fill(1e-290, 3); fill(0.3, 5)], () -> nothing, stuck_nuts, Xoshiro(1),
-                                    Dict("nuts" => 0, "divergent" => 0); draws = 20, max_rounds = 20_000)
-        @test U.stopped === :draws && U.P.pool_settled && U.P.warming == [trues(3); falses(5)]
-        @test all(isempty, U.kept[1:3]) && all(c -> length(U.kept[c]) >= 20, 4:8) && all(iszero, U.ended_round[1:3])
-        @test abs(U.P.log_step - log(0.3)) < 0.15 && all(U.step[4:8] .== exp(U.P.log_step))
-        @test P_ONLINE.pooled_chains(length.(U.kept))[1] == [falses(3); trues(5)]
-        # A chain on its way in: its log density is 100 below the others' until its 40th trajectory
-        # ends. With a bulk band of 5 it warms on until then and keeps no draw from out there. With batched-nuts' rule
-        # (no band) its warm-up ends with the others' and its first kept draws are from out there.
-        coming_nuts = (r, f, g, step, control, key) ->
-            ([r[1], r[2] + 1], r[1] == 1 && r[2] + 1 < 40 ? -100.0 : 0.0, g, 0.8^((step / 0.3)^2), 7, false)
-        coming(band) = P_ONLINE.pooled_stream!([PooledTestChain([Float64(c), 0.0], c == 1 ? -100.0 : 0.0, [0.0, 0.0])
-                                                for c in 1:8], fill(0.3, 8), () -> nothing, coming_nuts, Xoshiro(1),
-                                               Dict("nuts" => 0, "divergent" => 0); draws = 60, bulk_band = band)
-        V, Vb = coming(5.0), coming(Inf)
-        @test V.stopped === Vb.stopped === :draws && V.ended_round[2:end] == Vb.ended_round[2:end]
-        @test allequal(Vb.ended_round) && Vb.ended_round[1] < 7 * 39 && first(Vb.kept[1]).f == -100.0
-        @test V.ended_round[1] == 7 * 40 && !isempty(V.kept[1]) && all(k -> k.f == 0.0, V.kept[1])
-        # Chains that start far out settle on the step size of chains that start in place. In this stand-in a chain's
-        # trajectories are accepted in full while it is far out (`r[1] > 1`), each one brings it four times closer, and
-        # then acceptance falls with the step size; a trajectory has about 3 / step leapfrog steps.
-        function far_and_near(far)
-            nuts = (r, f, g, step, control, key) ->
-                (r ./ 4, f, g, r[1] > 1 ? 1.0 : 0.8^((step / 0.3)^2), clamp(round(Int, 3 / step), 1, 63), false)
-            chains = [PooledTestChain([far ? 8.0 * c / 16 : 0.0], 0.0, [0.0]) for c in 1:16]
-            counts = Dict("nuts" => 0, "divergent" => 0)
-            P_ONLINE.pooled_step_warmup!(chains, fill(50^-0.25, 16), () -> nothing, nuts, Xoshiro(1), counts)
-        end
-        (far, Pfar), (near, Pnear) = far_and_near(true), far_and_near(false)
-        @test maximum(Pfar.completed) < 200 && allequal(far)
-        @test abs(log(far[1] / near[1])) < 0.15
-    end
     @testset "the pieces as ReactiveKernelMethods methods" begin
         if Base.find_package("ReactiveKernelMethods") === nothing
             @test_skip "ReactiveKernelMethods is not in this environment"
         else
             @eval using ReactiveKernelMethods
-            @testset "pool clocks and strict log-step limits" begin
-                ext = Base.get_extension(P_ONLINE, :PreWarmupHMCReactiveKernelMethodsExt)
-                limit = log(1.1)
-                checks = ext.online_pool_checks
-                @test checks(0, 0, 0, 0, NaN, 1, NaN, limit) == (false, false, false, false, false)
-                @test checks(6, 3, 5, 3, limit, 2, limit / 2, limit) == (true, false, false, true, false)
-                @test all(checks(6, 3, 6, 3, prevfloat(limit), 2, prevfloat(limit / 2), limit))
-                # Restarting the step estimate leaves the metric clock alone.
-                @test ext.online_chain_lag(9, 4, 8, 6) == (false, true)
-                @test ext.online_chain_lag(10, 4, 8, 6) == (false, false)
-                @test ext.online_chain_lag(10, 6, 8, 6) == (true, false)
-            end
-            @testset "kept divergence reports" begin
-                ext = Base.get_extension(P_ONLINE, :PreWarmupHMCReactiveKernelMethodsExt)
-                # Two chains contribute three divergences. The last slot is padding left by a previous batch.
-                counts = [2, 0, 1]
-                updated, added = ext.online_add_kept_div(counts, [2, 1, 2, 3, 0], [true, false, true, true, true], 4)
-                @test counts == [2, 0, 1] && updated == [2, 2, 2] && added == 3
-            end
-            rel(a, b) = maximum(abs.(a .- b) ./ max.(abs.(b), 1.0))
-            for (noisy, form) in ((false, [1.0, 1.0, 0.0, 1.0, 0.0]), (true, [0.0, 1.0, 1.0, 0.0, 1.0]))
-                t = toy_target(y, s, c, form; noisy)
-                J, p, d = length(t.effects), length(t.shared), length(t.names)
-                m = Base.invokelatest(P_ONLINE.online_methods, t; rows = 50)
-                # the frame method takes the plain Julia's steps at points of random charts
-                for _ in 1:5
-                    ch = some_chart(rng, J, p)
-                    r = randn(rng, d)
-                    got = Base.invokelatest(P_ONLINE.online_frame, m, ch, r)
-                    g = zeros(d)
-                    f, x, lp, gx = P_ONLINE.frame_density!(g, t, ch, r)
-                    @test rel(got.f, f) < 1e-12 && rel(got.g, g) < 1e-10 && rel(got.x, x) < 1e-12 && rel(got.gx, gx) < 1e-10
-                end
-                # the refit method on a window of 50 rows of which some carry no weight, from a chart whose numbers an
-                # unfit part would keep
-                X = randn(rng, 50, d)
-                GX = zeros(50, d)
-                for b in 1:50
-                    gb = zeros(d)
-                    t.density(gb, X[b, :])
-                    GX[b, :] = gb
-                end
-                w = rand(rng, 50)
-                w[[3, 17, 18, 40]] .= 0
-                old = some_chart(rng, J, p)
-                new, info = Base.invokelatest(P_ONLINE.online_refit, m, X, GX, w, old)
-                plain, pinfo = P_ONLINE.refit_chart(t, X, GX, w, old)
-                @test rel(new.d, plain.d) < 1e-10 && rel(new.beta, plain.beta) < 1e-10 && new.rho == plain.rho
-                @test rel(new.m, plain.m) < 1e-10 && rel(new.L, plain.L) < 1e-10
-                @test rel(info.effect_loss, pinfo.effect_loss) < 1e-10 && rel(info.pop_loss, pinfo.pop_loss) < 1e-10
-                @test info.effects_kept == pinfo.effects_kept && info.gaussian_kept == pinfo.gaussian_kept
-            end
-            # Before the first chart the chains run with a diagonal metric: per coordinate
-            # Batch-and-Match's variance v = sqrt(var(x) / var(g)) and centre mean(x) + v mean(g). On a diagonal Gaussian's exact
-            # gradients these are its own variances and mean, from any rows; a row without weight is not read.
-            EXT_D = Base.get_extension(P_ONLINE, :PreWarmupHMCReactiveKernelMethodsExt)
-            mu_d, v_d = [1.0, -2.0, 0.5], [0.25, 4.0, 1.0]
-            Xd = mu_d' .+ sqrt.(v_d)' .* randn(rng, 9, 3)
-            Gd = -(Xd .- mu_d') ./ v_d'
-            wd = [0.0; 0.5 .+ rand(rng, 8)]
-            Xd[1, :] .= NaN
-            fit_d = EXT_D.online_diagonal_fit(Xd, Gd, wd)
-            @test fit_d[1] ≈ mu_d && fit_d[2] ≈ v_d
-            # a coordinate that does not move keeps the unit metric and its mean; rows without weight give the unit
-            # metric at 0
-            Xc = copy(Xd)
-            Xc[2:end, 2] .= 3.0
-            fit_c = EXT_D.online_diagonal_fit(Xc, Gd, wd)
-            @test fit_c[2][2] == 1.0 && fit_c[1][2] ≈ 3.0 && fit_c[2][[1, 3]] ≈ v_d[[1, 3]]
-            @test EXT_D.online_diagonal_fit(Xd, Gd, zeros(9)) == (zeros(3), ones(3))
-            # the start's rows: the chains whose log density, position and gradient are finite
-            initial = EXT_D.online_start_metric([1.0 2.0 3.0 4.0; 1.0 NaN 3.0 4.0], [0.0, 0.0, -Inf, 0.0],
-                                                [1.0 2.0 3.0 Inf; 1.0 2.0 3.0 4.0], 1, true)
-            @test initial == (ones(2), ones(2), zeros(2, 1), ones(1), 1)
-            # Unequal weights can round a constant's weighted mean away from its value.
-            flat_x = [3.0 1.0; 3.0 2.0]
-            flat_fit = EXT_D.online_diagonal_fit(flat_x, reverse(flat_x; dims = 2), [0.1, 0.2])
-            @test flat_fit[1] ≈ [3.0, 5/3] && flat_fit[2] == ones(2)
-            @test maximum(EXT_D.online_diagonal_loss(Xd, Gd, wd .> 0, mu_d, v_d, [1, 2], [3])) < 1e-25
-            # how much of the shared values' slopes the rows support: 1 from twice every regressor (the fewest rows
-            # under the old rule), 0 at twice the others (the fewest now), linear between; the ridge on the slopes 1/support - 1
-            sup(n, p, fixed) = EXT_D.online_support(ones(n), p, fixed)
-            @test sup(16, 4, 4.0) == 1.0 && sup(40, 4, 4.0) == 1.0 && sup(8, 4, 4.0) == 0.0 && sup(12, 4, 4.0) == 0.5 &&
-                  sup(5, 0, 4.0) == 1.0
-            @test EXT_D.online_support([1.0, 1.0, 0.0, 0.0], 1, 0.0) == 1.0     # rows of weight 0 are not counted
-            # the window's recency weights do not lower it: at the former fewest rows nothing is shrunk, as in 0.1.18
-            @test EXT_D.online_support(collect(range(0.1, 1.0; length = 16)), 4, 4.0) == 1.0
-            @test EXT_D.online_ridge(1.0) == 0.0 && EXT_D.online_ridge(0.5) == 1.0 && EXT_D.online_ridge(0.0) == 1e12
-            # the segment's bookkeeping and the dual averaging
-            d, C, N = 7, 6, 30
-            steps = Base.invokelatest(P_ONLINE.online_step_methods, d, C, N)
-            settings = P_ONLINE.OnlineSettings()
-            lp_now = [-10.0, -3.0, -200.0, -1.0, -5.0, -2.0]
-            acceptance, log_step = rand(rng, C), randn(rng, C)
-            W = P_ONLINE.OnlineWindow(d, N)
-            for i in 1:N
-                push!(W, randn(rng, d), randn(rng, d), Float64(i), -150 * rand(rng))
-            end
-            got = Base.invokelatest(P_ONLINE.online_segment, steps, lp_now, acceptance, log_step, W.S, W.LP, 40)
-            edge = P_ONLINE.arrival_edge(lp_now, d)
-            @test got.edge == edge && got.arrived == (lp_now .>= edge)
-            @test (got.inside, got.most) == P_ONLINE.in_bulk(lp_now, d, settings.bulk)
-            @test settings.learn === :bulk && P_ONLINE.learning_edge(lp_now, d, settings) ==
-                  P_ONLINE.numpy_quantile(lp_now, 0.75) - settings.bulk * sqrt(d / 2)
-            @test got.w == P_ONLINE.online_weights(W, 40, P_ONLINE.learning_edge(lp_now, d, settings), settings)
-            @test got.log_step == P_ONLINE.gain_step.(log_step, acceptance)
-            # learning from every chain that has arrived, the earlier rule (`learn = :band`)
-            band_settings = P_ONLINE.OnlineSettings(learn = :band)
-            band_steps = Base.invokelatest(P_ONLINE.online_step_methods, d, C, N; settings = band_settings)
-            band_got = Base.invokelatest(P_ONLINE.online_segment, band_steps, lp_now, acceptance, log_step, W.S, W.LP, 40)
-            @test P_ONLINE.learning_edge(lp_now, d, band_settings) == edge
-            @test band_got.w == P_ONLINE.online_weights(W, 40, edge, band_settings) && band_got.w != got.w
-            @test_throws ArgumentError P_ONLINE.learning_edge(lp_now, d, P_ONLINE.OnlineSettings(learn = :all))
-            states = [P_ONLINE.DualAveraging(exp(l)) for l in log_step]
-            center, error_sum, log_average, iteration = [s_.center for s_ in states], zeros(C), [s_.log_average for s_ in states], 0
-            for _ in 1:4
-                a = rand(rng, C)
-                plain = [P_ONLINE.dual_step!(states[k], a[k]) for k in 1:C]
-                out = Base.invokelatest(P_ONLINE.online_dual, steps, center, iteration, error_sum, log_average, a)
-                @test rel(out.step, plain) < 1e-14
-                iteration, error_sum, log_average = out.iteration, out.error_sum, out.log_average
-            end
-            @test rel(exp.(log_average), P_ONLINE.final_step.(states)) < 1e-14
-            # with the settings' own target the methods aim where the plain pieces do
-            aimed = Base.invokelatest(P_ONLINE.online_step_methods, d, C, N;
-                                      settings = P_ONLINE.OnlineSettings(target = 0.95))
-            got = Base.invokelatest(P_ONLINE.online_segment, aimed, lp_now, acceptance, log_step, W.S, W.LP, 40)
-            @test got.log_step == P_ONLINE.gain_step.(log_step, acceptance, 0.95) != P_ONLINE.gain_step.(log_step, acceptance)
-            states = [P_ONLINE.DualAveraging(exp(l)) for l in log_step]
-            center, error_sum, log_average, iteration = [s_.center for s_ in states], zeros(C), [s_.log_average for s_ in states], 0
-            for _ in 1:4
-                a = rand(rng, C)
-                plain = [P_ONLINE.dual_step!(states[k], a[k]; target = 0.95) for k in 1:C]
-                out = Base.invokelatest(P_ONLINE.online_dual, aimed, center, iteration, error_sum, log_average, a)
-                @test rel(out.step, plain) < 1e-14
-                iteration, error_sum, log_average = out.iteration, out.error_sum, out.log_average
-            end
-            @test_throws ArgumentError P_ONLINE.online_step_methods(d, C, N; settings = P_ONLINE.OnlineSettings(target = 1.0),
-                                                                    prepare = false)
-            # the bulk (within 10 sqrt(d / 2) of the upper quartile): five of six chains, two of six, none
-            @test P_ONLINE.in_bulk(lp_now, d) == (lp_now .!= -200.0, true)
-            @test P_ONLINE.in_bulk([-1.0, -2.0, -100.0, -200.0, -300.0, -400.0], d) == ([true, true, false, false, false, false], false)
-            @test P_ONLINE.in_bulk(fill(-Inf, C), d) == (falses(C), false)
-            @test P_ONLINE.bulk_rows([true, false, true, true, true, false], [true, false, true], 2) == [true, false, false, false, true, false]
-            # the rows learned from once learning ends on its evidence
-            for (lp_try, since) in ((lp_now, nothing), (lp_now, 15), (fill(-3.0, C), nothing), (fill(-3.0, C), 15),
-                                    ([-1.0, -2.0, -100.0, -200.0, -300.0, -400.0], 15), (fill(-Inf, C), nothing))
-                got = Base.invokelatest(P_ONLINE.online_segment, steps, lp_try, acceptance, log_step, W.S, W.LP, 40;
-                                        in_since = since, evidence = true)
-                E = P_ONLINE.OnlineEnd()
-                E.in_since, E.most = since, since !== nothing
-                edge = P_ONLINE.arrival_edge(lp_try, d)
-                inside, most = P_ONLINE.in_bulk(lp_try, d, settings.bulk)
-                from = P_ONLINE.learn_from(E, 40, most)
-                w = P_ONLINE.online_weights(W, 40, P_ONLINE.learning_edge(lp_try, d, settings), settings)
-                w[W.S .< from] .= 0.0
-                @test isequal(got.edge, edge) && got.arrived == (lp_try .>= edge)
-                @test got.inside == inside && got.most == most && got.learn_from == from && got.w == w
-            end
-            # the evidence that ends learning, on random segments in which chains fall back and charts go untaken
-            few = 0                                                        # segments a minority's evidence counted
-            for trial in 1:20
-                E = P_ONLINE.OnlineEnd()
-                majority = P_ONLINE.OnlineEnd()                            # the same without evidence from a minority
-                for k in 1:60
-                    n_in = k <= 3 ? 1 : trial > 10 && k < 30 ? rand(rng, (2, 2, 2, 2, 2, 2, 2, 3)) : rand(rng) > 0.05 ? rand(rng, 4:6) : 3
-                    most = 2n_in > C
-                    loss = rand(rng) < 0.2 ? nothing : rand(rng) < 0.02 ? NaN : exp(-k / 10) + 0.1 * rand(rng)
-                    if rand(rng) < 0.05                                    # the chains moved: as `online_warmup` does
-                        scored = loss !== nothing && isfinite(loss)
-                        for e in (E, majority)
-                            empty!(e.recent)
-                            e.last_move, e.mark, e.since = 5k, scored ? loss : nothing, scored ? 5k : nothing
-                        end
-                    end
-                    from, from_majority = P_ONLINE.learn_from(E, 5k, most), P_ONLINE.learn_from(majority, 5k, most)
-                    out = Base.invokelatest(P_ONLINE.online_ending, steps, E, 5k, most, n_in, loss)
-                    P_ONLINE.online_end(E, 5k, most, n_in, loss)
-                    P_ONLINE.online_end(majority, 5k, most, most ? n_in : 0, loss)
-                    # with a majority in the bulk, what a minority gathered before leaves no trace
-                    @test from == from_majority
-                    if most
-                        @test (E.in_since, E.recent, E.mark, E.since, E.learned) ==
-                              (majority.in_since, majority.recent, majority.mark, majority.since, majority.learned)
-                    end
-                    few += !most && E.in_since !== nothing
-                    @test majority.in_since === nothing || most
-                    @test out.held_since == E.held_since
-                    @test out.in_since == E.in_since && out.losses == length(E.recent) && out.since == E.since
-                    @test out.learned == E.learned && isequal(out.mark, E.mark)
-                    length(E.recent) >= 8 && @test isequal(out.ring, E.recent[end-7:end])
-                end
-            end
-            @test few > 0
-            # two of four chains in the bulk from transition 100 on, the others never: after as long again the evidence
-            # counts, a flat loss ends it 16 losses later, and the wait for the other two 4 times the time to its mark. One
-            # chain alone never starts it, and a third chain's arrival starts it afresh.
-            let E = P_ONLINE.OnlineEnd(), one = P_ONLINE.OnlineEnd(), ended = Int[], waited = Int[]
-                for k in 1:100
-                    n_in = k < 20 ? 1 : 2
-                    out = Base.invokelatest(P_ONLINE.online_ending, steps, E, 5k, false, n_in, 1.0)
-                    P_ONLINE.online_end(E, 5k, false, n_in, 1.0)
-                    P_ONLINE.online_end(one, 5k, false, 1, 1.0)
-                    @test out.learned == E.learned && out.in_since == E.in_since && out.held_since == E.held_since
-                    @test E.in_since == (k < 40 ? nothing : 200) && one.in_since === nothing && !one.learned
-                    E.learned && push!(ended, k)
-                    E.learned && P_ONLINE.outwaited(E, 5k) && push!(waited, k)
-                end
-                @test first(ended) == 55 && first(waited) == 68
-                P_ONLINE.online_end(E, 505, true, 3, 1.0)
-                @test E.in_since == 505 && E.recent == [1.0] && E.since === nothing && !E.learned
-            end
-            # a late move of the chains: learning ends 16 losses later, not only once the whole run's length has doubled
-            let E = P_ONLINE.OnlineEnd(), ended = Int[]
-                for k in 1:140
-                    k == 100 && (empty!(E.recent); E.last_move = E.since = 500; E.mark = 1.0)
-                    out = Base.invokelatest(P_ONLINE.online_ending, steps, E, 5k, true, C, k < 100 ? 0.8^k : 1.0)
-                    P_ONLINE.online_end(E, 5k, true, C, k < 100 ? 0.8^k : 1.0)
-                    @test out.learned == E.learned
-                    E.learned && push!(ended, k)
-                end
-                @test first(ended) == 115
-            end
-            # one round of the step size without a budget
-            for trial in 1:10
-                P = P_ONLINE.PooledStep(randn(rng, C))
-                for k in 1:40
-                    ended = rand(rng, C) .< 0.4
-                    acc, st = min.(1.2 .* rand(rng, C), 1.0), exp.(randn(rng, C))      # some accepted in full
-                    arrived = rand(rng, C) .< 0.8                                    # some not yet in the bulk
-                    out = Base.invokelatest(P_ONLINE.online_pooled, steps, P, ended, acc, st; arrived)
-                    settled = P_ONLINE.pooled_round!(P, ended, acc, st; arrived)
-                    Q = out.P
-                    @test out.settled == settled && Q.completed == P.completed && Q.own_metric_since == P.own_metric_since &&
-                          Q.own_step_since == P.own_step_since && Q.own_start == P.own_start
-                    @test Q.pool_settled == P.pool_settled && Q.warming == P.warming
-                    @test Q.anchor ≈ P.anchor && Q.own_step ≈ P.own_step
-                    @test Q.count == P.count && Q.metric_since == P.metric_since && Q.step_count == P.step_count &&
-                          Q.step_since == P.step_since
-                    @test rel([Q.step_weight, Q.inverse_step, Q.log_step, Q.step_lag, Q.change], [P.step_weight, P.inverse_step,
-                              P.log_step, P.step_lag, P.change]) < 1e-13
-                    @test rel(Q.own_reports, P.own_reports) < 1e-13 && rel(Q.own_steps, P.own_steps) < 1e-13
-                    @test isnan(Q.error) == isnan(P.error) && (isnan(P.error) || abs(Q.error - P.error) < 1e-13 * (1 + P.error))
-                end
-            end
-            # two chains stuck at a non-finite log density: at learning's floor step
-            # size their own 1 / step^2 is infinite and their trajectories are rejected. The method, as the plain Julia,
-            # leaves them out of the median: the other four settle on their step size, and the two warm on.
-            P = P_ONLINE.PooledStep([fill(log(1e-290), 2); fill(log(0.3), C - 2)])
-            @test all(isinf, P.own_step[1:2])
-            ended, acc, st = trues(C), [0.0; 0.0; fill(0.8, C - 2)], [0.0; 0.0; fill(0.3, C - 2)]
-            for k in 1:6
-                out = Base.invokelatest(P_ONLINE.online_pooled, steps, P, ended, acc, st)
-                settled = P_ONLINE.pooled_round!(P, ended, acc, st)
-                Q = out.P
-                @test out.settled == settled && Q.pool_settled == P.pool_settled && Q.warming == P.warming
-                @test Q.own_step[1:2] == P.own_step[1:2] == [Inf, Inf] && Q.own_step[3:end] ≈ P.own_step[3:end]
-                @test Q.anchor ≈ P.anchor && Q.step_count == P.step_count && Q.step_since == P.step_since &&
-                      Q.completed == P.completed
-                @test rel([Q.inverse_step, Q.log_step], [P.inverse_step, P.log_step]) < 1e-13
-            end
-            @test P.pool_settled && P.warming == [true; true; falses(C - 2)] && exp(P.log_step) ≈ 0.3
-            # one chain outside the chart the others sample in (`member` false): the method, as the plain Julia, adapts its
-            # own step size, gives the pool nothing and does not end its warm-up, though its own step size would let a
-            # member end
-            member = [trues(C - 1); false]
-            acc, st = [fill(0.8, C - 1); 0.1], [fill(0.3, C - 1); 3.0]
-            P = P_ONLINE.PooledStep(log.(st); member)
-            for k in 1:6
-                out = Base.invokelatest(P_ONLINE.online_pooled, steps, P, trues(C), acc, st; member)
-                settled = P_ONLINE.pooled_round!(P, trues(C), acc, st; member)
-                Q = out.P
-                @test out.settled == settled && Q.pool_settled == P.pool_settled && Q.warming == P.warming
-                @test Q.own_step ≈ P.own_step && Q.anchor ≈ P.anchor && Q.step_count == P.step_count &&
-                      Q.completed == P.completed
-                @test rel([Q.inverse_step, Q.log_step], [P.inverse_step, P.log_step]) < 1e-13
-            end
-            @test P.pool_settled && P.warming == [falses(C - 1); true] && exp(P.log_step) ≈ 0.3
+            Base.invokelatest(online_method_tests, rng)
         end
     end
 
     # The pieces are meant to reach C (through ReactiveKernels' portable C++): a slice or a call it cannot translate,
     # added to a method, would stop that. bench/online_cpp_check.jl emits the methods, compiles them and calls them
-    # beside the same closed method run natively and beside the plain Julia, on a small model written as graphs.
+    # beside the same closed method run natively (the frame beside the plain Julia too), on a small model written as graphs.
     @testset "the pieces emitted as portable C++" begin
         compiler = something(Sys.which("clang++-21"), Sys.which("c++"), Some(nothing))
         if Base.find_package("ReactiveKernelMethods") === nothing || compiler === nothing
@@ -773,7 +588,7 @@ end
         else
             include(joinpath(@__DIR__, "..", "bench", "online_cpp_check.jl"))
             checked = Base.invokelatest(online_cpp_check)
-            @test sort(collect(keys(checked))) == ["chart_steps", "dual", "ending", "frame", "pooled", "refit", "segment"]
+            @test sort(collect(keys(checked))) == ["chart_steps", "ending", "frame", "frame_typed", "pooled", "refit", "segment"]
             for (name, r) in checked
                 @test all(<(1e-13), values(r.worst))
                 @test all(<(1e-13), values(r.beside_plain))
@@ -790,9 +605,8 @@ end
             t_stuck = toy_target(y, s, c, [1.0, 1.0, 1.0, 1.0, 1.0]; stuck_above = 20.0)    # see "One chain starts" below
 
             # A coupled target: its NUTS segment and entries default to the
-            # few-directions chart, 8 directions at most the 5 effects. online_warmup learns only the per-effect chart,
-            # so a transition of another family refuses that chart's control, and the entries refuse a transition of
-            # another family than theirs.
+            # few-directions chart, 8 directions at most the 5 effects. A transition of one family refuses another's
+            # control, and the entries refuse a transition of another family than theirs.
             tc = Target(t.names, t.effects, t.form, t.density, t.prior, t.pullback; coupled = trues(length(t.effects)))
             @test_throws ArgumentError Target(t.names, t.effects, t.form, t.density, t.prior, t.pullback; coupled = [true])
             EXT_N = Base.get_extension(P_ONLINE, :PreWarmupHMCReactiveKernelMethodsExt)
@@ -803,92 +617,16 @@ end
             rc = randn(Xoshiro(3), length(tc.names))
             gc = zeros(length(rc))
             fc = tc.density(gc, rc)
-            @test_throws ArgumentError nuts_c(rc, fc, gc, 0.1, P_ONLINE.online_control(tc, nothing), (1, 1))
+            @test_throws DimensionMismatch Base.invokelatest(EXT_N.segment_run, nuts_c, rc, fc, gc, 0.1,
+                                                             zeros(P_ONLINE.online_control_length(tc)), 1, 1, 1)
             nuts_e = Base.invokelatest(P_ONLINE.segment_online_nuts, tc; family = P_ONLINE.EffectChartFamily())
             @test_throws ArgumentError Base.invokelatest(P_ONLINE.online_entries, tc; chains = 4, nuts = nuts_e,
                                                          settings = P_ONLINE.OnlineSettings(chains = 4), prepare = false)
 
-            nuts = Base.invokelatest(P_ONLINE.reactive_online_nuts, t)
-            settings = P_ONLINE.OnlineSettings(; chains = 4, segment = 5, ending = :count, warm = 120, final = 20, draws = 40)
-            seen = Ref(0)
             x0 = randn(Xoshiro(1), length(t.names), 4)
-            @test_throws ArgumentError Base.invokelatest(P_ONLINE.online_warmup, t, x0, nuts, Xoshiro(2);
-                                                         settings, initial_diagonal = true)
-            run = Base.invokelatest(P_ONLINE.online_warmup, t, x0, nuts, Xoshiro(2); settings, on_segment = s -> (seen[] += 1))
-            @test run.chart !== nothing
-            @test seen[] > 0
-            @test size(run.draws) == (length(t.names), 40, 4) && all(isfinite, run.draws)
-            @test all(isfinite, run.step_size) && all(>(0), run.step_size)
-            @test count(r -> get(r, "chart_taken", false), run.trace) > 0
-            @test last(run.trace)["transition"] == 120 && last(run.trace)["ended"] == "count"
-            # no count: learning ends on its evidence (or at the cap, reported as such)
-            settings = P_ONLINE.OnlineSettings(; chains = 4, segment = 5, cap = 2000, final = 20, draws = 40)
-            @test_throws ArgumentError Base.invokelatest(P_ONLINE.online_warmup, t, x0, nuts, Xoshiro(2);
-                                                         settings, initial_diagonal = true)
-            @test_throws ArgumentError Base.invokelatest(P_ONLINE.online_warmup, t, x0, nuts,
-                                                         P_ONLINE.OnlineSeeds(collect(1:4)); settings, initial_diagonal = true)
-            used = Dict{Int,Vector{Float64}}()                             # per refit: the transitions of the draws used
-            run = Base.invokelatest(P_ONLINE.online_warmup, t, x0, nuts, Xoshiro(2); settings,
-                                    on_segment = s -> (used[s.transitions] = s.window.S[s.weights .> 0]))
-            learning = filter(r -> haskey(r, "acceptance"), run.trace)
-            ended = last(run.trace)
-            @test ended["ended"] in ("evidence", "cap") && ended["learned_at"] == last(learning)["transition"]
-            @test ended["ended"] == "cap" || (last(learning)["learned"] && count(r -> r["learned"], learning) == 1)
-            # then one stream, at the cap too: the chains that count share the step size and are cut to the same length
-            @test ended["phase"] == "sampler" && ended["transition"] == ended["learned_at"] + ended["sampler_transitions_max"]
-            @test allequal(run.step_size) && ended["sampler_transitions_min"] >= 2
-            keep, n = P_ONLINE.pooled_chains(run.kept)
-            @test run.counted == findall(keep) && n == ended["draws_used"] >= 8
-            @test size(run.draws) == (length(t.names), n, length(run.counted)) && all(isfinite, run.draws)
-            @test fld(sort(run.kept)[2] + sort(run.kept)[3], 2) >= 40      # the median of four, as int(np.median)
-            @test all(diff(run.round; dims = 1) .> 0) && all(run.round .> ended["pool_round"] - 1)
-            # once more than half of the chains are in the bulk, no draw from before that is learned from
-            masked = [r for r in learning if r["most_in_since"] !== nothing && haskey(used, r["transition"])]
-            @test !isempty(masked)
-            @test all(r -> all(>=(r["most_in_since"]), used[r["transition"]]), masked)
-            # A segment can score a candidate only if it stayed out of that candidate's fit.
-            @test all(t -> all(<(t), used[t]), keys(used))
-            @test all(r -> !r["learned"] || haskey(r, "new_effect_loss_max"), learning)
-            # The chart is refitted once the transitions have grown by `refit_growth` since its last refit, so that
-            # all refits together cost a fixed multiple of the last and learning's own work is linear in its length
-            # (refitting after every segment makes it quadratic). Between refits the incumbent
-            # is scored. `refit_growth = 0` refits after every segment, the former rule.
-            refits(growth) = (at = Int[];
-                              Base.invokelatest(P_ONLINE.online_warmup, t, x0, nuts, Xoshiro(2);
-                                                settings = P_ONLINE.OnlineSettings(; chains = 4, segment = 5, cap = 600,
-                                                                                   final = 20, draws = 40, flat_tol = -1.0,
-                                                                                   refit_growth = growth),
-                                                on_segment = s -> push!(at, s.transitions));
-                              at)
-            spaced, every = refits(0.1), refits(0.0)
-            @test length(spaced) >= 3 && all(k -> spaced[k+1] >= 1.1 * spaced[k], 1:length(spaced)-1)
-            @test any(k -> every[k] >= 60 && every[k+1] - every[k] == 5, 1:length(every)-1)
-            @test length(spaced) < length(every)
-            # post-sampling chart refresh and carried-chart refit (plain Julia + resumable entries)
-            @test run.next_chart !== nothing && all(isfinite, run.next_chart)
-            @test size(run.final_x) == (length(t.names), 4) && all(isfinite, run.final_x)
-            @test P_ONLINE.chart_sits(t, run.next_chart, run.final_x)
-            run_carried = Base.invokelatest(P_ONLINE.online_warmup, t, run.final_x, nuts, Xoshiro(3); settings,
-                                            chart = run.next_chart, log_step = log(run.step_size[1]))
-            @test length(run_carried.trace) == 1 && last(run_carried.trace)["ended"] == "carried"
-            @test last(run_carried.trace)["learned_at"] == 0 && run_carried.counts["first_step"] == 0
-            @test run_carried.next_chart !== nothing && P_ONLINE.chart_sits(t, run_carried.next_chart, run_carried.final_x)
-            @test size(run_carried.draws, 2) >= 8 && all(isfinite, run_carried.draws)
-            # missing/NaN log_step triggers first-step search in the carried frame without re-learning
-            run_search = Base.invokelatest(P_ONLINE.online_warmup, t, run.final_x, nuts, Xoshiro(4); settings,
-                                           chart = run.next_chart, log_step = nothing)
-            @test length(run_search.trace) == 1 && last(run_search.trace)["ended"] == "carried"
-            @test run_search.counts["first_step"] > 0
-            # invalid carried chart falls back cleanly to cold learning
-            bad_L = copy(run.next_chart.L)
-            bad_L[1, 1] = 0.0
-            bad_chart = P_ONLINE.Chart(run.next_chart.d, run.next_chart.beta, run.next_chart.rho, run.next_chart.m, bad_L)
-            run_fallback = Base.invokelatest(P_ONLINE.online_warmup, t, run.final_x, nuts, Xoshiro(5); settings,
-                                             chart = bad_chart, log_step = log(run.step_size[1]))
-            @test length(run_fallback.trace) > 1 && last(run_fallback.trace)["ended"] in ("evidence", "cap")
             # resumable entries: cold day 1 -> carried day 2 (finite and NaN log_step) + fallback. The stream ends on
             # the evidence: no draw count
-            settings = P_ONLINE.OnlineSettings(; chains = 4, segment = 5, cap = 2000, final = 20, ess = 100.0, look = 25)
+            settings = P_ONLINE.OnlineSettings(; chains = 4, segment = 5, cap = 2000, ess = 100.0, look = 25)
             E = Base.invokelatest(P_ONLINE.online_entries, t; chains = 4, settings, groups = true)
             seeds = Int64[1001, 1002, 1003, 1004]
             s = Base.invokelatest(P_ONLINE.online_start, E, x0)
@@ -912,6 +650,7 @@ end
             @test s.n_kept_divergent == kept_div_count && s.kept_divergent == kept_div_per_chain
             @test s.control[1] == 1.0 && s.next_control[1] == 1.0 && all(isfinite, s.next_control) && all(isfinite, s.X)
             @test !s.stopped && s.status == 0 && s.ess_bulk >= 100 && s.ess_tail >= 100 && s.rhat < 1.01
+            Base.invokelatest(recorded_stream_tests, E)
             @test !isempty(looks) && looks[end][4:6] == [s.ess_bulk, s.ess_tail, s.rhat] && looks[end][1] == s.cut
             @test all(r -> r[1] >= 8 && r[2] >= 1 && r[3] > 0 && r[6] >= 1 - 1e-12, looks) && issorted(r[3] for r in looks)
             @test progress[end] == 1.0 && all(p -> 0 <= p <= 1, progress)
@@ -1047,11 +786,11 @@ end
                         @test trace.step_sizes_searched == length(seeds)
                     elseif trace.step_sizes_searched == 0
                         if before.control[1] == 0
-                            @test record.log_step ≈ P_ONLINE.gain_step.(before.log_step, before_acc, settings.target)
+                            @test record.log_step ≈ max.(before.log_step .+ 1.5 .* (before_acc .- settings.target), log(1e-290))
                         else
-                            pool = P_ONLINE.PooledStep(before.log_step; target = settings.target)
-                            P_ONLINE.pooled_round!(pool, trues(4), before_acc, exp.(before.log_step))
-                            @test record.log_step ≈ -0.5 .* log.(pool.own_step)
+                            # one report to each chain's running average of 1 / step^2, which it enters with gain 0.75
+                            rejected = max.(1 .- before_acc, (1 - settings.target) / 16) ./ (1 - settings.target)
+                            @test record.log_step ≈ before.log_step .- 0.5 .* log.(0.25 .+ 0.75 .* rejected)
                             chart_updates += 1
                         end
                     end
@@ -1164,11 +903,6 @@ end
             end
             @test u.phase == 4 && !u.stopped && u.status == 0 && u.rhat < 1.01 && u.ess_bulk >= 100 && u.learned
             @test u.counted == Bool[1, 0, 1, 1] && u.kept[2] == 0 && u.warming[2] > 0.5 && u.F[2] == -Inf
-            stuck_nuts = Base.invokelatest(P_ONLINE.reactive_online_nuts, t_stuck)
-            stuck_run = Base.invokelatest(P_ONLINE.online_warmup, t_stuck, x0_stuck, stuck_nuts, Xoshiro(2); settings,
-                                          max_rounds = 200_000)
-            @test stuck_run.counted == [1, 3, 4] && last(stuck_run.trace)["chains_sampling"] == 3
-            @test all(isfinite, stuck_run.draws)
             # One chain starts at a point no chart can hold (a location of 1e200 overflows). The other three take the
             # chart without it and end on their evidence, near the step size of the healthy run `s`. The chain outside
             # goes on in the model's own coordinates: no kept draw, not counted, nothing for the pooled step size.
@@ -1210,9 +944,6 @@ end
             on_worker(one) = (seeds, u) -> Base.invokelatest(EXT_ONLINE.worker_group, w, E, seeds, u, one)
             far_w, _, far_wX = far_run(([[4], [1, 2, 3]], [[3, 4], [1, 2]]); group = on_worker)
             @test isequal(far_wX, far_X) && all(k -> isequal(far_w[k], far[k]), EXT_ONLINE.ONLINE_STATE)
-            # the plain loop keeps the same rule
-            far_plain = Base.invokelatest(P_ONLINE.online_warmup, t, x0_far, nuts, Xoshiro(2); settings, max_rounds = 200_000)
-            @test far_plain.chart !== nothing && far_plain.counted == [1, 2, 3] && all(isfinite, far_plain.draws)
             # A carried chain at a location of 1e15, where the day's chart cannot hold it but the log density is finite:
             # it starts outside. The chart the first call refits from the bulk holds its point, so it joins there, at the
             # same point. Its density is still far below the bulk's, so it keeps no draw and does not count, and the
@@ -1245,14 +976,16 @@ end
             @test s2_nan_next.phase in (3, 4) && s2_nan_next.n_first_step > 0
             cold_at_sX = Base.invokelatest(P_ONLINE.online_start, E, s.X)
             @test isequal(Base.invokelatest(P_ONLINE.carried_start, E, s.X, nothing), cold_at_sX)
+            # a carried chart that holds no point falls back to the cold start
+            bad_chart = P_ONLINE.chart_from_vector(s.next_control[2:end], length(t.effects), length(t.shared))
+            bad_chart.L[1, 1] = 0.0
             @test isequal(Base.invokelatest(P_ONLINE.carried_start, E, s.X, bad_chart, log.(s.step)), cold_at_sX)
             # Two of the four chains start where the model cannot be evaluated (`x0_stuck` above), so more than half
             # are never in the bulk. The two that sample start the evidence once their number has held for as long again
             # as it took to form (before, `in_since` stayed -1 and learning could only reach the cap), and they end
-            # the run. In the plain loop, which watches a loss every segment, learning ends on its evidence. The entries
-            # watch one loss a call, from two chains' draws: here the watched loss keeps setting lows more than
-            # `flat_tol` below the last, and with chains outside the bulk the end waits 4 times as long as the mark took
-            # (`outwaited`), so learning still reaches the cap (measured: it had not ended at a cap of 8000 either).
+            # the run. The entries watch one loss a call, from two chains' draws: here the watched loss keeps setting lows more
+            # than `flat_tol` below the last, and with chains outside the bulk the end waits 4 times as long as the mark took
+            # (`online_outwaited`), so learning still reaches the cap (measured: it had not ended at a cap of 8000 either).
             x0_two = copy(x0_stuck)
             x0_two[1, 4] = 40.0
             v = Base.invokelatest(P_ONLINE.online_start, E_stuck, x0_two)
@@ -1265,9 +998,6 @@ end
             @test v.held == 2 && v.in_since >= 2 * v.held_since > 0 && v.losses >= 2 * settings.flat_segments
             @test v.learned || v.learned_at >= settings.cap
             @test v.counted == Bool[1, 0, 1, 0] && v.kept[2] == v.kept[4] == 0
-            two_run = Base.invokelatest(P_ONLINE.online_warmup, t_stuck, x0_two, stuck_nuts, Xoshiro(2); settings,
-                                        max_rounds = 200_000)
-            @test two_run.counted == [1, 3] && last(two_run.trace)["ended"] == "evidence"
             # the chart family's `sits` says whether a control holds a chart that sits, and fails on none
             ext = Base.get_extension(P_ONLINE, :PreWarmupHMCReactiveKernelMethodsExt)
             record(control) = Base.invokelatest(ext.online_frame_control, control, E.inputs.effects, E.inputs.shared,
@@ -1446,22 +1176,21 @@ end
             @test El.bindings === El.bindings
             @test El.bindings.refit === from_draws.refit && El.bindings.frame_rows === from_frame.frame_rows &&
                   El.bindings.sits === from_frame.sits
-            # Draws (and gradients) in a chart's frame (`frame`): the effects chart's own map (`chart_point`,
-            # `whiten`, `frame_gradient`, src/online/chart.jl), draw by draw. More draws than the window's rows are
+            # Draws (and gradients) in a chart's frame (`frame`): the frame density (src/online/chart.jl)
+            # maps the positions back, draw by draw, and has the same gradients there. More draws than the window's rows are
             # mapped a window at a time.
             Je, pe = length(t.effects), length(t.shared)
             chart_k = P_ONLINE.chart_from_vector(fitk.control[2:end], Je, pe)
             fr = Base.invokelatest(P_ONLINE.frame_draws, E, fitk.control, Dk)
-            want_pts = [P_ONLINE.chart_point(t, chart_k, Dk[:, i], GDk[:, i]) for i in 1:N]
-            want_R = reduce(hcat, [P_ONLINE.whiten(t, chart_k, pt[1]) for pt in want_pts])
-            want_G = reduce(hcat, [P_ONLINE.frame_gradient(t, chart_k, pt[2]) for pt in want_pts])
-            @test fr.holds && size(fr.R) == size(Dk) && maximum(abs.(fr.R .- want_R)) < 1e-12
+            back_Dk, want_G = through_frame(t, chart_k, fr.R, GDk)
+            @test fr.holds && size(fr.R) == size(Dk) && maximum(abs.(back_Dk .- Dk)) < 1e-11
             @test fr.condition == P_ONLINE.draws_condition(fr.R) &&
                   fr.diagonal_condition == P_ONLINE.draws_condition(Dk ./ std(Dk; dims = 2))
             @test 1 <= fr.condition < Inf && 1 <= fr.diagonal_condition < Inf
             frg = Base.invokelatest(P_ONLINE.frame_draws, E, fitk.control, Dk, GDk)
             @test keys(frg) == (:R, :G, :holds, :loss) && frg.holds
-            @test frg.R == fr.R && maximum(abs.(frg.G .- want_G)) < 1e-12
+            @test frg.R == fr.R
+            @test maximum(abs.(frg.G .- want_G)) < 1e-11           # one rounding of the positions moves `want_G` by 1e-12
             @test length(frg.loss) == d && frg.loss == P_ONLINE.frame_loss(frg.R, frg.G)
             ref_loss = EXT_N.online_new_draw_loss(permutedims(frg.R), permutedims(frg.G), trues(N), t.effects, t.shared)
             @test maximum(frg.loss[t.effects]) ≈ ref_loss[1] && maximum(frg.loss[t.shared]) ≈ ref_loss[2]
@@ -1875,7 +1604,7 @@ end
                 y5a, s5a, c5a = [1.0, -2.0, 0.5, 3.0, 0.0], [1.0, 2.0, 0.5, 1.5, 3.0], [0.2, -1.0, 0.0, 0.7, 1.3]
                 y5b, s5b, c5b = [-3.5, 4.0, -1.2, 0.8, 2.5], [0.7, 1.3, 2.2, 0.9, 1.1], [-0.8, 0.5, 1.1, -0.3, 0.4]
                 y7, s7, c7 = [2.0, -1.5, 0.3, 4.1, -0.7, 1.8, -2.3], [1.2, 0.8, 1.5, 2.1, 0.6, 1.4, 1.9], [0.4, -0.7, 0.9, -0.2, 0.6, -1.1, 0.3]
-                settings = P_ONLINE.OnlineSettings(chains = 4, cap = 60, draws = 12, window = 200)
+                settings = P_ONLINE.OnlineSettings(chains = 4, cap = 60, window = 200)
 
                 # Emit-only build via online_entries(model; prepare = false), omitting model.target (auto-derived)
                 E5 = P_ONLINE.online_entries(make_model(y5a, s5a, c5a); chains = 4, settings, prepare = false)
@@ -1910,14 +1639,14 @@ end
                             sz = sizes_of(merge(E_ref.state0, E_ref.reports0))
                             got = abi_call(f_st, st_s, merge(E5.start_inputs, ds_in.start, (; X0 = x0)), sz)
                             for c_idx in 1:4
-                                fv, gv = P_ONLINE.frame_value_and_gradient(t_, P_ONLINE.online_control(t_, nothing), x0[:, c_idx])[1:2]
+                                fv, gv = P_ONLINE.frame_value_and_gradient(t_, zeros(length(E_ref.state0.control)), x0[:, c_idx])[1:2]
                                 @test rel(got[:LP][c_idx], fv) < 1e-12
                                 @test rel(got[:GX][:, c_idx], gv) < 1e-12
                             end
                             fs[lbl] = copy(got[:LP])
                             # Carried start with valid chart enters phase = 2; zero control falls back to phase = 0
                             ch = some_chart(Xoshiro(19), J_, p_)
-                            ctrl_ok = P_ONLINE.online_control(t_, ch)
+                            ctrl_ok = [1.0; P_ONLINE.chart_vector(ch)]
                             ls_in = fill(-1.5, 4)
                             saved = (; saved_mass = collect(1.0:d_), saved_valid = fill(true, d_))
                             got_c = abi_call(f_ca, ca_s, merge(E5.carried_inputs, ds_in.carried, saved,
@@ -1939,8 +1668,8 @@ end
                     end
                 end
                 # The frame entry (`frame_draws`): one compiled module maps draws and gradients into a chart's frame
-                # for J = 5 and J = 7, as the plain map (`chart_point`, `whiten`, `frame_gradient`) does; a chart that
-                # does not sit leaves `holds` false, `R` and `G` NaN.
+                # for J = 5 and J = 7. The frame density maps the positions back, and gives the gradients there for a
+                # density that is linear with the draw's gradient; a chart that does not sit leaves `holds` false, `R` and `G` NaN.
                 frame_bindings(E) = (; frame_rows = E.bindings.frame_rows, sits = E.bindings.sits)
                 fr5 = string(ReactiveKernelMethods.cpp_source(E5.frame; bindings = frame_bindings(E5)))
                 @test fr5 == string(ReactiveKernelMethods.cpp_source(E7.frame; bindings = frame_bindings(E7)))
@@ -1951,17 +1680,15 @@ end
                         d_, J_, p_ = P_ONLINE.dimension(t_), length(t_.effects), length(t_.shared)
                         ds_in = P_ONLINE.online_entry_inputs(t_, settings; data = (; y = y_, s = s_, c = c_))
                         ch = some_chart(Xoshiro(19), J_, p_)
-                        ctl = P_ONLINE.online_control(t_, ch)
+                        ctl = [1.0; P_ONLINE.chart_vector(ch)]
                         D_ = 0.5 .* randn(Xoshiro(23), d_, E5.rows)
                         GD_ = 0.5 .* randn(Xoshiro(29), d_, E5.rows)
                         ins = (; D = D_, GD = GD_, control = ctl, ds_in.start.effects, ds_in.start.shared,
                                ds_in.start.form, ds_in.start.data)
                         sz_fr = (; R = (d_, E5.rows), G = (d_, E5.rows), holds = ())
                         got = abi_call(f_fr, fr_s, ins, sz_fr)
-                        pts = [P_ONLINE.chart_point(t_, ch, D_[:, i], GD_[:, i]) for i in 1:E5.rows]
-                        want_R = reduce(hcat, [P_ONLINE.whiten(t_, ch, pt[1]) for pt in pts])
-                        want_G = reduce(hcat, [P_ONLINE.frame_gradient(t_, ch, pt[2]) for pt in pts])
-                        @test got[:holds] && rel(got[:R], want_R) < 1e-13 && rel(got[:G], want_G) < 1e-13
+                        back_D, want_G = through_frame(t_, ch, got[:R], GD_)
+                        @test got[:holds] && rel(back_D, D_) < 1e-12 && rel(got[:G], want_G) < 1e-11
                         bad = copy(ctl)
                         bad[end] = 0.0
                         got_bad = abi_call(f_fr, fr_s, merge(ins, (; control = bad)), sz_fr)
@@ -2069,7 +1796,7 @@ end
                 # online_rkppl_model defines the model's functions at run time (ext/online_rkppl.jl), which code
                 # compiled before them, such as this testset's, cannot call: the entries run in the latest world.
                 Base.invokelatest() do
-                    rset = P_ONLINE.OnlineSettings(chains = 4, cap = 60, draws = 12, window = 200)
+                    rset = P_ONLINE.OnlineSettings(chains = 4, cap = 60, window = 200)
                     EA = P_ONLINE.online_entries(mA; chains = 4, settings = rset)
                     EB = P_ONLINE.online_entries(mB; chains = 4, settings = rset)
                     same(a, b) = all(k -> isequal(a[k], b[k]), keys(a))
@@ -2152,8 +1879,8 @@ end
                     @test rAA.finished && !isequal(gAA.X, gAB.X)
                 end
 
-                # The entry that gives a dataset's inputs from its runtime data (ext/online_inputs.jl). Its sizes are the
-                # plain loop's (src/online/stepsize.jl, warmup.jl) and its families' rules their native controls.
+                # The entry that gives a dataset's inputs from its runtime data (ext/online_inputs.jl). Its sizes are
+                # those of src/online/stepsize.jl and its families' rules their native controls.
                 EXT_IN = Base.get_extension(P_ONLINE, :PreWarmupHMCReactiveKernelMethodsExt)
                 for d in (1, 2, 7, 9, 52, 56, 1000)
                     @test EXT_IN.online_sized(d, 10.0) == (P_ONLINE.arrival_band(d), 10.0 * sqrt(d / 2), log(8.0 * d^-0.25))
@@ -2238,7 +1965,7 @@ end
                     end
                     # the settings' `bulk` is the entry's input, as every setting is an emitted entry's: the same
                     # module gives another bulk's band, as entries built for it
-                    settings5 = P_ONLINE.OnlineSettings(chains = 4, cap = 60, draws = 12, window = 200, bulk = 5.0)
+                    settings5 = P_ONLINE.OnlineSettings(chains = 4, cap = 60, window = 200, bulk = 5.0)
                     own5 = P_ONLINE.online_entry_inputs(EXT_IN.layout_only_target(mr7), settings5; data = mr7.data).step
                     nat5 = P_ONLINE.online_entry_inputs(Er5; data = mr7.data, bulk = 5.0).step
                     got5 = abi_call(f_in, in_s, (; data = mr7.data, bulk = 5.0), sizes_of(NamedTuple{EXT_IN.ONLINE_INPUTS}(nat5)))
@@ -2493,7 +2220,7 @@ function build_and_sample(model, n, cell)
     checked = (; x, lp, g, cmu, cls, density = numerical_gradient(u -> first(m.density.prepared(u, m.data)), x),
                  back = m.pullback.prepared(x, cmu, cls, 0.0, m.data), rows = m.prior_rows.prepared(reshape(x, 1, d), m.data))
     entries = P_ONLINE.online_entries(m; chains = 2,
-        settings = P_ONLINE.default_settings(m; chains = 2, cap = 40, draws = 8, window = 60))
+        settings = P_ONLINE.default_settings(m; chains = 2, cap = 40, window = 60))
     s = P_ONLINE.online_start(entries, 0.3 .* randn(Xoshiro(7), d, 2))
     finished, steps = false, 0
     while !finished && steps < 2000

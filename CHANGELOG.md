@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.1.79
+
+- **Breaking, for callers of unexported names:** the package's second warm-up, the plain Julia loop, is gone. Production
+  runs never used it: `online_entries` with `online_start` and `online_step`, and WarmupHMC's chart route, are the only
+  warm-up now and compute what they did. Gone are `PreWarmupHMC.online_warmup`, `prewarmup_warmup` (call `prewarmup`,
+  then `online_start(entries, stage.x; metric = stage.metric)`), `reactive_online_nuts`, `OnlineSeeds`, `OnlineRun`,
+  `online_dual`, and the plain copies of single steps: `refit_chart`, `refit_effects`, `online_end`, `pooled_round!`,
+  `pooled_step_warmup!`, `pooled_stream!`, `pooled_chains`, `chart_point`, `whiten`, `model_to_frame`, `frame_to_model`
+  and `online_control`. `online_refit`, `online_ending`, `online_segment` and `online_pooled` take these steps, and
+  `[1.0; chart_vector(chart)]` is a chart's control vector.
+- The results of the removed code were recorded first, and the tests hold the remaining warm-up to them
+  (test/online_reference.jl): refits, the evidence that ends learning, the pooled step size round by round, and three
+  whole sampling runs from a carried chart.
+- The settings `ending`, `warm`, `final` and `draws` no longer have an effect. They stay in `OnlineSettings` because a
+  saved run holds that struct field by field: unfinished and finished runs saved by 0.1.74 and later load as before.
+- With ReactiveKernelMethods 0.1.93 the step entries are emitted as C++ (and wasm) again. That version refuses more than
+  eight results of a kernel under one name that a method needs as one value. The leapfrog step of a tree has nine and a
+  round of the pooled step size 22; each now has a name of its own. Values are unchanged. 0.1.76 and 0.1.78 load beside
+  0.1.93 but do not emit these entries.
+- The floor of 0.1.76 on ReactiveKernels (0.2.261) matters for C++ and wasm too: with an older one these sources can
+  give a wrong result without an error for a model kernel that declares a type.
+
 ## 0.1.78
 
 - Chart runs on models with many effects and more than 16 automatic centre candidates need far less memory. On a joint

@@ -1,4 +1,4 @@
-# Learning rules shared by online_warmup and the resumable entries.
+# Learning rules of the resumable entries.
 using ReactiveKernels: @traceable
 
 # The newest segment is validation data, never part of its candidate's fit.

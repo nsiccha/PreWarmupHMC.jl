@@ -154,5 +154,5 @@ tree_state_exemplar(d, C, L, k, D) =
 function tree_hints(d, k, D)
     tree = nuts_advance_state(zeros(d), D; rule = TREE_RULE)
     (; tree_c = tree, tree_new = zeros(tree_height(d, D)), fresh_tree = zeros(tree_height(d, D)),
-       leaf = (tree, zeros(d), 0.0, zeros(d), false, 0, 0, false, 0.0))
+       leaf_tree = tree, leaf_done = false, leaf_depth = 0)
 end

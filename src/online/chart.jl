@@ -52,7 +52,7 @@ abstract type ChartFamily end
     EffectChartFamily()
 
 The family of [`Chart`](@ref): per effect a location, a dependence on the shared values and a scale, and a Gaussian
-for the shared values. Its control is `[flag; chart_vector(chart)]` ([`online_control`](@ref)).
+for the shared values. Its control is `[flag; chart_vector(chart)]` ([`online_control_length`](@ref)).
 """
 struct EffectChartFamily <: ChartFamily end
 
@@ -193,7 +193,6 @@ The resumable entries' settings when none are passed: [`OnlineSettings`](@ref)`(
 acceptance `COUPLED_TARGET` (0.95) when a cell is coupled (`coupled = true` in [`Target`](@ref)'s `cells`) and
 [`ONLINE_TARGET`](@ref) (0.8) otherwise. A `target` among `settings` wins. To change other settings and keep this
 default, pass `settings = default_settings(t; chains, cap = 2000)` rather than `OnlineSettings(; chains, cap = 2000)`.
-The plain `online_warmup` keeps `OnlineSettings()`.
 
 Why: the few-directions chart ([`default_family`](@ref)) makes the frame nearly round in the bulk, so the step size
 that meets 0.8 there is several times larger than the per-effect chart's. In the upper tail of a Gaussian process's
@@ -410,41 +409,12 @@ function chart_to_model(t::Target, c::Chart, q::AbstractVector)
     x, P
 end
 
-"""
-    chart_from_model(t, c, x) -> q, parts
-
-The model point `x` at its chart position.
-"""
-function chart_from_model(t::Target, c::Chart, x::AbstractVector)
-    P = chart_parts(t, c, x)
-    q = collect(Float64, x)
-    for (j, i) in enumerate(t.effects)
-        centered = P.mu[j] + (x[i] - t.form[j] * P.mu[j]) * exp((1 - t.form[j]) * P.ls[j])
-        q[i] = (centered - P.a[j]) / sqrt(P.v[j])
-    end
-    q, P
-end
-
 # The chart position of a frame position and back: the shared values are whitened by `N(m, L L')`.
 function unwhiten(t::Target, c::Chart, r::AbstractVector)
     q = collect(Float64, r)
     q[t.shared] .= c.m .+ LowerTriangular(c.L) * r[t.shared]
     q
 end
-function whiten(t::Target, c::Chart, q::AbstractVector)
-    r = collect(Float64, q)
-    r[t.shared] .= LowerTriangular(c.L) \ (q[t.shared] .- c.m)
-    r
-end
-
-"""
-    frame_to_model(t, c, r) -> x
-    model_to_frame(t, c, x) -> r
-
-A frame position in the model's coordinates, and back.
-"""
-frame_to_model(t::Target, c::Chart, r::AbstractVector) = first(chart_to_model(t, c, unwhiten(t, c, r)))
-model_to_frame(t::Target, c::Chart, x::AbstractVector) = whiten(t, c, first(chart_from_model(t, c, x)))
 
 # Logarithm of the volume factor of the map from chart positions to the model's coordinates. The whitening adds the
 # constant log det L, which is left out.
@@ -495,17 +465,6 @@ function chart_gradient(t::Target, c::Chart, q::AbstractVector, gx::AbstractVect
     gq
 end
 
-"""
-    chart_point(t, c, x, gx) -> q, gq
-
-The chart position of a model point and the chart density's gradient there, from the model's gradient `gx` at the
-point: no evaluation of the model.
-"""
-function chart_point(t::Target, c::Chart, x::AbstractVector, gx::AbstractVector)
-    q, P = chart_from_model(t, c, x)
-    q, chart_gradient(t, c, q, gx, P)
-end
-
 # The gradient in frame coordinates from the gradient at the chart position.
 function frame_gradient(t::Target, c::Chart, gq::AbstractVector)
     gr = copy(gq)
@@ -530,45 +489,3 @@ function frame_density!(g::AbstractVector, t::Target, c::Chart, r::AbstractVecto
     f, x, lp, gx
 end
 
-"""
-    model_gradient_from_frame(t, c, r, gr) -> x, gx
-
-The model point of frame position `r` and the model's gradient there, from the gradient `gr` of the sampler's log
-density at `r` (what a transition ends with): the chain rule of [`chart_gradient`](@ref) run backwards. No evaluation
-of the model; one pullback through the declared prior.
-"""
-function model_gradient_from_frame(t::Target, c::Chart, r::AbstractVector, gr::AbstractVector)
-    q = unwhiten(t, c, r)
-    x, P = chart_to_model(t, c, q)
-    J, p = length(t.effects), length(t.shared)
-    gq = copy(gr)
-    gq[t.shared] .= transpose(LowerTriangular(c.L)) \ gr[t.shared]
-    gx = similar(x)
-    cmu, cls = zeros(J), zeros(J)
-    clambda = 0.0
-    through_beta = zeros(p)
-    for (j, i) in enumerate(t.effects)
-        form, mu, ls, r_, loc, a, v = t.form[j], P.mu[j], P.ls[j], P.r[j], P.loc[j], P.a[j], P.v[j]
-        precision = exp(-2 * ls)
-        unscale = exp((form - 1) * ls)
-        s = sqrt(v)
-        w = q[i]
-        centered = a + s * w
-        g = gq[i] / s                       # the slope in the centered effect
-        gx[i] = g / unscale
-        cmu[j] = gx[i] * (form - unscale) + g * v * precision
-        cls[j] = gx[i] * (centered - mu) * (form - 1) * unscale +
-                 g * precision * v * (2 * (a - mu) + s * w) +
-                 (form - 1) + precision * v
-        clambda += g * v * r_ * (2 * (a - loc) + s * w) + v * r_
-        for k in 1:p
-            through_beta[k] += g * v * r_ * c.beta[j, k]
-        end
-    end
-    through_prior = zeros(length(q))
-    t.pullback(through_prior, q, cmu, cls, clambda)
-    for (k, i) in enumerate(t.shared)
-        gx[i] = gq[i] - through_prior[i] - through_beta[k]
-    end
-    x, gx
-end

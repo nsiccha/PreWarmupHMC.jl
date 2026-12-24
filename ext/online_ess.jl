@@ -160,7 +160,7 @@ end
     1.0 * (n_nuts + n_first_step + n_model_evaluations + chains + chains * rounds)
 
 # The gradients of a finished run (a state after `finish!`): its NUTS steps, the kept rounds, the first step-size
-# search's and the chart's model evaluations, as the plain loop counts them (`counts["nuts"] + counts["kept_nuts"]`).
+# search's and the chart's model evaluations.
 # The end adds the stream's first evaluation and its rounds until `pool_round` to `n_nuts`, and the rounds after to
 # `n_kept_nuts`, so `online_gradient_total` read after the end counts the rounds before `pool_round` twice. This
 # equals the last look's count when the run ended at that look.

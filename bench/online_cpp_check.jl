@@ -3,9 +3,9 @@
 #
 #     online_cpp_check(; seed, compiler) -> Dict(method => largest relative difference per output)
 #
-# The methods: the segment's bookkeeping, the charted step sizes, the end of learning, the pooled round and dual averaging of
-# the step size, and the frame and the refit on a
-# small hierarchical model written as ReactiveKernels graphs (C++ cannot call a Julia or JAX model). The model: x =
+# The methods: the segment's bookkeeping, the charted step sizes, the end of learning, the pooled round of the step
+# size, and the frame and the refit on a small hierarchical model written as ReactiveKernels graphs (C++ cannot call a
+# Julia or JAX model); the frame also on a model whose density declares a type. The model: x =
 # [mu, log tau, theta_1..J], mu ~ N(0, 5), log tau ~ N(0, 1), theta_j ~ N(mu, tau), and the count j observed with the
 # Poisson log rate theta_j (so no chart fits exactly); its cells give every theta_j the location mu and the log scale
 # log tau, with no noise term.
@@ -88,6 +88,13 @@ end
     lp = res[1]
     gx = res[2]
 end
+# The same density with a term rounded to the type it declares: about 1e-8 from the term in double precision.
+@kernel toyc_typed_density(x, data) = begin
+    res = toyc_vg(x)
+    third::Float32 = x[1] / 3
+    lp::Float64 = res[1] + third
+    gx = res[2]
+end
 @kernel toyc_prior(q, data) = begin
     pr = toyc_prior_f(q)
     mu = pr[1]
@@ -114,10 +121,13 @@ const TOYC_BINDINGS = (;
     prior_rows = PureKernel(toyc_prior_rows; have = (:X, :data), want = (:MU, :LS, :LAMBDA)),
     pullback_rows = PureKernel(toyc_pullback_rows; have = (:X, :CMU, :CLS, :CL, :data), want = :OUT))
 
+const TOYC_TYPED_BINDINGS =
+    merge(TOYC_BINDINGS, (; density = PureKernel(toyc_typed_density; have = (:x, :data), want = (:lp, :gx))))
+
 # The same model as the plain Julia's `Target` takes it, for building the methods (their bindings are replaced by the
 # graphs above when emitted or run closed).
-function toyc_target(J)
-    density(g, x) = (r = toyc_vg(x); g .= r[2]; r[1])
+function toyc_target(J; typed = false)
+    density(g, x) = (r = toyc_vg(x); g .= r[2]; typed ? r[1] + Float32(x[1] / 3) : r[1])
     prior(mu, ls, q) = (mu .= q[1]; ls .= q[2]; 0.0)
     pullback(out, q, cmu, cls, clambda) = (fill!(out, 0.0); out[1] = sum(cmu); out[2] = sum(cls); nothing)
     PreWarmupHMC.Target(["mu"; "log_tau"; ["theta[$j]" for j in 1:J]], collect(3:J+2), ones(J), density, prior, pullback)
@@ -365,11 +375,11 @@ function online_cpp_check(; seed = 1, J = 5, rows = 40, chains = 6, window = 30)
             start = k % 4 == 1 ? [0.003; fill(0.3, chains - 1)] : fill(0.3, chains)
             P = PreWarmupHMC.PooledStep(log.(start))
             for _ in 1:2
-                PreWarmupHMC.pooled_round!(P, fill(true, chains), fill(0.8, chains), start)
+                P = PreWarmupHMC.online_pooled(steps, P, fill(true, chains), fill(0.8, chains), start).P
             end
         end
         for _ in 1:rand(rng, 0:6)                                          # a state some rounds in
-            PreWarmupHMC.pooled_round!(P, rand(rng, chains) .< 0.5, rand(rng, chains), exp.(randn(rng, chains)))
+            P = PreWarmupHMC.online_pooled(steps, P, rand(rng, chains) .< 0.5, rand(rng, chains), exp.(randn(rng, chains))).P
         end
         pooled_inputs(P, Float64.(rand(rng, chains) .< (k % 4 == 0 ? 0.0 : 0.5)), min.(1.2 .* rand(rng, chains), 1.0),
                       exp.(randn(rng, chains)); arrived = Float64.(rand(rng, chains) .< 0.8))   # some not in the bulk
@@ -379,7 +389,9 @@ function online_cpp_check(; seed = 1, J = 5, rows = 40, chains = 6, window = 30)
     stuck_acceptance, stuck_step = [0.0; 0.0; fill(0.8, chains - 2)], [0.0; 0.0; fill(0.3, chains - 2)]
     stuck_cases = map(0:3) do rounds
         P = PreWarmupHMC.PooledStep(log.([fill(1e-290, 2); fill(0.3, chains - 2)]))
-        foreach(_ -> PreWarmupHMC.pooled_round!(P, fill(true, chains), stuck_acceptance, stuck_step), 1:rounds)
+        for _ in 1:rounds
+            P = PreWarmupHMC.online_pooled(steps, P, fill(true, chains), stuck_acceptance, stuck_step).P
+        end
         pooled_inputs(P, ones(chains), stuck_acceptance, stuck_step)
     end
     # One chain outside the chart the others sample in (`member` 0): it adapts its own step size, gives the pool nothing
@@ -389,52 +401,17 @@ function online_cpp_check(; seed = 1, J = 5, rows = 40, chains = 6, window = 30)
     outside_acceptance, outside_step = [fill(0.8, chains - 1); 0.1], [fill(0.3, chains - 1); 3.0]
     outside_cases = map(0:5) do rounds
         P = PreWarmupHMC.PooledStep(log.(outside_step); member = outside_member)
-        foreach(_ -> PreWarmupHMC.pooled_round!(P, trues(chains), outside_acceptance, outside_step; member = outside_member),
-                1:rounds)
+        for _ in 1:rounds
+            P = PreWarmupHMC.online_pooled(steps, P, trues(chains), outside_acceptance, outside_step; member = outside_member).P
+        end
         pooled_inputs(P, ones(chains), outside_acceptance, outside_step; member = Float64.(outside_member))
     end
     pooled_cases = vcat(pooled_cases, stuck_cases, outside_cases)
-    dual_cases = map(0:9) do iteration
-        (; center = randn(rng, chains), iteration, error_sum = randn(rng, chains), log_average = randn(rng, chains),
-         acceptance = rand(rng, chains), target = PreWarmupHMC.ONLINE_TARGET, lowest = log(floatmin(Float64)) + 1,
-         highest = log(floatmax(Float64)) - 1)
-    end
     chart_of(c) = PreWarmupHMC.Chart(c.cd, c.cbeta, c.crho, c.cm, c.cL)
-    function plain_frame(c)
+    plain_frame(target) = function (c)
         g = zeros(d)
-        f, x, lp, gx = PreWarmupHMC.frame_density!(g, t, chart_of(c), c.r)
+        f, x, lp, gx = PreWarmupHMC.frame_density!(g, target, chart_of(c), c.r)
         (; f, g, x, lp, gx)
-    end
-    function plain_refit(c)
-        new, info = PreWarmupHMC.refit_chart(t, c.X, c.GX, c.w, PreWarmupHMC.Chart(c.od, c.obeta, c.orho, c.om, c.oL))
-        (; nd = new.d, nbeta = new.beta, nrho = new.rho, nm = new.m, nL = new.L, effect_loss = info.effect_loss,
-         pop_loss = info.pop_loss, effects_kept = info.effects_kept, gaussian_kept = info.gaussian_kept)
-    end
-    function plain_segment(c)
-        edge = PreWarmupHMC.arrival_edge(c.lp_now, d)
-        E = PreWarmupHMC.OnlineEnd()
-        E.in_since = c.in_since >= 0 ? Int(c.in_since) : nothing
-        E.most = E.in_since !== nothing
-        inside, most = PreWarmupHMC.in_bulk(c.lp_now, d, settings.bulk)
-        learn_from = c.evidence ? PreWarmupHMC.learn_from(E, Int(c.now), most) : 0
-        (; edge, arrived = c.lp_now .>= edge, inside, most, learn_from,
-         next_log_step = PreWarmupHMC.gain_step.(c.log_step, c.acceptance))
-    end
-    function plain_pooled(c)
-        P = PreWarmupHMC.PooledStep(c.tolerance, c.target, c.count, c.metric_since, c.step_count, c.step_weight,
-                                    c.inverse_step, c.log_step, c.step_lag, c.step_since, copy(c.own_reports),
-                                    copy(c.own_steps), round.(Int, c.own_metric_since), round.(Int, c.own_step_since),
-                                    round.(Int, c.own_start), round.(Int, c.completed), NaN, NaN,
-                                    copy(c.own_step), c.anchor, c.pool_settled, collect(Bool, c.warming))
-        settled = PreWarmupHMC.pooled_round!(P, c.ended .> 0.5, c.acceptance, c.step; arrived = c.arrived .> 0.5,
-                                             member = c.member .> 0.5)
-        (; next_count = P.count, next_step_count = P.step_count, next_step_weight = P.step_weight,
-         next_inverse_step = P.inverse_step, next_log_step = P.log_step, next_step_since = P.step_since,
-         next_own_reports = P.own_reports, next_own_steps = P.own_steps,
-         next_own_metric_since = Float64.(P.own_metric_since), next_own_step_since = Float64.(P.own_step_since),
-         next_own_start = Float64.(P.own_start),
-         next_completed = Float64.(P.completed), next_own_step = P.own_step, next_anchor = P.anchor,
-         next_pool_settled = P.pool_settled, next_warming = Float64.(P.warming), change = P.change, settled)
     end
     chart_cases = [(; log_step = log.([0.05, 0.15, 0.3, 0.1, 1e-290]), acceptance = [0.998, 0.0, target, 1.0, 0.0],
                     again = [false, false, false, true, false], target, gain = PreWarmupHMC.ONLINE_GAIN,
@@ -444,15 +421,16 @@ function online_cpp_check(; seed = 1, J = 5, rows = 40, chains = 6, window = 30)
     chart_steps = ReactiveKernelMethods.compile_state_transition(toyc_chart_steps, ext.online_evaluate!,
         first(chart_cases); hints = (; next_log_step = first(chart_cases).log_step), outputs = (:seed, :next_log_step))
     function plain_chart_steps(c)
-        initial = PreWarmupHMC.gain_step.(c.log_step, c.acceptance, c.target)
+        initial = max.(c.log_step .+ c.gain .* (c.acceptance .- c.target), c.floor_log_step)
         (; seed = initial, next_log_step = online_chart_steps(c.log_step, initial, c.again, c.acceptance, c.target,
                                                               c.growth, c.own_gain, c.floor_log_step))
     end
-    Dict("segment" => check_method(steps.segment, segment_cases; plain = plain_segment),
+    Dict("segment" => check_method(steps.segment, segment_cases),
          "chart_steps" => check_method(chart_steps, chart_cases; plain = plain_chart_steps),
          "ending" => check_method(steps.ending, ending_cases),
-         "pooled" => check_method(steps.pooled, pooled_cases; plain = plain_pooled),
-         "dual" => check_method(steps.dual, dual_cases),
-         "frame" => check_method(m.frame, frame_cases; bindings = TOYC_BINDINGS, plain = plain_frame),
-         "refit" => check_method(m.refit, refit_cases; bindings = TOYC_BINDINGS, plain = plain_refit))
+         "pooled" => check_method(steps.pooled, pooled_cases),
+         "frame" => check_method(m.frame, frame_cases; bindings = TOYC_BINDINGS, plain = plain_frame(t)),
+         "frame_typed" => check_method(m.frame, frame_cases; bindings = TOYC_TYPED_BINDINGS,
+                                       plain = plain_frame(toyc_target(J; typed = true))),
+         "refit" => check_method(m.refit, refit_cases; bindings = TOYC_BINDINGS))
 end

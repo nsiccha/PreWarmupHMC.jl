@@ -1047,7 +1047,7 @@ version = "0.2.4"
 deps = ["ADTypes", "DifferentiationInterface", "Enzyme", "LineSearches", "LinearAlgebra", "PrecompileTools", "Preferences", "ReactiveKernels", "ReactiveKernelsPPL", "Serialization", "Statistics"]
 path = "../.."
 uuid = "43c545f7-d0b4-41fe-bd80-6887ff200c43"
-version = "0.1.78"
+version = "0.1.79"
 weakdeps = ["ReactiveKernelMethods", "Treebars", "WarmupHMC"]
 
     [deps.PreWarmupHMC.extensions]
@@ -1212,11 +1212,11 @@ version = "0.1.45"
 
 [[deps.ReactiveKernelsPPL]]
 deps = ["Compat", "DataAPI", "LinearAlgebra", "LogExpFunctions", "MutatingFunctions", "PrecompileTools", "Preferences", "ReactiveKernels", "ReactiveKernelsDistributionKernels", "SHA", "Serialization", "SparseArrays", "SpecialFunctions", "Statistics", "Treebars"]
-git-tree-sha1 = "01e843fcbb7d37b3e9f99b5aadf92a94d6846df8"
-repo-rev = "774d31140b29257a01e6e1694c31751bc71479a0"
+git-tree-sha1 = "c5563df1b704b6da9a30bd93a5190a896db69f82"
+repo-rev = "de5f3d43275ab105265bc76cc5bedd8380c02721"
 repo-url = "https://github.com/nsiccha/ReactiveKernelsPPL.jl.git"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
-version = "0.2.141"
+version = "0.2.142"
 
     [deps.ReactiveKernelsPPL.extensions]
     ReactiveKernelsPPLCategoricalArraysExt = "CategoricalArrays"

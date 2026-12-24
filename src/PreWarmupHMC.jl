@@ -39,7 +39,6 @@ include("direction.jl")
 include("lanes.jl")
 
 # The warm-up that learns its chart while it runs: in files of their own, so that it can move.
-include("online/variates.jl")
 include("online/chart.jl")
 include("online/refit.jl")
 include("online/stepsize.jl")
@@ -81,24 +80,13 @@ points, and what the last `search` did (`halvings` is -1 when the step was not h
 function reactive_step end
 
 """
-    reactive_online_nuts(t; max_depth = 10, rule = :dynamichmc)
-
-ReactiveKernelMethods' reactive NUTS on the frame density of the warm-up that learns its chart, prepared natively for
-`t`: the transition [`online_warmup`](@ref) takes. It exists once ReactiveKernelMethods and ReactiveKernels are loaded.
-"""
-function reactive_online_nuts end
-
-"""
     segment_online_nuts(t; max_depth = 10, rule = :dynamichmc, family = default_family(t))
 
 ReactiveKernelMethods' NUTS segment (`nuts_segment_method`, one transition a call, the step size fixed) on the frame
 density of the warm-up that learns its chart (of the chart family `family`, a [`ChartFamily`](@ref);
 [`default_family`](@ref) by default), prepared natively for `t`, with counter-based variates
-([`OnlineSeeds`](@ref)). [`online_warmup`](@ref) learns only the per-effect chart, so it takes this transition for
-`family = EffectChartFamily()`; one of another family refuses the per-effect chart's control. A key `(seed, number)`
-is the chain's `number`-th draw of
-`nuts_variates`; a step-size search reads that number's standard normals ([`online_normals`](@ref)). These are the
-transitions and variates of the resumable entries ([`online_entries`](@ref)). It exists once ReactiveKernelMethods and
+(`nuts_variates`, one seed per chain): every draw of a chain is a numbered transition of its seed, so the same numbers
+come out however a run is cut into calls. These are the transitions and variates of the resumable entries ([`online_entries`](@ref)). It exists once ReactiveKernelMethods and
 ReactiveKernels are loaded.
 """
 function segment_online_nuts end
@@ -144,7 +132,7 @@ function chart_memory end
                    rows = nothing, memory_limit_bytes = nothing, family = default_family(model), bindings = nothing,
                    data = get(model, :data, NamedTuple()), prepare = true, groups = false, refit_tasks = 1)
 
-The warm-up that learns its chart (`ending = :evidence`) and its kept draws as resumable ReactiveKernelMethods
+The warm-up that learns its chart and its kept draws as resumable ReactiveKernelMethods
 entries over all chains: `start` (cold start from the chains' starting points to the first state), `carried` (carried
 start from warm positions, a previous chart vector `control` and per-chain `log_step`, validating and entering the
 stream directly or falling back to cold learning), and `step` (from a state to the next report point: a batch of
@@ -155,7 +143,6 @@ and the largest rank-normalized R-hat is below `settings.rhat` both for those ch
 least eight kept draws. Checks occur at batch boundaries after each `settings.look` kept draws of the median chain.
 Either R-hat test can keep the stream running after both ESS targets pass. The looks read at most
 `settings.capacity` kept draws a chain, thinned evenly once a chain has more ([`OnlineSettings`](@ref)).
-`settings.draws` is not read.
 
 The chart learned is of the chart family `family` (a [`ChartFamily`](@ref)). By default it is
 [`default_family`](@ref)'s: the few-directions chart ([`FewChartFamily`](@ref)) when a cell is coupled (`coupled =
@@ -558,7 +545,7 @@ Neither fraction is a share of a preset warm-up length; there is none, and no re
   when the call did not look), then the largest R-hat over every chain with at least 8 kept draws, counted or not
   (NaN unless the counted chains had met the evidence at that look), then rule B's largest z (NaN unless carried
   draws count and the fresh ESS had met their shortfall at that look).
-- `learning`: how close learning is to ending if the chart improves no further ([`online_end`](@ref)'s rule as a
+- `learning`: how close learning is to ending if the chart improves no further ([`online_ending`](@ref)'s rule as a
   fraction), in [0, 1]. It is 0 until more than half of the chains are in the bulk, or fewer, but at least two, have
   been there for as long again as it took their number to form; then the smaller of the losses
   watched over the `2 flat_segments` the rule needs and the transitions since then over twice those to the last mark.
@@ -737,18 +724,19 @@ function online_frame end
 """
     online_refit(methods, X, GX, w, old; data = methods.data) -> Chart, RefitInfo
 
-The refit method: [`refit_chart`](@ref) on the window's rows under runtime `data`, with rows of weight 0 in place of
-draws not held.
+The refit method on the window's rows under runtime `data`: model points `X` and the model's gradients `GX`, with
+weights `w` (0 for a row that holds no draw). Per effect a weighted least squares for its pseudo-observation's location
+`d + beta ⋅ theta` at each candidate of a zoom search for its log scale `rho`; then Batch-and-Match's full step for the
+shared values' Gaussian in the new chart. An effect, or the Gaussian, whose fit is not finite keeps `old`'s numbers.
 """
 function online_refit end
 
 """
     online_step_methods(d, chains, rows; settings) -> methods
 
-The warm-up's bookkeeping as ReactiveKernelMethods methods: [`online_segment`](@ref), [`online_ending`](@ref),
-[`online_pooled`](@ref) and [`online_dual`](@ref). The segment's gain and the dual averaging aim at `settings.target`;
-the pooled round at its `PooledStep`'s `target`. It
-exists once ReactiveKernelMethods and ReactiveKernels are loaded.
+The warm-up's bookkeeping as ReactiveKernelMethods methods: [`online_segment`](@ref), [`online_ending`](@ref)
+and [`online_pooled`](@ref). The segment's gain aims at `settings.target`, the pooled round at its `PooledStep`'s
+`target`. It exists once ReactiveKernelMethods and ReactiveKernels are loaded.
 """
 function online_step_methods end
 
@@ -756,13 +744,21 @@ function online_step_methods end
     online_segment(methods, lp_now, acceptance, log_step, S, LP, now; in_since = nothing, evidence = false)
         -> (; edge, arrived, inside, most, learn_from, w, log_step)
 
-After a segment: the arrival edge of the chains' log densities `lp_now` ([`arrival_edge`](@ref)), which chains have
-arrived, which are in the bulk and whether more than half are ([`in_bulk`](@ref)), the weights of the window's rows
-with transition numbers `S` and log densities `LP` after `now` transitions ([`online_weights`](@ref)), and each
-chain's log step size for a fresh search ([`gain_step`](@ref)). The caller applies the chart update to chains
-between searches after a charted segment. With `evidence` (learning ends on its evidence), once more than half
-of the chains are in the bulk the rows from before that get no weight ([`learn_from`](@ref); `in_since` as
-[`OnlineEnd`](@ref) holds it before the segment if more than half were in the bulk then, else `nothing`).
+After a segment, from the chains' current log densities `lp_now`, whose upper quartile is linear in between as
+`np.quantile`'s:
+
+- `edge`, the arrival edge ([`arrival_band`](@ref) below the upper quartile), and which chains have `arrived` there;
+- which chains are `inside` the bulk, within `settings.bulk * sqrt(d / 2)` of the upper quartile, and whether `most` are;
+- `w`, the weights of the window's rows with transition numbers `S` and log densities `LP`: `(S / now)^settings.forget`
+  for a row among the latest share `settings.keep` of the `now` transitions, at or above the learning edge
+  (`settings.learn`: the bulk's edge or the arrival edge), else 0;
+- `log_step`, each chain's log step size for a fresh search: moved by `1.5 (acceptance - target)`, down to
+  `log(1e-290)`. The caller applies `online_chart_steps` to chains between searches after a charted segment.
+
+With `evidence`, once more than half of the chains are in the bulk the rows from before that get no weight:
+`learn_from` is the first transition still learned from (`in_since` as [`OnlineEnd`](@ref) holds it before the segment
+if more than half were in the bulk then, else `nothing`). Evidence that fewer chains gather needs no such bound: it
+starts after twice the transitions at which their number formed, and `keep = 0.5` leaves out what came before.
 """
 function online_segment end
 
@@ -770,27 +766,44 @@ function online_segment end
     online_ending(methods, E, transitions, most, n_in, loss)
         -> (; in_since, ring, losses, mark, since, learned, held_since)
 
-[`online_end`](@ref) as a method: the evidence `E` after a segment, without changing `E`. `ring` holds the last
-`flat_segments` losses watched, `losses` how many were watched since the evidence started to count (`in_since`).
+The evidence `E` ([`OnlineEnd`](@ref)) after a segment, without changing `E`: `n_in` chains are in the bulk after it and
+`most` says whether they are more than half; `loss` is the chart's worst loss over the coordinates on the segment's new
+draws in the bulk when a chart was taken in it, else `nothing`. `ring` holds the last `flat_segments` losses watched,
+`losses` how many were watched since the evidence started to count (`in_since`). The rule:
+
+1. From the segment in which more than half of the chains are in the bulk (`in_since`), the loss is watched. Fewer, but
+   at least two (a move is judged by paired chains, [`online_learning_shift`](@ref)), start it too once their number has
+   not changed for as long again as it took to form: by then the others may never come. If neither holds any more,
+   everything is forgotten, and a majority that forms forgets what fewer chains had gathered and starts afresh.
+2. The loss watched is the median of the last `flat_segments` losses. Whenever it falls more than `flat_tol` below its
+   value at the last mark, the mark moves to now.
+3. Learning ends when at least `2 flat_segments` losses were seen and the time since the start has doubled since the
+   last mark: no improvement beyond `flat_tol` during the later half of it. The start is `in_since`, or the last move of
+   the chains if that came later: the losses before a move no longer count, so the time before it does not either.
+
+A chain outside the bulk does not hold up `learned`, but the entries do not end learning while there is one until the
+time since the start has doubled twice since the last mark: on `pilots`, two chains left 70 log-density units below the
+others stayed there through 3.9 million gradients of the stream.
 """
 function online_ending end
 
 """
     online_pooled(methods, P, ended, acceptance, step; arrived = trues(length(ended)), member = trues(length(ended))) -> (; settled, P)
 
-[`pooled_round!`](@ref) as a method: whether every chain has finished warming after the round, and the pooled state after it
-(a new [`PooledStep`](@ref); `P` is not changed). A chain's warm-up ends only where `arrived` is true (in the bulk). A chain
-whose `member` is false (outside the chart the others sample in) adapts its own step size, gives the pool nothing and
-does not end its warm-up.
+One round of the step size without a budget, with the trajectories that `ended` in it, their mean `acceptance` and their
+`step` sizes: whether every chain has finished warming after the round, and the pooled state after it (a new
+[`PooledStep`](@ref); `P` is not changed).
+
+Each warming chain averages its own implied inverse squared step with gain 0.75. The pool takes reports from chains
+within a factor four of the median step; a chain outside adds nothing until it is back and keeps what it gave, and a
+median move by that factor restarts the step evidence. The pool settles once its estimate and cluster standard error are
+within `tolerance` while the evidence doubled, including each participating chain's transitions on each estimate's own
+clock, and then stays fixed. Participating chains, and chains whose own step is at least a quarter of the shared step,
+end their warm-up in that round if they are in the bulk (`arrived`); others warm on at their own steps. A chain whose
+`member` is false (outside the chart the others sample in) adapts its own step size, gives the pool nothing and does
+not end its warm-up.
 """
 function online_pooled end
-
-"""
-    online_dual(methods, center, iteration, error_sum, log_average, acceptance) -> (; iteration, error_sum, log_average, step)
-
-One transition of each chain's dual averaging ([`dual_step!`](@ref)).
-"""
-function online_dual end
 
 """
     prewarmup(t::Target, pool; chains = 16, seeds = 1:chains, seconds = 600, max_steps = 1000, states = 4096,
@@ -801,7 +814,7 @@ ReactiveKernelMethods) from the points `pool` (coordinates × points, e.g. draws
 L-BFGS lanes, from the pool's first `chains` points, run to the pooled MALA level. Then every step is a draw, and a
 lane that stays low, or whose log density is not finite, starts again from the pool's next point (no new start once
 the pool is used up). Each lane draws
-its numbers from its seed in `seeds`, counter-based (lane c's k-th number is number k of `seeds[c]`, as `OnlineSeeds`).
+its numbers from its seed in `seeds`, counter-based (lane c's k-th number is number k of `seeds[c]`).
 `seconds` bounds the draws part, counted from its start: lanes still running then are returned where they are
 (`timed`). `max_steps` bounds an optimizer lane's iterates, `states` the draws' states; `rounds` is how many states one
 call of the entries makes. `data` is the entries' runtime data input, which the model's binding takes as
@@ -822,16 +835,5 @@ unfinished lanes. It contains the fitted `centre`, diagonal `inverse_mass`, up t
 diagonal alone. Fewer than two rows give the unit metric. No additional target evaluation is needed.
 """
 function prewarmup end
-
-"""
-    prewarmup_warmup(t::Target, pool, nuts, rng; settings = OnlineSettings(), seconds = 600,
-                     seeds = 1:settings.chains, on_round = nothing, on_batch = nothing, kwargs...)
-        -> (; stage, warmup, warmup_seconds)
-
-[`prewarmup`](@ref) with `settings.chains` chains, then [`online_warmup`](@ref) (with `nuts`, `rng` and `settings`) from
-its end points. `stage` is the first stage's result, `warmup` the warm-up's. `kwargs` go to `prewarmup` (`data`
-among them). `online_warmup` runs with the unit metric, so `stage.metric` is returned but not used.
-"""
-function prewarmup_warmup end
 
 end

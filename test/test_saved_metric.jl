@@ -104,7 +104,7 @@ using ReactiveKernelMethods, Random
             kept += k
             for c in unique(report.kept_chain[1:k])
                 j = findlast(==(c), report.kept_chain[1:k])
-                @test report.kept_X[:, j] ≈ PreWarmupHMC.frame_to_model(t, chart, serial.R[:, c])
+                @test report.kept_X[:, j] ≈ PreWarmupHMC.frame_value_and_gradient(t, fit.control, serial.R[:, c])[3]
             end
         end
         report.finished && break
@@ -118,7 +118,7 @@ using ReactiveKernelMethods, Random
     effects = setdiff(1:dim, 3)
     wide = Target(string.(1:dim), effects, ones(dim-1), (g, x) -> error("unneeded density"), prior, pullback)
     maps = ext.online_chart_maps(wide, PreWarmupHMC.EffectChartFamily(); data = (;))
-    defaults = PreWarmupHMC.online_control(wide, PreWarmupHMC.Chart(wide))
+    defaults = [1.0; PreWarmupHMC.chart_vector(PreWarmupHMC.Chart(wide))]
     refits = Ref(0)
     refit(X, G, w, chains, levels, previous) = (refits[] += 1; (defaults, zeros(7)))
     scorer = PreWarmupHMC.online_entries(wide; chains = 4, settings, bindings = (; maps.frame_rows, maps.sits, refit))

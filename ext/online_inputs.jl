@@ -18,8 +18,8 @@
 const ONLINE_INPUTS = (:effects, :shared, :form, :default_control, :band, :bulk_band, :min_rows, :log_first_step)
 
 # The step's numbers from the target's dimension `d` and the settings' `bulk`: the band of the log density a chain has
-# arrived within (`arrival_band`, src/online/stepsize.jl), the bulk's (`bulk sqrt(d / 2)`, `in_bulk`) and the first
-# step size's log (`log(8 d^-1/4)`, src/online/warmup.jl).
+# arrived within (`arrival_band`, src/online/stepsize.jl), the bulk's (`bulk sqrt(d / 2)`) and the first
+# step size's log (`log(8 d^-1/4)`).
 @traceable function online_sized(d, bulk)
     x = 1.0 * d
     (50.0 + 10.0 * d, bulk * sqrt(d / 2), log(8.0 * x^-0.25))

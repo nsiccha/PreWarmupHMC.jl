@@ -42,7 +42,7 @@ using ReactiveKernelMethods
     # run in the latest world.
     Base.invokelatest() do
         chains = 4
-        settings = PreWarmupHMC.default_settings(model; chains, draws = 400)
+        settings = PreWarmupHMC.default_settings(model; chains)
         @test PreWarmupHMC.default_family(model) isa PreWarmupHMC.EffectChartFamily
         # the dataset's inputs: no effects, and the control of the model's own coordinates (flag, m, L = I)
         inputs = PreWarmupHMC.online_entry_inputs(model, settings)

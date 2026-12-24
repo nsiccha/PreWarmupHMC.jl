@@ -1,7 +1,7 @@
 # The pieces of the warm-up that learns its chart (src/online/) as ReactiveKernelMethods methods, on fixed shapes,
 # with everything but the model written so that it can be emitted: the sampler's density in the chart's frame with
 # its gradient (the target of the NUTS transition), the refit of the chart from a window of draws, and the step size's
-# two pieces (a segment's arrival edge, window weights and gain step; the final dual averaging).
+# two pieces (a segment's arrival edge, window weights and gain step; the pooled step size of the stream).
 #
 # The model enters through three functions bound to a method, as in the lane step: `density(x, data) -> (lp, gx)`, and
 # the cells' prior and its pullback (`prior(q, data)`, `pullback(q, cmu, cls, clambda, data)`). In the refit they are
@@ -10,7 +10,7 @@
 # a data-free target). In JAX they come from the model's emitted module (`jax_source(built, plan; values)`:
 # `log_density`, and `constrain` with `jax.vjp` for the pullback).
 #
-# The arithmetic is that of src/online/, written out on fixed shapes: loops over effects, rows and grid points with
+# The arithmetic is written out on fixed shapes: loops over effects, rows and grid points with
 # scalar writes, a symmetric eigendecomposition by cyclic Jacobi rotations, a Cholesky factor and triangular solves.
 # Every matrix is p x p or (p + 1) x (p + 1) for p shared parameters, or has one row per draw of the window.
 #
@@ -1233,9 +1233,9 @@ end
     (is_const_all, e_lo_all, e_hi_all, lv_lo, any_const, any_var)
 end
 
-# The effects' part of the chart (`refit_effects`): per effect the zoom search for rho on the 33 points of `grid` over
-# the filled rows, the slopes on the shared values with the ridge `lam` (`online_ridge`; 0 on as many rows as
-# `refit_effects` takes).
+# The effects' part of the chart: per effect the zoom search for rho on the 33 points of `grid` over
+# the filled rows, the slopes on the shared values with the ridge `lam` (`online_ridge`; 0 on
+# enough rows).
 @traceable function online_refit_effects(xc, glik, LS, lambda, theta, w, grid, levels, lam)
     N = size(xc, 1)
     J = size(xc, 2)
@@ -1406,7 +1406,7 @@ end
 end
 
 # Every row's chart position under the new effects' chart and what its gradient needs before the prior's pullback
-# (`chart_point` per draw): the effects' coordinates `QE`, their gradients `GE`, the cotangents, and the part through
+# (`online_parts` per draw): the effects' coordinates `QE`, their gradients `GE`, the cotangents, and the part through
 # the location's dependence on the shared values. Each is a comprehension over rows (and effects) of the expressions of
 # `online_parts` and `online_cotangents`, so every entry is the same number, sums over the effects included, and
 # emitted code computes the rows together.
@@ -1620,7 +1620,7 @@ end
 
 # ---------------------------------------------------------------- a segment's bookkeeping (src/online/stepsize.jl)
 
-# np.quantile(v, 0.75) with its default (linear) interpolation, as numpy's `_lerp` computes it (`numpy_quantile`): NaN
+# np.quantile(v, 0.75) with its default (linear) interpolation, as numpy's `_lerp` computes it: NaN
 # between -Inf and -Inf, or from -Inf with weight below 1/2. `v` holds one number per chain; they are put in order by
 # exchanges of neighbours, with a NaN after every number, as `sort` does.
 @traceable function online_upper_quartile(v)
@@ -1794,7 +1794,7 @@ end
 end
 
 # The chart refitted on the window's rows `X` (model points), `GX` (the model's gradients) with weights `w`, from the
-# chart (`od`, `obeta`, `orho`, `om`, `oL`) whose numbers an unfit part keeps (`refit_chart`).
+# chart (`od`, `obeta`, `orho`, `om`, `oL`) whose numbers an unfit part keeps.
 @kernel online_refit_point(X, GX, w, od, obeta, orho, om, oL, effects, shared, form, grid, levels, lambda_bam, data,
                            prior_rows, pullback_rows) = begin
     pr = prior_rows(X, data)
@@ -2152,11 +2152,11 @@ function PreWarmupHMC.online_refit(m::OnlineMethods, X::AbstractMatrix, GX::Abst
 end
 
 # After a segment: which chains have arrived and which are in the bulk, whether more than half are (`most`), the
-# weights of the window's rows (their transition numbers `S` and log densities `LP`), and each chain's search seed
-# (`arrival_edge`, `in_bulk`, `online_weights`, `gain_step`). `bulk_band` is `bulk * sqrt(d / 2)`. With
-# `evidence`, once more than half of the chains are in the bulk no row from before that is learned from (`learn_from`;
-# `in_since` is the transition from which they have been, or -1). Rows are weighed against the learning edge
-# (`learning_edge`): the bulk's edge with `learn_bulk` (`learn = :bulk`), the arrival edge without.
+# weights of the window's rows (their transition numbers `S` and log densities `LP`), and each chain's search seed.
+# `bulk_band` is `bulk * sqrt(d / 2)`. With
+# `evidence`, once more than half of the chains are in the bulk no row from before that is learned from (`learn_from`:
+# `in_since` is the transition from which they have been, or -1). Rows are weighed against the learning edge:
+# the bulk's edge with `learn_bulk` (`learn = :bulk`), the arrival edge without.
 @kernel online_segment_point(lp_now, acceptance, log_step, S, LP, now, in_since, evidence, keep, forget, band, bulk_band,
                              target, gain, floor_log_step, learn_bulk) = begin
     quartile = online_upper_quartile(lp_now)
@@ -2172,7 +2172,7 @@ end
     next_log_step = max.(log_step .+ gain .* (acceptance .- target), floor_log_step)
 end
 
-# The evidence that ends learning, after a segment (`online_end`). `n_in`: how many chains are in the bulk, `most`: whether
+# The evidence that ends learning, after a segment (the rule: `PreWarmupHMC.online_ending`). `n_in`: how many chains are in the bulk, `most`: whether
 # they are more than half, `was_most`: whether they were after the last segment; `held`: how many were then, `held_since`:
 # the transition from which that number had not changed. `in_since`: the transition from which the evidence counts, or -1:
 # from a majority, or from fewer (at least two) whose number has held for as long again as it took to form. A majority
@@ -2291,18 +2291,7 @@ end
     settled = still_warming == 0.0
 end
 
-# One transition of the last part of warm-up: each chain's dual averaging (`dual_step!`).
-@kernel online_dual_point(center, iteration, error_sum, log_average, acceptance, target, lowest, highest) = begin
-    t = iteration + 1
-    tf = t + 0.0
-    next_error_sum = error_sum .+ (target .- acceptance)
-    log_step = min.(max.(center .- sqrt(tf) / (0.05 * (tf + 10)) .* next_error_sum, lowest), highest)
-    next_log_average = log_average .+ tf^-0.75 .* (log_step .- log_average)
-    step = exp.(log_step)
-end
-
 const SEGMENT_OUTPUTS = (:edge, :arrived, :inside, :most, :learn_from, :w, :next_log_step)
-const DUAL_OUTPUTS = (:t, :next_error_sum, :next_log_average, :step)
 const END_OUTPUTS = (:next_in_since, :next_ring, :next_losses, :next_mark, :next_since, :learned, :next_held_since)
 const POOLED_OUTPUTS = (:next_count, :next_metric_since, :next_step_count, :next_step_weight, :next_inverse_step,
                         :next_log_step, :next_step_lag, :next_step_since, :next_own_reports, :next_own_steps,
@@ -2321,18 +2310,15 @@ of `rows` rows:
 - `segment`: after a segment, the arrival edge, which chains have arrived, the first transition still learned from,
   the window's weights and each chain's next log step size;
 - `ending`: after a segment, the evidence that ends learning;
-- `pooled`: one round of the step size without a budget;
-- `dual`: one transition of dual averaging (with `ending = :count`).
+- `pooled`: one round of the step size without a budget.
 """
-struct OnlineStepMethods{S,E,P,D,PS,PE,PP,PD}
+struct OnlineStepMethods{S,E,P,PS,PE,PP}
     segment::S
     ending::E
     pooled::P
-    dual::D
     segment_prepared::PS
     ending_prepared::PE
     pooled_prepared::PP
-    dual_prepared::PD
     chains::Int
     rows::Int
     flat_segments::Int
@@ -2361,16 +2347,10 @@ function PreWarmupHMC.online_step_methods(d::Integer, chains::Integer, rows::Int
         hints = (; n = 0.0, middle = 0.0, pooled = v, total_implied = 0.0, sums = (0.0, 0.0), behind = false,
                    checks = (false, false, false, false, false), still_warming = 0.0, raw_implied = v, next_own_step = v),
         outputs = POOLED_OUTPUTS)
-    dual = compile_state_transition(online_dual_point, online_evaluate!,
-        (; center = v, iteration = 0, error_sum = v, log_average = v, acceptance = v,
-           target = PreWarmupHMC.online_target(settings.target),
-           lowest = log(floatmin(Float64)) + 1, highest = log(floatmax(Float64)) - 1);
-        outputs = DUAL_OUTPUTS)
-    OnlineStepMethods(segment, ending, pooled, dual,
+    OnlineStepMethods(segment, ending, pooled,
                       prepare ? prepare_julia(segment) : nothing,
                       prepare ? prepare_julia(ending) : nothing,
-                      prepare ? prepare_julia(pooled) : nothing,
-                      prepare ? prepare_julia(dual) : nothing, C, N, F)
+                      prepare ? prepare_julia(pooled) : nothing, C, N, F)
 end
 
 function PreWarmupHMC.online_segment(m::OnlineStepMethods, lp_now, acceptance, log_step, S, LP, now;
@@ -2423,11 +2403,4 @@ function PreWarmupHMC.online_pooled(m::OnlineStepMethods, P::PreWarmupHMC.Pooled
                                    copy(out.next_own_step), out.next_anchor, Bool(out.next_pool_settled),
                                    collect(Bool, out.next_warming))
     (; settled = Bool(out.settled), P = next)
-end
-
-function PreWarmupHMC.online_dual(m::OnlineStepMethods, center, iteration, error_sum, log_average, acceptance)
-    out = transition!(m.dual_prepared; center = collect(Float64, center), iteration = Int(iteration),
-                      error_sum = collect(Float64, error_sum), log_average = collect(Float64, log_average),
-                      acceptance = collect(Float64, acceptance))
-    (; iteration = Int(out.t), error_sum = copy(out.next_error_sum), log_average = copy(out.next_log_average), step = copy(out.step))
 end

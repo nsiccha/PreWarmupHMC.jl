@@ -159,11 +159,10 @@ end
         @test fr.holds && size(fr.R) == size(D) && all(isfinite, fr.R)
         fit_u = PreWarmupHMC.draws_chart(E, D, GD; metric = :unit)
         @test isequal(fit_u.control, fit.control)
-        # Verify frame_draws matches the plain Julia Effects chart map on EffectChartFamily.
+        # The per-effect chart's frame density maps the frame positions back to the draws.
         if E === E_eff_1 || E === E_eff_2 || E === E_eff_h
-            chart = PreWarmupHMC.chart_from_vector(fit.control[2:end], length(t.effects), length(t.shared))
-            want_R = reduce(hcat, [PreWarmupHMC.model_to_frame(t, chart, D[:, i]) for i in 1:M])
-            @test maximum(abs.(fr.R .- want_R)) < 1e-12
+            back = reduce(hcat, [PreWarmupHMC.frame_value_and_gradient(t, fit.control, fr.R[:, i])[3] for i in 1:M])
+            @test maximum(abs.(back .- D)) < 1e-11
         end
     end
 
@@ -222,7 +221,7 @@ end
     @test fit_thr.control ≈ fit_lazy.control rtol = 1e-11 atol = 1e-12
     @test fit_thr.inverse_mass ≈ fit_lazy.inverse_mass rtol = 1e-11 atol = 1e-12
 
-    # NUTS segment, ReactiveOnlineNUTS, and step-size search bind their gradient oracles via bind_julia_oracle
+    # NUTS segment and step-size search bind their gradient oracles via bind_julia_oracle
     # and share identical workspace types across distinct targets and chart families.
     nuts_eff = PreWarmupHMC.segment_online_nuts(t1_plain; max_depth = 4, family = PreWarmupHMC.EffectChartFamily())
     nuts_few = PreWarmupHMC.segment_online_nuts(t2_brm; max_depth = 4, family = PreWarmupHMC.FewChartFamily(4))
@@ -238,12 +237,6 @@ end
         @test a_eff.oracle isa ReactiveKernelMethods._BoundJuliaOracle
         @test typeof(a_eff) === typeof(a_few)
     end
-
-    rnuts_1 = PreWarmupHMC.reactive_online_nuts(t1_plain; max_depth = 4)
-    rnuts_2 = PreWarmupHMC.reactive_online_nuts(t2_brm; max_depth = 4)
-    @test rnuts_1.oracle isa ReactiveKernelMethods._BoundJuliaOracle
-    @test rnuts_2.oracle isa ReactiveKernelMethods._BoundJuliaOracle
-    @test typeof(rnuts_1.native) === typeof(rnuts_2.native)
 
     srch_eff = ext.online_native_search(t1_plain, nuts_eff.frame, nuts_eff.control_length, 2)
     srch_few = ext.online_native_search(t2_brm, nuts_few.frame, nuts_few.control_length, 2)
