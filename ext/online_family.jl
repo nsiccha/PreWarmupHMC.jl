@@ -20,7 +20,8 @@
 #                                                           gradient there; the model's own coordinates where
 #                                                           `control[1] == 0` (a native target's functions take no
 #                                                           runtime data)
-#   online_chart_maps(t, family; data)                     the four native maps below, prepared by kind and row count
+#   online_chart_maps(t, family; data, kept)               the four native maps below, prepared by kind and row count
+#                                                          (`kept`: the sizes a refit maps, `few_kept_maps`)
 #   online_chart_refit(t, family; rows, settings, data)     the native refit of a window of `rows` rows (the effects
 #                                                           chart's reads only its weighted rows); `data` an exemplar
 #                                                           of the runtime data, for the layouts
@@ -219,7 +220,7 @@ function _native_model_points(maps::OnlineMapMethods, RR, fc)
 end
 
 function online_chart_maps(@nospecialize(t::Target), ::EffectChartFamily; data::NamedTuple,
-                           bindings = online_bindings(t))
+                           bindings = online_bindings(t), kept::Integer = 2)
     maps = OnlineMapMethods(t, bindings, nothing, Dict{Tuple{Symbol,Int},Any}(), data)
     (; model_rows = NativeModelRows(maps),
        frame_rows = NativeFrameRows(maps),

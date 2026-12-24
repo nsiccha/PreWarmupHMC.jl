@@ -1,7 +1,9 @@
 # A sizing pass must never allocate a control, a window or an example state.
 # Count Float64 slots (also charge a slot for each flag or index). Widen before
 # multiplying: the check itself runs on sizes which may not fit in an array.
-function chart_layout(family::FewChartFamily, J, p, tasks, width = family.centre_width, declared = width, sites = 0)
+# Per learning row, `held` stays for the run and `work` lives only inside a refit.
+function chart_layout(family::FewChartFamily, J, p, tasks, width = family.centre_width, declared = width, sites = 0;
+                      compact = false)
     family.directions >= 0 || throw(ArgumentError("directions must be nonnegative"))
     k = min(J, family.directions) * family.levels
     f = Int128(family.centre_width)
@@ -11,7 +13,15 @@ function chart_layout(family::FewChartFamily, J, p, tasks, width = family.centre
     # Regression, randomized range finders and the shared Gaussian. The dense
     # square fits only run on small blocks. Include the candidate fold matrices.
     fixed = 12 * (control + (1 + r + f)^2 + k^2 + p * few_factor_columns(p))
-    per_row = 18J + 8r + 6J*f + 4family.levels*(J + p + J*f) + k^2
+    # Natively one preparation of the refit and one of the window's map into the frame stay (`few_prepared`), each with
+    # every array of its method (`few_refit_hints`, `few_map_method`), and with more rows and cotangents for each
+    # further level (`few_level_refit_hints`, `few_level_map_hints`). The closed kernels of a model make these arrays in
+    # each call. Of an effect's features a compact chart keeps one number a row, its location (`few_row_terms`).
+    d, L = J + p, family.levels
+    terms = compact ? 1 : f
+    level = (L - 1) * (3d + 2J + 2J*terms + p + 2)
+    mapped = 13d + 6J + 3J*terms + 2p + 8 + level
+    held = mapped + 5d + 14J + 3J*terms + 6p + 4r + 8 + level
     candidates = width - declared
     cap = min(candidates, family.centre_slots)
     # Charging per row for all offered slots was the dominant cost. The
@@ -19,13 +29,29 @@ function chart_layout(family::FewChartFamily, J, p, tasks, width = family.centre
     # both the mask and gather indices and each level's selection report.
     point = candidates > 0 ? J * width : 0
     trace = Int128(sites) * cap
+    # The effects' regression: its scaled and residual columns with the terms it fits. A compact chart runs it in
+    # `candidate_fit`, a call of its own.
+    work = J * (20 + f)
+    if !compact
+        # Here it is part of the method, which keeps its columns and, for each regression on the shared predictors and
+        # the terms, the padded system and its QR factors (`few_basis_fit`): first on the declared terms, then, with
+        # candidates, on the gathered ones.
+        directions = min(J, family.directions)
+        gathered = min(f, max(Int128(family.centre_slots), declared))
+        held += L * (25directions + 54 + 4 * (r + 1) + 14 * (r + 1 + (cap > 0 ? declared : f))) +
+                (cap > 0 ? J * (23 + gathered) + 12L * (r + 1 + gathered) : 13J)
+        work = 0
+    end
     fixed += 4point + 4trace * (family.levels + 1)
     # The panel, two fold residuals and winner, projected columns and
     # trial loss coexist during a scan. The selected basis is N × 2J × cap.
+    # The scan has ended when the regression with its winners starts.
     if cap > 0
-        per_row += J * (8 + 16 + 2cap + 2declared) + 4 * (r + 1)
+        work = max(work, J * (36 + 2cap + 3declared))
     end
-    (; control, training, fixed, per_row, point, trace)
+    # With the refit's gathered rows, the model's row queries and the shared predictors.
+    work += 4d + 12 * (r + 1) + k^2
+    (; control, training, fixed, held, work, mapped, point, trace)
 end
 
 function chart_layout(::EffectChartFamily, J, p, tasks, width = 0, declared = 0, sites = 0)
@@ -38,8 +64,10 @@ function chart_layout(::EffectChartFamily, J, p, tasks, width = 0, declared = 0,
     workers = min(tasks, J)
     cache = m^2 * length(ONLINE_GRID) * (1 + max(1, online_cache_slots(m)))
     fixed = 16control + 12m^2 + workers * (cache + 36packed)
-    per_row = 16J + 8p + (J == 0 ? 0 : packed + 36workers)
-    (; control, training = 32, fixed, per_row, point = 0, trace = 0)
+    # Its refits and frame maps keep a preparation for each size of the geometric sequence 64, 128, ... below the
+    # window, then the window itself (sum below 3W).
+    held = 3 * (12 * (J + p) + 16J + 8p + (J == 0 ? 0 : packed + 36workers))
+    (; control, training = 32, fixed, held, work = 0, mapped = 0, point = 0, trace = 0)
 end
 
 # Leave room for GC, compilation, the target and accumulating results.
@@ -77,13 +105,12 @@ function chart_storage(d, J, p, C, layout, settings, depth, groups)
     workers += 4 * (groups ? C : 1) * layout.point + copies * layout.trace
     # Two padded real Fourier buffers and two lag vectors for a long positive sequence.
     workspace = prepared + 8 * (copies * live + 12batch*d + workers + 14C*capacity + (Int128(1) << depth))
-    # Refits and frame maps retain preparations for the geometric sequence
-    # 64, 128, ... below the window, then the window itself (sum below 3W).
-    # Budget for both models of a draw, gradients, work arrays and the
-    # saved-draw start. Metric directions are stored separately from tree pins.
-    scratch = 8 * (layout.fixed + 16d * (rank + 8))
+    # Budget for both models of a draw, gradients, the metric's work arrays and
+    # the saved-draw start. Metric directions are stored separately from tree pins.
+    # The maps of the newest segment's rows and of a row a chain stay beside the window's (`few_kept_maps`).
+    scratch = 8 * (layout.fixed + (segment + C) * layout.mapped + 16d * (rank + 8))
     window_row = 8 * copies * (2d + 3)
-    refit_row = 8 * (3 * (12d + layout.per_row) + 16d + 16rank + 64)
+    refit_row = 8 * (layout.held + layout.work + 16d + 16rank + 64)
     (; charts, store, workspace, scratch, window_row, refit_row)
 end
 
@@ -114,7 +141,10 @@ function PreWarmupHMC.chart_memory(@nospecialize(t::Target); chains::Integer,
     refit_tasks >= 1 || throw(ArgumentError("refit_tasks must be at least 1"))
     width, declared = PreWarmupHMC.centre_width(t), PreWarmupHMC.centre_declared(t)
     sites = length(PreWarmupHMC.centre_sites(t))
-    layout = chart_layout(family, J, p, refit_tasks, width, declared, sites)
+    layout = family isa FewChartFamily ?
+        chart_layout(family, J, p, refit_tasks, width, declared, sites;
+                     compact = PreWarmupHMC.compact_centres(t)) :
+        chart_layout(family, J, p, refit_tasks, width, declared, sites)
     b = chart_storage(d, J, p, C, layout, settings, Int(max_depth), groups)
     fixed = b.charts + b.store + b.workspace + b.scratch
     per_row = b.window_row + b.refit_row

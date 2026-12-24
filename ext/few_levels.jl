@@ -193,29 +193,30 @@ end
 # The statements of L - 1 passes from frame to model, from chart positions `Q` (rows) with the prior's `pr`: each reads
 # the features at the point the last one mapped (`Q` first) and maps every row. Returns the statements and the name of
 # the point the last pass mapped, at which the final features are read.
-function few_level_forward_rows(L, Q, pr, tag)
+function few_level_forward_rows(L, Q, pr, tag, compact)
     body, at = Any[], Q
+    (; intercept, slopes) = few_row_terms(compact)
     for k in 1:L-1
         FV, XK = Symbol(:FV_, tag, k), Symbol(:X_, tag, k)
-        push!(body, :($FV = feature_rows($at, data)),
-              :($XK = few_model_points_rows($Q, $pr[1], $pr[2], $FV, dl, UF, e, B, DF, effects, shared, form)))
+        push!(body, :($FV = $(few_row_features(at, compact))),
+              :($XK = few_model_points_rows($Q, $pr[1], $pr[2], $FV, dl, UF, $intercept, B, $slopes, effects, shared,
+                                            form)))
         at = XK
     end
     body, at
 end
 
-# Compact point and row queries also read the current control's slot IDs.
-function few_level_kernel(label, args, body, compact = false)
-    if compact
-        for statement in body
-            rhs = statement.args[2]
-            if Meta.isexpr(rhs, :call) && rhs.args[1] in (:features, :feature_rows, :feature_pullback, :feature_pullback_rows)
-                insert!(rhs.args, length(rhs.args), :DF)
-            end
-        end
-    end
-    runtime_kernel(label, args, body).value
-end
+few_level_kernel(label, args, body) = runtime_kernel(label, args, body).value
+
+# What the rows' statements call. A compact chart's rows hold each effect's location, whose slopes and slot IDs the
+# queries read from the control (few_stream.jl): the row functions then take the intercept 0 and one slope of 1, which
+# `given` makes. Any other chart's hold every feature's value, and the row functions its own intercept and slopes.
+few_row_terms(compact) = compact ?
+    (; given = Any[:(no_intercept = zeros(length(e))), :(unit_slope = ones(length(e), 1))],
+       intercept = :no_intercept, slopes = :unit_slope) : (; given = Any[], intercept = :e, slopes = :DF)
+few_row_features(at, compact) = compact ? :(feature_rows($at, e, DF, data)) : :(feature_rows($at, data))
+few_row_feature_pullback(at, C, compact) =
+    compact ? :(feature_pullback_rows($at, $C, DF, data)) : :(feature_pullback_rows($at, $C, data))
 
 # The frame runs at every leapfrog step, so its features are the model's own functions of one point, whose storage a
 # prepared method reuses. In a compact chart they read the whole pool: the frame then picks the slots its control names,
@@ -308,17 +309,19 @@ function few_level_refit_kernel(L, candidates = false, compact = false)
     end
     candidates && push!(b, :(picks = fit[7]))
     push!(b, :(dl = fit[1]), :(UF = fit[2]), :(e = fit[3]), :(B = few_slopes(fit[4], P)), :(ec = fit[5]), :(DF = fit[6]))
-    compact && push!(b, :(F = feature_rows(X, data)))
-    rows(g) = :(few_rows_cotangents(X, $g, MU, LS, T, F, dl, UF, e, B, DF, effects, shared, form))
+    (; given, intercept, slopes) = few_row_terms(compact)
+    append!(b, given)
+    compact && push!(b, :(F = $(few_row_features(:X, compact))))
+    rows(g) = :(few_rows_cotangents(X, $g, MU, LS, T, F, dl, UF, $intercept, B, $slopes, effects, shared, form))
     g = :GX
     for k in 1:L-1
         rk, fk, gk = Symbol(:rows_, k), Symbol(:fpr_, k), Symbol(:GX_, k)
-        push!(b, :($rk = $(rows(g))), :($fk = feature_pullback_rows(X, $rk[5], data)),
+        push!(b, :($rk = $(rows(g))), :($fk = $(few_row_feature_pullback(:X, :($rk[5]), compact))),
               :($gk = few_effects_added_rows(GX, $fk, effects)))
         g = gk
     end
     push!(b, :(rows = $(rows(g))), :(pulled = pullback_rows(X, rows[1], rows[2], rows[4], data)),
-          :(feature_pulled = feature_pullback_rows(X, rows[5], data)),
+          :(feature_pulled = $(few_row_feature_pullback(:X, :(rows[5]), compact))),
           :(Gt = few_shared_gradient(GX, pulled .+ feature_pulled, rows[3], shared)),
           :(gauss = few_shared_fit(T, Gt, w, sigma)), :(m = gauss[1]), :(Lp = gauss[2]))
     inputs = candidates ? (:chains, :oUF, :declared, :slots, :readable) : (:oUF,)
@@ -329,68 +332,73 @@ function few_level_refit_kernel(L, candidates = false, compact = false)
     end
     few_level_kernel(:few_refit_point_levels,
                      (:X, :GX, :w, inputs..., :effects, :shared, :form, :data, :prior_rows, :pullback_rows,
-                      :feature_rows, :feature_pullback_rows, bindings...), b, compact)
+                      :feature_rows, :feature_pullback_rows, bindings...), b)
 end
 
 function few_level_model_rows_kernel(L, compact)
-    forward, at = few_level_forward_rows(L, :Q, :pr, :m)
+    forward, at = few_level_forward_rows(L, :Q, :pr, :m, compact)
+    (; given, intercept, slopes) = few_row_terms(compact)
     b = Any[:(Q = online_unwhiten_rows(RR, cm, cL, shared)), :(pr = prior_rows(Q, data)),
-            :(GQ = online_chart_gradient_rows(GR, cL, shared)), forward...,
-            :(feature_values = feature_rows($at, data)),
-            :(parts = few_model_rows_parts(Q, GQ, pr[1], pr[2], feature_values, dl, UF, e, B, DF, cL, effects, shared,
-                                           form)),
+            :(GQ = online_chart_gradient_rows(GR, cL, shared)), given..., forward...,
+            :(feature_values = $(few_row_features(at, compact))),
+            :(parts = few_model_rows_parts(Q, GQ, pr[1], pr[2], feature_values, dl, UF, $intercept, B, $slopes, cL,
+                                           effects, shared, form)),
             :(X = parts[1]), :(pulled = pullback_rows(Q, parts[3], parts[4], parts[6], data)),
-            :(feature_pulled = feature_pullback_rows(X, parts[8], data)),
+            :(feature_pulled = $(few_row_feature_pullback(:X, :(parts[8]), compact))),
             :(GXE = few_effects_less_rows(parts[2], feature_pulled, effects)),
             :(GX = few_model_gradient_rows(GQ, GXE, pulled .+ feature_pulled, parts[5], effects, shared)),
             :(LP = FR .- parts[7])]
     few_level_kernel(:few_model_rows_point_levels,
                      (:RR, :GR, :FR, :dl, :UF, :e, :B, :DF, :cm, :cL, :effects, :shared, :form, :data, :prior_rows,
-                      :pullback_rows, :feature_rows, :feature_pullback_rows), b, compact)
+                      :pullback_rows, :feature_rows, :feature_pullback_rows), b)
 end
 
 function few_level_frame_rows_kernel(L, compact)
-    parts(g) = :(few_frame_rows_parts(X, $g, pr[1], pr[2], feature_values, dl, UF, e, B, DF, cm, cL, effects, shared,
-                                      form))
-    b = Any[:(pr = prior_rows(X, data)), :(feature_values = feature_rows(X, data))]
+    (; given, intercept, slopes) = few_row_terms(compact)
+    parts(g) = :(few_frame_rows_parts(X, $g, pr[1], pr[2], feature_values, dl, UF, $intercept, B, $slopes, cm, cL,
+                                      effects, shared, form))
+    b = Any[:(pr = prior_rows(X, data)), given..., :(feature_values = $(few_row_features(:X, compact)))]
     g = :GX
     for k in 1:L-1
         pk, fk, gk = Symbol(:parts_, k), Symbol(:fpr_, k), Symbol(:GX_, k)
-        push!(b, :($pk = $(parts(g))), :($fk = feature_pullback_rows(X, $pk[8], data)),
+        push!(b, :($pk = $(parts(g))), :($fk = $(few_row_feature_pullback(:X, :($pk[8]), compact))),
               :($gk = few_effects_added_rows(GX, $fk, effects)))
         g = gk
     end
     push!(b, :(parts = $(parts(g))), :(R = parts[1]), :(pulled = pullback_rows(X, parts[3], parts[4], parts[6], data)),
-          :(feature_pulled = feature_pullback_rows(X, parts[8], data)),
+          :(feature_pulled = $(few_row_feature_pullback(:X, :(parts[8]), compact))),
           :(G = few_frame_gradient_rows(parts[2], pulled .+ feature_pulled, parts[5], cL, shared)),
           :(F = LP .+ parts[7]))
     few_level_kernel(:few_frame_rows_point_levels,
                      (:X, :GX, :LP, :dl, :UF, :e, :B, :DF, :cm, :cL, :effects, :shared, :form, :data, :prior_rows,
-                      :pullback_rows, :feature_rows, :feature_pullback_rows), b, compact)
+                      :pullback_rows, :feature_rows, :feature_pullback_rows), b)
 end
 
 function few_level_model_points_kernel(L, compact)
-    forward, at = few_level_forward_rows(L, :Q, :pr, :p)
-    b = Any[:(Q = online_unwhiten_rows(RR, cm, cL, shared)), :(pr = prior_rows(Q, data)), forward...,
-            :(feature_values = feature_rows($at, data)),
-            :(X = few_model_points_rows(Q, pr[1], pr[2], feature_values, dl, UF, e, B, DF, effects, shared, form))]
+    forward, at = few_level_forward_rows(L, :Q, :pr, :p, compact)
+    (; given, intercept, slopes) = few_row_terms(compact)
+    b = Any[:(Q = online_unwhiten_rows(RR, cm, cL, shared)), :(pr = prior_rows(Q, data)), given..., forward...,
+            :(feature_values = $(few_row_features(at, compact))),
+            :(X = few_model_points_rows(Q, pr[1], pr[2], feature_values, dl, UF, $intercept, B, $slopes, effects, shared,
+                                        form))]
     few_level_kernel(:few_model_points_point_levels,
                      (:RR, :dl, :UF, :e, :B, :DF, :cm, :cL, :effects, :shared, :form, :data, :prior_rows,
-                      :feature_rows), b, compact)
+                      :feature_rows), b)
 end
 
 function few_level_sits_kernel(L, compact)
-    forward, at = few_level_forward_rows(L, :Q, :pr2, :s)
-    b = Any[:(pr = prior_rows(X, data)), :(feature_values = feature_rows(X, data)),
-            :(into = few_frame_positions_rows(X, pr[1], pr[2], feature_values, dl, UF, e, B, DF, cm, cL, effects,
-                                              shared, form)),
+    forward, at = few_level_forward_rows(L, :Q, :pr2, :s, compact)
+    (; given, intercept, slopes) = few_row_terms(compact)
+    b = Any[:(pr = prior_rows(X, data)), given..., :(feature_values = $(few_row_features(:X, compact))),
+            :(into = few_frame_positions_rows(X, pr[1], pr[2], feature_values, dl, UF, $intercept, B, $slopes, cm, cL,
+                                              effects, shared, form)),
             :(R = into[1]), :(Q = online_unwhiten_rows(R, cm, cL, shared)), :(pr2 = prior_rows(Q, data)), forward...,
-            :(feature_values2 = feature_rows($at, data)),
-            :(BACK = few_model_points_rows(Q, pr2[1], pr2[2], feature_values2, dl, UF, e, B, DF, effects, shared,
-                                           form)),
+            :(feature_values2 = $(few_row_features(at, compact))),
+            :(BACK = few_model_points_rows(Q, pr2[1], pr2[2], feature_values2, dl, UF, $intercept, B, $slopes, effects,
+                                           shared, form)),
             :(sits = few_round_trip(X, R, BACK, into[2], 1e-5))]
     few_level_kernel(:few_sits_point_levels,
-                     (:X, :dl, :UF, :e, :B, :DF, :cm, :cL, :effects, :shared, :form, :data, :prior_rows, :feature_rows), b, compact)
+                     (:X, :dl, :UF, :e, :B, :DF, :cm, :cL, :effects, :shared, :form, :data, :prior_rows, :feature_rows), b)
 end
 
 # Generated once per level count and storage layout.
@@ -422,8 +430,8 @@ function few_level_refit_hints(L, N, J, K, p, d, nf, levels, compact = false)
     NJ, Nd = zeros(N, J), zeros(N, d)
     Kb = div(K, L)
     ec = zeros(sum(l -> min(Kb, length(l)), levels; init = 0))
-    base = few_refit_hints(N, J, K, p, d, nf)
-    extra = Pair{Symbol,Any}[]
+    base = few_refit_hints(N, J, K, p, d, nf, compact ? 1 : nf)
+    extra = few_row_term_hints(J, compact)
     if compact && L > 1
         for (l, idx) in enumerate(levels)
             n = length(idx)
@@ -441,13 +449,17 @@ function few_level_refit_hints(L, N, J, K, p, d, nf, levels, compact = false)
                    fit = (zeros(J), zeros(J, K), zeros(J), zeros(J, few_predictors(J, p)), ec, zeros(J, nf)), extra...))
 end
 
-function few_level_map_hints(L, kind, base, N, d, J, nf)
+few_row_term_hints(J, compact) =
+    compact ? Pair{Symbol,Any}[:no_intercept => zeros(J), :unit_slope => ones(J, 1)] : Pair{Symbol,Any}[]
+
+# `terms` as in few_refit_hints.
+function few_level_map_hints(L, kind, base, N, d, J, terms, compact)
     M = zeros(N, d)
-    extra = Pair{Symbol,Any}[]
+    extra = few_row_term_hints(J, compact)
     tag = kind === :model_rows ? :m : kind === :model_points ? :p : kind === :sits ? :s : nothing
     if tag !== nothing
         for k in 1:L-1
-            push!(extra, Symbol(:FV_, tag, k) => zeros(N, J * nf), Symbol(:X_, tag, k) => M)
+            push!(extra, Symbol(:FV_, tag, k) => zeros(N, J * terms), Symbol(:X_, tag, k) => M)
         end
     end
     kind === :model_rows && push!(extra, :GXE => M)

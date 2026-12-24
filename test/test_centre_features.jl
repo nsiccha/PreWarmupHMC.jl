@@ -1184,23 +1184,77 @@ end
     end
 end
 
-@testset "automatic centre blocks on a deferred model target" begin
-    # Positive authored values add both the value and its logarithm.
-    wide = @rkppl begin
-        x ~ Normal(0, 1)
-        z[axes(y, 1)] .~ Normal.(0, 1)
-        a = exp(x)
-        b = exp(2 * x)
-        c = exp(3 * x)
-        d = exp(4 * x)
-        e = exp(5 * x)
-        f = exp(6 * x)
-        g = exp(7 * x)
-        h = exp(8 * x)
-        i = exp(9 * x)
-        y .~ Normal.(z .+ i, 0.3)
+# Bytes of the numbers in every array of at least 128 entries that `x` holds. `Base.summarysize` would also follow the
+# prepared code into this package's extension and count that module's globals.
+function held_numbers(x, seen = IdDict{Any,Nothing}())
+    (isbits(x) || x isa Union{Type,Module,Method,Core.MethodInstance,Symbol,String} || haskey(seen, x)) && return 0
+    seen[x] = nothing
+    x isa Array{<:Union{Float64,Int,Bool}} && return length(x) >= 128 ? sizeof(x) : 0
+    x isa Array && return sum(i -> isassigned(x, i) ? held_numbers(x[i], seen) : 0, eachindex(x); init = 0)
+    x isa AbstractDict && return sum(v -> held_numbers(v, seen), values(x); init = 0)
+    sum(i -> isdefined(x, i) ? held_numbers(getfield(x, i), seen) : 0, 1:nfields(x); init = 0)
+end
+
+@testset "a refit's storage: one location an effect, one window size, and within the estimate" begin
+    ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
+    P = PreWarmupHMC
+    rng = Xoshiro(97)
+    X = randn(rng, 512, 3)
+    GX = similar(X)
+    chains = repeat(1.0:8; outer = 64)
+    # Pools of at most 16 candidates keep every feature in the rows, wider ones read a point at a time.
+    for W in (9, 29), levels in ([[1, 2]], [[1], [2]])
+        t = pool_target(W, levels)
+        lp = [t.density(view(GX, i, :), X[i, :]) for i in 1:512]
+        held(slots) = map((128, 256)) do n
+            family = P.configured_family(t, P.FewChartFamily(1; centre_slots = slots))
+            b = ext.online_chart_bindings(t, family; rows = n, settings = P.default_settings(t; chains = 8), data = (;))
+            fc(c) = ext.online_frame_control(c, t.effects, t.shared, t.form, (;))
+            control, _ = b.refit(X[1:n, :], GX[1:n, :], ones(n), chains[1:n], 4, fc(ext.online_default_control(t, family)))
+            b.frame_rows(X[1:n, :], GX[1:n, :], lp[1:n], fc(control))
+            layout = ext.chart_layout(family, 2, 1, 1, W, 0, 2; compact = P.compact_centres(t))
+            held_numbers((b.refit.state.prepared, b.frame_rows.maps.prepared)), 8 * layout.held
+        end
+        # What a row adds, from two window sizes: the other arrays do not grow with the window.
+        a_row(h) = (h[2][1] - h[1][1]) / 128
+        one = held(1)
+        @test 0 < a_row(one) <= one[1][2]
+        W == 29 && @test a_row(held(8)) == a_row(one)
     end
-    binding = wide() | (; y = [0.2, 0.6])
+    # A growing window's outgrown sizes go. Coming back to one gives the same chart.
+    t = pool_target(29, [[1, 2]])
+    lp = [t.density(view(GX, i, :), X[i, :]) for i in 1:512]
+    family = P.configured_family(t, P.FewChartFamily(1; centre_slots = 1))
+    b = ext.online_chart_bindings(t, family; rows = 512, settings = P.default_settings(t; chains = 8), data = (;))
+    fc = ext.online_frame_control(ext.online_default_control(t, family), t.effects, t.shared, t.form, (;))
+    fit(n) = b.refit(X, GX, [i <= n ? 1.0 : 0.0 for i in 1:512], chains, 4, fc)
+    sizes() = sort!(collect(keys(b.refit.state.prepared)))
+    small = fit(60)
+    first128 = fit(100)
+    @test sizes() == [64, 128]
+    fit(512)
+    @test sizes() == [64, 512]
+    # (a refit's report leaves the numbers it has none for NaN)
+    @test isequal(fit(100), first128) && isequal(fit(60), small)
+    @test sizes() == [64, 128]
+    learned = ext.online_frame_control(small[1], t.effects, t.shared, t.form, (;))
+    into(n) = b.frame_rows(X[1:n, :], GX[1:n, :], lp[1:n], learned)
+    first80 = into(80)
+    foreach(into, (8, 128, 80, 256, 80, 512))
+    @test sort!(collect(keys(b.frame_rows.maps.prepared))) == [(:frame_rows, 8), (:frame_rows, 80), (:frame_rows, 512)]
+    @test into(80) == first80
+    # Every refit maps the newest segment, with more than 64 chains a row a chain, and the window. None of these sizes
+    # is prepared again at the next refit of the same window.
+    @test [ext.few_kept_maps(C, 5) for C in (4, 8, 64, 65)] == [1, 2, 2, 3]
+    maps = ext.online_chart_maps(t, family; data = (;), kept = 3)
+    refit_maps() = (foreach(n -> maps.frame_rows(X[1:n, :], GX[1:n, :], lp[1:n], learned), (300, 70, 300, 512));
+                    copy(maps.frame_rows.maps.prepared))
+    first_maps, second_maps = refit_maps(), refit_maps()
+    @test length(first_maps) == 3 && all(second_maps[k] === v for (k, v) in first_maps)
+end
+
+@testset "automatic centre blocks on a deferred model target" begin
+    binding = WIDE_POOL_MODEL() | (; y = [0.2, 0.6])
     plan = binding isa ReactiveKernelsPPL.StructuralPlan ? binding : bind_data(binding)
     built = build_kernel(plan)
     cells = (; z = (; location = 0.0, log_scale = 0.0, target = 0.0, coupled = true))
@@ -1226,6 +1280,38 @@ end
         end
     end
     @test t.density.sampler === t.centres.pullback!.prepared === nothing
+    # The closed kernels an emitted entry carries: the refit and the maps give the native ones' numbers, and each
+    # row's features stay behind its location there too. (bench/centre_targets.jl emits them to JAX and C++.)
+    model = PreWarmupHMC.online_rkppl_model(built, plan; cells)
+    family = PreWarmupHMC.configured_family(t, PreWarmupHMC.FewChartFamily(1; centre_slots = 2))
+    settings = PreWarmupHMC.default_settings(t; chains = 8)
+    rng, n = Xoshiro(488), 64
+    X = randn(rng, n, 3) ./ 4
+    GX, lp = similar(X), zeros(n)
+    for i in 1:n
+        g = zeros(3)
+        lp[i] = t.density(g, X[i, :])
+        GX[i, :] = g
+    end
+    chains = Float64[1 + mod(i, 8) for i in 1:n]
+    native = ext.online_chart_bindings(t, family; rows = n, settings, data = model.data)
+    E = PreWarmupHMC.online_entries(model; chains = 8, rows = n, settings, family, prepare = false)
+    closed = E.bindings
+    # The closed kernels make their arrays in each call and keep none for a window size, so the estimate is the same.
+    @test E.memory.bytes_per_row == PreWarmupHMC.chart_memory(t; chains = 8, rows = n, settings, family).bytes_per_row
+    fc(control) = ext.online_frame_control(control, t.effects, t.shared, t.form, model.data)
+    start = fc(ext.online_default_control(t, family))
+    call(kernel, args...) = Base.invokelatest(kernel.prepared, args...)
+    control, numbers = native.refit(X, GX, ones(n), chains, 4, start)
+    got = call(closed.refit, X, GX, ones(n), chains, 4, start)
+    @test any(>(0), control)
+    @test got[1] ≈ control rtol = 1e-7
+    @test PreWarmupHMC.centre_picks(t, got[1]) == PreWarmupHMC.centre_picks(t, control)
+    learned = fc(control)
+    R, F, G = native.frame_rows(X, GX, lp, learned)
+    @test all(map(≈, Tuple(call(closed.frame_rows, X, GX, lp, learned)), (R, F, G)))
+    @test all(map(≈, Tuple(call(closed.model_rows, R, G, F, learned)), (X, GX, lp)))
+    @test call(closed.sits, X, learned) && call(closed.model_points, R, learned) ≈ X
 end
 
 @testset "a replicate reuses the validated layout and prepares work space of its own" begin

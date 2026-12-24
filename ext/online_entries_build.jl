@@ -678,7 +678,7 @@ function build_entry_part(E::OnlineEntries, kind::Symbol, ::Val{:binding})
     q = getfield(E, :plan)
     kind === :refit && return (; refit = online_chart_refit(t, family; rows = q.N, settings, data = q.data,
                                                             tasks = source.refit_tasks))
-    kind === :maps && return online_chart_maps(t, family; data = q.data)
+    kind === :maps && return online_chart_maps(t, family; data = q.data, kept = few_kept_maps(q.C, q.n_seg))
     # Both starts evaluate only in the model's own coordinates. This native density ignores its second input.
     kind === :density && return (; vg_model = online_bindings(t).density)
     kind === :bindings || throw(ArgumentError("no binding $kind"))
@@ -822,7 +822,7 @@ function group_worker(E::OnlineEntries, @nospecialize(t::Target))
     # as the entries' own bindings (`build_entry_part(E, :bindings, Val(:binding))`), with `t`'s native functions
     nuts = PreWarmupHMC.segment_online_nuts(t; max_depth = q.max_depth, family)
     (; advance_model, advance_frame) = advance_bindings(advance_prepared(nuts, min(q.d, q.metric_rank)), nuts, zeros(q.L))
-    maps = online_chart_maps(t, family; data = q.data)
+    maps = online_chart_maps(t, family; data = q.data, kept = few_kept_maps(q.C, q.n_seg))
     bindings = (; variates = native_variates(), advance_model, advance_frame, maps.model_rows, maps.frame_rows, maps.sits)
     step_inputs = entry_part(E, :step, :inputs)
     GroupWorker(GroupSteppers(C -> prepare_with_data(first(online_group_entry(step_inputs, bindings, q, C))),

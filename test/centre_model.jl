@@ -50,3 +50,19 @@ const PAIR_CENTRE_MODEL = @rkppl begin
     bend = exp(alpha)
     y .~ Normal.(z .+ bend .+ shift, noise)
 end
+
+# An automatic pool of more than 16 candidates: a positive authored value adds both itself and its logarithm.
+const WIDE_POOL_MODEL = @rkppl begin
+    x ~ Normal(0, 1)
+    z[axes(y, 1)] .~ Normal.(0, 1)
+    a = exp(x)
+    b = exp(2 * x)
+    c = exp(3 * x)
+    d = exp(4 * x)
+    e = exp(5 * x)
+    f = exp(6 * x)
+    g = exp(7 * x)
+    h = exp(8 * x)
+    i = exp(9 * x)
+    y .~ Normal.(z .+ i, 0.3)
+end

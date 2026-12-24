@@ -83,6 +83,10 @@ end
     (out[1], out[2], out[3], out[4], out[5], out[6], acc[7] .+ picks)
 end
 
+# The rows of a compact chart hold one number an effect, never one a slot: `rows` gives each effect's location `e` plus
+# its slopes times its slots' values, and `reverse_rows` takes the cotangents of those locations. The row functions of
+# few_chart.jl and few_family.jl read a location as one feature of slope 1 with no intercept (`few_row_terms`).
+#
 # For a native method these calls reference ordinary Julia functions.
 # Closed entries bind the same names to the model's point kernels (`few_closed_stream`).
 function few_stream_definitions(names, features, pullback, width)
@@ -163,15 +167,13 @@ function few_stream_definitions(names, features, pullback, width)
         end
         values
     end),
-    :(function $rows(X, DF, data)
+    :(function $rows(X, e, DF, data)
         J = size(DF, 1)
-        out = zeros(size(X, 1), J * size(DF, 2))
+        out = zeros(size(X, 1), J)
         for b in 1:size(X, 1)
-            F = $point(few_row(X, b), DF, data)
-            for k in 1:size(DF, 2)
-                for j in 1:J
-                    out[b, (k - 1) * J + j] = F[j, k]
-                end
+            at = few_feature_location(e, DF, $point(few_row(X, b), DF, data))
+            for j in 1:J
+                out[b, j] = at[j]
             end
         end
         out
@@ -187,7 +189,7 @@ function few_stream_definitions(names, features, pullback, width)
     :(function $reverse_rows(X, C, DF, data)
         out = zeros(size(X, 1), size(X, 2))
         for b in 1:size(X, 1)
-            g = $back(few_row(X, b), few_feature_row(C, b, size(DF, 1)), DF, data)
+            g = $back(few_row(X, b), few_feature_cotangents(few_row(C, b), DF), DF, data)
             for i in 1:size(X, 2)
                 out[b, i] = g[i]
             end
@@ -242,7 +244,7 @@ function few_stream_bindings(b, width)
     values, pullback = b.features, b.feature_pullback
     setup(data) = (; values, pullback, data, width)
     merge(b, (; features = (q, DF, data) -> few_native_point(q, DF, setup(data)),
-                feature_rows = (X, DF, data) -> few_native_rows(X, DF, setup(data)),
+                feature_rows = (X, e, DF, data) -> few_native_rows(X, e, DF, setup(data)),
                 feature_pullback = (q, C, DF, data) -> few_native_back(q, C, DF, setup(data)),
                 feature_pullback_rows = (X, C, DF, data) -> few_native_reverse_rows(X, C, DF, setup(data)),
                 candidate_fit = (acc, X, Z, G, S, T, w, Kb, idx, offset, chains, cells, counts, declared,
@@ -257,7 +259,7 @@ function few_closed_stream(model, width)
     fns = map(name -> RuntimeValue(name, scope[name]), STREAM_NAMES)
     binding(fn, args...) = closed_kernel(:stream, args, Any[:(out = $fn($(args...)))]; want = :out)
     merge(model, (; features = binding(fns.point, :q, :DF, :data),
-                    feature_rows = binding(fns.rows, :X, :DF, :data),
+                    feature_rows = binding(fns.rows, :X, :e, :DF, :data),
                     feature_pullback = binding(fns.back, :q, :C, :DF, :data),
                     feature_pullback_rows = binding(fns.reverse_rows, :X, :C, :DF, :data),
                     candidate_fit = binding(fns.fit, :acc, :X, :Z, :G, :S, :T, :w, :Kb, :idx, :offset, :chains,

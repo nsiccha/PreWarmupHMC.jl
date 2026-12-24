@@ -1769,13 +1769,14 @@ const FEW_REFIT_OUTPUTS = (:dl, :UF, :e, :B, :m, :Lp, :ec, :DF)
 
 const FEW_CANDIDATE_OUTPUTS = (FEW_REFIT_OUTPUTS..., :picks)
 
-function few_refit_hints(N, J, K, p, d, nf = 0)
+# `terms`: the feature columns an effect has in the rows, 1 (its location) in a compact chart (`few_row_terms`).
+function few_refit_hints(N, J, K, p, d, nf = 0, terms = nf)
     NJ, Np, e = zeros(N, J), zeros(N, p), zeros(J)
     r = few_predictors(J, p)
-    (; pr = (NJ, NJ, zeros(N)), packed = (NJ, NJ, NJ, Np), T = Np, F = zeros(N, J * nf), sigma = 0.0, ridge = 0.0,
+    (; pr = (NJ, NJ, zeros(N)), packed = (NJ, NJ, NJ, Np), T = Np, F = zeros(N, J * terms), sigma = 0.0, ridge = 0.0,
        P = zeros(p, few_wide(p) ? r : 0), predictors = few_wide(p) ? zeros(N, r) : Np,
        fit = (e, zeros(J, K), e, zeros(J, r), zeros(K), zeros(J, nf)), B = zeros(few_slope_rows(J, p), r),
-       rows = (NJ, NJ, Np, zeros(N), zeros(N, J * nf)), pulled = zeros(N, d), feature_pulled = zeros(N, d),
+       rows = (NJ, NJ, Np, zeros(N), zeros(N, J * terms)), pulled = zeros(N, d), feature_pulled = zeros(N, d),
        Gt = Np, gauss = (zeros(p), zeros(p, few_factor_columns(p))))
 end
 

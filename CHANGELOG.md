@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.78
+
+- Chart runs on models with many effects and more than 16 automatic centre candidates need far less memory. On a joint
+  model with 3,816 effects, 35 candidates and 24 chains the estimate falls from 13.0 to 8.4 GiB at the learning minimum
+  of 274 rows, from 91 to 23 GiB at 4,000 rows and from 342 to 68 GiB at the default 16,000. Fits and maps give the same
+  numbers as before for the same window. All candidates still compete and all slots stay.
+  - The rows of a refit and of the maps between model and frame keep one number an effect, its location, instead of one
+    for every centre slot.
+  - A run keeps the refit and the frame map of one window size, not those of every size its window grew through.
+  - `chart_memory` charges a refit's temporary arrays once, not three times.
+- The estimate is lower for most other few-directions charts too, so where memory limited an automatic learning window,
+  new runs take a longer one and draw other samples than under 0.1.75. For some charts of few effects it is higher,
+  usually by up to a fifth and by up to a half with several levels, because it now counts the padded systems of the
+  regressions. A window you set, and a resumed run's saved window, do not change. If you resume such a run with the
+  `memory_limit_bytes` it had filled, it can now be refused: raise the limit or leave it out. The effects chart's
+  estimate is unchanged.
+
 ## 0.1.76
 
 - Works with ReactiveKernelMethods 0.1.93. That version removed `heap_sortperm`, an unexported function that one line of

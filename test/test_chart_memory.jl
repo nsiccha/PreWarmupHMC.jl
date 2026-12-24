@@ -217,3 +217,19 @@ end
     fixed = Target(t.names, t.effects, t.form, never, never, never; coupled = trues(J), centres = declared)
     @test P.chart_memory(fixed; opts...).active_width == 20
 end
+
+@testset "a joint model of thousands of effects learns on a 64 GiB machine" begin
+    P = PreWarmupHMC
+    J, p, W, C = 3_816, 79, 35, 24
+    never(args...) = error("sizing must not evaluate the target")
+    centres = (; width = W, declared = 0, maximum = W, levels = [1:J], sites = Tuple(Symbol(:c, i) for i in 1:12),
+                candidates = [Symbol(:v, i) for i in 1:W])
+    t = Target(string.(1:p+J), collect(p+1:p+J), ones(J), never, never, never; coupled = trues(J), centres)
+    # The automatic budget is half the available memory.
+    m = P.chart_memory(t; chains = C, memory_limit_bytes = 30 * 2^30)
+    @test m.fits && m.active_width == 8 && m.rows >= 4_000
+    @test m.minimum_rows == 274 && m.minimum_bytes < 10 * 2^30
+    # The offered slots add less to a row than the rest of it costs.
+    none = P.chart_memory(t; chains = C, memory_limit_bytes = 30 * 2^30, family = P.FewChartFamily(8; centre_slots = 0))
+    @test none.bytes_per_row < m.bytes_per_row < 1.5 * none.bytes_per_row
+end

@@ -524,7 +524,8 @@ function few_map_method(@nospecialize(t::Target), bindings, kind::Symbol, N::Int
     compact && (bindings = few_stream_bindings(bindings, PreWarmupHMC.centre_width(t)))
     M, NJ, Np, v = zeros(N, d), zeros(N, J), zeros(N, p), zeros(N)
     pr = (NJ, NJ, v)
-    feature_values = zeros(N, J * nf)
+    terms = compact ? 1 : nf        # a compact chart's rows hold each effect's location (`few_row_terms`)
+    feature_values = zeros(N, J * terms)
     parts = (M, M, NJ, NJ, Np, v, v, feature_values)
     kernel, hints =
         kind === :model_rows ? (few_model_rows_point,
@@ -543,7 +544,7 @@ function few_map_method(@nospecialize(t::Target), bindings, kind::Symbol, N::Int
     if L > 1 || compact
         # the same inputs, bindings and exemplars, with the kernels of L passes (few_levels.jl)
         kernel = getproperty(few_level_kernels(L, compact), kind)
-        hints = few_level_map_hints(L, kind, hints, N, d, J, nf)
+        hints = few_level_map_hints(L, kind, hints, N, d, J, terms, compact)
     end
     chart_map_method(kernel, t, kind, N, few_method_chart((; J, K, p, nf)), NamedTuple{reads}(bindings), hints, data)
 end
@@ -772,12 +773,37 @@ struct FewChartMaps
     nf::Int
     data::Any
     prepared::Dict{Tuple{Symbol,Int},Any}
+    recent::Vector{Tuple{Symbol,Int}}
+    kept::Int
     guard::ReentrantLock
 end
 
+# A learning window's rows are refitted, and mapped into the frame for the metric, at a few growing sizes
+# (`online_refit_sizes`). A preparation keeps every array of its method, and those of a window are the largest a run
+# holds. So of the preparations of more than `FEW_SMALL_ROWS` rows only the `most` last used stay (their keys `recent`,
+# the latest last), and an outgrown one goes before the next is made. Coming back to a size prepares it again, which
+# compiles nothing new.
+const FEW_SMALL_ROWS = 64
+function few_prepared(make, prepared::Dict, recent::Vector, key, large::Bool, most::Int)
+    if large
+        filter!(!=(key), recent)
+        while length(recent) >= most
+            delete!(prepared, popfirst!(recent))
+        end
+        push!(recent, key)
+    end
+    haskey(prepared, key) || (prepared[key] = make())
+    prepared[key]
+end
+
+# The sizes above `FEW_SMALL_ROWS` that every refit of `C` chains maps, so that stay prepared (`kept`): the window's
+# rows, the newest segment's, and a row a chain when a refit is taken. Of the maps only `frame_rows` and, for a start
+# from saved draws, `sits` read a window.
+few_kept_maps(C, segment) = 1 + (2 * C * segment > FEW_SMALL_ROWS) + (C > FEW_SMALL_ROWS)
 function _few_map_prepared(maps::FewChartMaps, kind::Symbol, N::Int)
     lock(maps.guard) do
-        get!(maps.prepared, (kind, N)) do
+        large = N > FEW_SMALL_ROWS && (kind === :frame_rows || kind === :sits)
+        few_prepared(maps.prepared, maps.recent, (kind, N), large, maps.kept) do
             prepare_with_data(few_map_method(maps.target, maps.bindings, kind, N, maps.K, maps.data; nf = maps.nf))
         end
     end
@@ -809,11 +835,12 @@ function _native_model_points(maps::FewChartMaps, RR, fc)
 end
 
 function online_chart_maps(@nospecialize(t::Target), family::FewChartFamily; data::NamedTuple,
-                           bindings = online_bindings(t))
+                           bindings = online_bindings(t), kept::Integer = 2)
     J, p = length(t.effects), length(t.shared)
     K, L = few_family_width(t, family), family.levels
     nf = PreWarmupHMC.control_width(t, family.centre_slots)
-    maps = FewChartMaps(t, bindings, J, p, K, L, nf, data, Dict{Tuple{Symbol,Int},Any}(), ReentrantLock())
+    maps = FewChartMaps(t, bindings, J, p, K, L, nf, data, Dict{Tuple{Symbol,Int},Any}(), Tuple{Symbol,Int}[],
+                        Int(kept), ReentrantLock())
     (; model_rows = NativeModelRows(maps),
        frame_rows = NativeFrameRows(maps),
        sits = NativeSits(maps),
@@ -829,14 +856,15 @@ struct FewChartRefit
     L::Int
     omega::Any
     prepared::Dict{Int,Any}
+    recent::Vector{Int}
     guard::ReentrantLock
 end
 
 # A method per row count, prepared on first use: the refit reads only the window's rows of weight
-# (`online_weighted_rows`), so a window of `rows` rows needs at most a few sizes.
+# (`online_weighted_rows`), so a window of `rows` rows needs at most a few sizes, one at a time (`few_prepared`).
 function _few_refit_prepared(state::FewChartRefit, n::Int)
     lock(state.guard) do
-        get!(state.prepared, n) do
+        few_prepared(state.prepared, state.recent, n, n > FEW_SMALL_ROWS, 1) do
             prepare_with_data(few_refit_method(state.target, state.q, n, state.data, state.slots))
         end
     end
@@ -860,7 +888,7 @@ function online_chart_refit(@nospecialize(t::Target), family::FewChartFamily; ro
     L = q.L
     omega = L == 1 ? few_omega(q.J, min(q.K + 8, q.J)) : nothing
     NativeRefit(FewChartRefit(t, family.centre_slots, q, Int(rows), data, L, omega,
-                               Dict{Int,Any}(), ReentrantLock()))
+                               Dict{Int,Any}(), Int[], ReentrantLock()))
 end
 
 # ---------------------------------------------------------------- the family as kernels
