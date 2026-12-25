@@ -741,8 +741,9 @@ end
 
         @testset "checkpoint_dir: a smaller automatic budget does not refuse a resume" begin
             # The automatic budget is half of what a job's allowance leaves above the process's peak memory, and that
-            # peak only rises, also while a call compiles before it is sized: leave the first call room for that. Each
-            # call here stops at its first step, so the save stays the run's start.
+            # peak only rises, also while a call compiles before it is sized. So the first call gets its budget in bytes,
+            # and only the resumes read an automatic one. Each call here stops at its first step, so the save stays the
+            # run's start.
             grouped = Threads.nthreads() > 1
             leaving(f, bytes) = withenv(f, "KB_COMPUTE_MEMORY_GIB" => string((Sys.maxrss() + bytes) / 2.0^30))
             stopped(; kw...) = refusal(() -> complete([Xoshiro(100 + i) for i in 1:n8], t8; adaptation = :chart,
@@ -750,7 +751,7 @@ end
             sized = PreWarmupHMC.chart_memory(t8; chains = n8, groups = grouped)
             short = sized.fixed_bytes + div(15 * sized.requested, 16) * sized.bytes_per_row
             dir = mktempdir()
-            e = leaving(() -> stopped(; init = pool8, checkpoint_dir = dir), 2 * short)
+            e = stopped(; init = pool8, checkpoint_dir = dir, memory_limit_bytes = short)
             @test e isa WarmupHMC.CompletionQuorumError
             first = e.outcome.completion.chart
             @test sized.minimum_rows <= first.window < sized.requested      # shortened to fit

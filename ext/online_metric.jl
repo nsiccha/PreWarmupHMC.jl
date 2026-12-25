@@ -14,9 +14,11 @@
 # model's gradients, 8 directions then left the stiffness at 414 of the diagonal's 440, against 157 from the leading
 # 16). Up to `k` directions are taken greedily, each orthogonal to those taken before: the one whose variance
 # `sd(v·y) / sd(v·h)` (Batch-and-Match's along `v`; 1 where `D` already fits) is furthest from 1, as long as that is
-# beyond `exp(threshold)` either way. All of it is computed in the span of the 2m candidates (their Gram matrix and
-# the rows' covariances there), so a fit reads the rows once. Returns `(U, S, count)`: `U` (d × k) with `count`
-# orthonormal columns and zero ones after, `S` (k) their variances and 1 after.
+# beyond `exp(threshold)` either way. A direction in which the rows or their gradients do not vary has no such ratio and
+# is not taken. Fewer rows than coordinates always leave some, as the starting points do, and there `v'Y'Yv` is not 0
+# but its rounding error, of either sign: `online_varies` tells the two apart. All of it is computed in the span of the
+# 2m candidates (their Gram matrix and the rows' covariances there), so a fit reads the rows once. Returns
+# `(U, S, count)`: `U` (d × k) with `count` orthonormal columns and zero ones after, `S` (k) their variances and 1 after.
 @traceable function online_metric_directions(X, GX, w, D, omega, k, threshold)
     d = size(X, 2)
     m = min(2 * k, size(omega, 2))
@@ -76,14 +78,16 @@
                 nrm2 = 0.0
                 vy = 0.0
                 vh = 0.0
+                size2 = 0.0
                 for p in 1:n
+                    size2 = size2 + a[p] * a[p]
                     for q in 1:n
                         nrm2 = nrm2 + a[p] * Gc[p, q] * a[q]
                         vy = vy + a[p] * Ay[p, q] * a[q]
                         vh = vh + a[p] * Ah[p, q] * a[q]
                     end
                 end
-                usable = (nrm2 > 1e-8) & (vy > 0.0) & (vh > 0.0)
+                usable = (nrm2 > 1e-8) & online_varies(vy, size2, cy[3]) & online_varies(vh, size2, ch[3])
                 nrm = sqrt(ifelse(usable, nrm2, 1.0))
                 ratio = sqrt(ifelse(usable, vy / ifelse(usable, vh, 1.0), 1.0))
                 loss = ifelse(usable & isfinite(ratio) & (ratio > 0.0), abs(log(ratio)), 0.0)
@@ -112,24 +116,28 @@
     (U, S, count)
 end
 
+# Whether the quadratic form `variance` = a'Aa of a covariance A with the largest eigenvalue `top` is more than its own
+# rounding error, which is of the order of eps() * top * a'a (`size2` = a'a).
+@traceable online_varies(variance, size2, top) = (top > 0.0) & (variance > 1e-12 * top * size2)
+
 # The leading eigenvalues and eigenvectors of M'M (M: N × d) by a range finder with the random matrix `omega` (d × L)
 # and two power iterations, as `few_effects_fit_features`: `(ev, V)`, the L values (unordered) and their vectors
 # (d × L, columns in the same order).
 @traceable function online_range_eigen(M, omega)
-    QR = few_qr(M' * (M * omega))
+    QR = rk_try_qr(M' * (M * omega))
     Q = QR[1]
     for it in 1:2
-        QR = few_qr(M' * (M * Q))
+        QR = rk_try_qr(M' * (M * Q))
         Q = QR[1]
     end
     MQ = M * Q
-    eig = online_eigen(MQ' * MQ)
+    eig = rk_try_symmetric_eigen(MQ' * MQ)
     (eig[1], Q * eig[2])
 end
 
 # The `m` leading eigenvectors of M'M, largest first (`online_range_eigen`; L ≥ m, the columns beyond m make the
-# leading m more accurate): `(V, positive)`, V (d × m) the vectors and `positive[l]` 1 where the eigenvalue is above
-# 1e-12 of the largest (and that is positive), 0 otherwise.
+# leading m more accurate): `(V, positive, top)`, V (d × m) the vectors, `positive[l]` 1 where the eigenvalue is above
+# 1e-12 of the largest (and that is positive), 0 otherwise, and `top` the largest eigenvalue.
 @traceable function online_metric_candidates(M, omega, m)
     re = online_range_eigen(M, omega)
     ev = re[1]
@@ -140,7 +148,7 @@ end
     for l in 1:m
         positive[l] = ifelse((top > 0.0) & (evs[l] > 1e-12 * top), 1.0, 0.0)
     end
-    (V, positive)
+    (V, positive, top)
 end
 
 # The `m` largest of the values `ev`, largest first, in the order `few_leading` takes their vectors.

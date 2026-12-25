@@ -14,10 +14,10 @@ using PreWarmupHMC: online_training_weights, online_select_chart,
                     online_learning_moments, online_learning_shift, online_refit_due,
                     online_carried_metric, online_metric_column_loss
 import ReactiveKernels
-using ReactiveKernels: @traceable
+using ReactiveKernels: @traceable, rk_try_qr, rk_try_symmetric_eigen, rk_try_triangular_solve
 using ReactiveKernelMethods
 using ReactiveKernelMethods: @kernel, normal_quantile, normalized_log_weights
-using LinearAlgebra: dot, norm
+using LinearAlgebra: UpperTriangular, dot, norm
 using Statistics: median
 
 # How many step lengths one direction can be tried at: 17 while the bracket doubles, 10 while it shrinks, 60 halvings.
@@ -558,6 +558,7 @@ include("few_stream.jl")
 include("online_metric.jl")
 # The entry that gives a dataset's inputs from its runtime data (a family's rule, the model's layout).
 include("online_inputs.jl")
+include("online_wasm.jl")
 # The first stage: L-BFGS lanes to the pooled MALA level, then every step a draw.
 include("first_stage.jl")
 # The entries compiled for small models while the package image is built (when the preference turns it on).

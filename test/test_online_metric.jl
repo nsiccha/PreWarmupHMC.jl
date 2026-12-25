@@ -84,6 +84,33 @@ using Random
     @test isnan(ext.online_metric_stiffness(Xw, Gw, zeros(n + 8), D, U, S, omega))
 end
 
+# Few rows, as the starting points are, leave directions in which the rows or their gradients do not vary. What is
+# computed there is rounding error, and the ratio of two of them says nothing: such a direction gave the metric a
+# variance of 1e8 or 1e-8, for about one start in ten of four chains in 8 coordinates.
+@testset "metric directions of fewer rows than coordinates" begin
+    ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
+    d = 8
+    omega = ext.few_omega(d, ext.online_metric_width(d, d))
+    for n in 2:7
+        taken, spread, ratio = 0, Inf, 0.0
+        for seed in 1:300
+            rng = Xoshiro(seed)
+            X, G = randn(rng, n, d), randn(rng, n, d)
+            D = sqrt.(vec(var(X; dims = 1)) ./ vec(var(G; dims = 1)))
+            U, S, count = ext.online_metric_directions(X, G, ones(n), D, omega, d, log(1.5))
+            Y = (X .- mean(X; dims = 1)) ./ sqrt.(D)'
+            H = (G .- mean(G; dims = 1)) .* sqrt.(D)'
+            for l in 1:count
+                y, h = norm(Y * U[:, l]), norm(H * U[:, l])
+                spread = min(spread, y / opnorm(Y), h / opnorm(H))
+                ratio = max(ratio, abs(log(S[l] * h / y)))
+            end
+            taken += count
+        end
+        @test taken > 200 && spread > 1e-5 && ratio < 1e-6
+    end
+end
+
 @testset "held-out metric comparison" begin
     ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
     # Symmetric pairs give exact covariance, with no Monte Carlo decisions.

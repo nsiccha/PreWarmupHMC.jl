@@ -539,11 +539,17 @@ end
 
 # An exemplar of what a group leaves for the barrier (`GROUP_OUT`), for `d` coordinates, `C` chains and batches of `W`
 # rounds (`n` is no longer read: a group's learning rows go to the state's learning buffer).
-online_group_out_exemplar(d, C, n, W) =
-    (; r_round = zeros(Int, W * C), r_acc = zeros(W * C),
-       r_step = zeros(W * C), r_n = zeros(Int, C), g_X = zeros(d, W * C), g_F = zeros(W * C), g_G = zeros(d, W * C),
-       g_round = zeros(Int, W * C), g_acc = zeros(W * C), g_steps = zeros(Int, W * C), g_div = fill(false, W * C),
-       g_n = zeros(Int, C), w_div = zeros(Int, C), ran = fill(false, C))
+function online_group_out_exemplar(d, C, n, W)
+    sizes = (; d, C, W)
+    map(((T, axes),) -> zeros(T, map(axis -> prod(k -> sizes[k], axis), axes)), GROUP_OUT_SIZES)
+end
+# Each one's element type and, for every axis, the sizes it is the product of.
+const GROUP_OUT_SIZES = let per_chain = ((:C,),), per_round = ((:C, :W),), points = ((:d,), (:C, :W))
+    (; r_round = (Int, per_round), r_acc = (Float64, per_round), r_step = (Float64, per_round), r_n = (Int, per_chain),
+     g_X = (Float64, points), g_F = (Float64, per_round), g_G = (Float64, points), g_round = (Int, per_round),
+     g_acc = (Float64, per_round), g_steps = (Int, per_round), g_div = (Bool, per_round), g_n = (Int, per_chain),
+     w_div = (Int, per_chain), ran = (Bool, per_chain))
+end
 
 # Layout-only `Target` for compiling closed bindings / entries from a model record carrying `(names, effects, form)`
 # without triggering native Enzyme preparation on a full `Target(built, plan; cells)`.
@@ -633,7 +639,7 @@ function PreWarmupHMC.online_entries(@nospecialize(t::Target); chains::Integer,
     plan = (; d, C, J, p, N, F, L, K, buffer, settings.metric_rank, n_seg = Int(settings.segment), max_depth = Int(max_depth),
             rounds_per_batch = Int(settings.rounds_per_batch), levels = Int(settings.levels),
             ess = Float64(settings.ess), effects, shared, form, default_control, min_rows = sized.min_rows, fc, data,
-            prepare, groups, numbers = online_refit_numbers(t, family))
+            prepare, groups, numbers = online_refit_numbers(t, family), family, names = copy(t.names))
     OnlineEntries(bindings, inputs, C, N, memory, entry_inputs, entry_inputs_prepared, entry_inputs_bindings, plan,
                   Dict{Tuple{Symbol,Symbol},Any}(), ReentrantLock())
 end

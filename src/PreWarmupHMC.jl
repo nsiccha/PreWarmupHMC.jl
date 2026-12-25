@@ -704,6 +704,30 @@ variates are `nuts_variates`' kernel. See the package extension.
 function online_closed_bindings end
 
 """
+    online_wasm_sources(dir, E; entries = (), inputs = (;), meta = (;))
+
+Write the browser module of the resumable entries `E` to `dir`, with ReactiveKernelMethods' `wasm_sources`, whose
+result it returns. `E` comes from [`online_entries`](@ref) with closed bindings, best with `prepare = false`: the entries
+of a `model` record, or [`online_closed_bindings`](@ref) passed as `bindings`. The module has the entries
+
+- `online_start`, `carried_start` and `online_step`;
+- `online_inputs`, which gives a dataset's own inputs from its data, if `E` has the model's `layout`;
+- `online_group` and `online_coordinate`, if `E` was built with `groups = true`;
+- the `CppEntry`s `entries`, for example the model's derived data (`cpp_entry(built, plan; want = :data, name)`).
+
+`inputs.mjs` holds what the entries take besides the starting points, the seeds, the data and the state they pass on: the
+settings, the chart inputs of the exemplar data, a unit `saved_mass`, and with groups the first `group0`. `meta.mjs` says
+how to read the outputs: `coordinates` (the model's names), `chart_family`, the packed layouts of `control` and `trace`
+(for `unpackLayout` in the module's `layout.mjs`), `bulk` (an input of `online_inputs`) and with groups `groups`: the
+field names a group's entry takes (`inputs`), those that hold one block a chain (`per_chain`), and per output of a group
+its name, element type and, for each axis, the sizes whose product it is (`out`; `d` coordinates, `C` chains, `W` rounds
+a batch). Fields of the keywords `inputs` and `meta` are added, and replace those of the same name.
+
+It exists once ReactiveKernelMethods and ReactiveKernels are loaded. Compiling the C++ needs Eigen's headers.
+"""
+function online_wasm_sources end
+
+"""
     online_methods(t; rows = 64, levels = 4, data = NamedTuple(), prepare = true)
 
 The pieces of the warm-up that learns its chart as ReactiveKernelMethods methods, prepared for `t` and a window of

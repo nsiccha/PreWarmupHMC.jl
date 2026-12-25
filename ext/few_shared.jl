@@ -66,7 +66,7 @@
                 cross[k, l] = v
             end
         end
-        Q = few_qr(cross)[1]
+        Q = rk_try_qr(cross)[1]
         for l in 1:r
             for k in 1:p
                 P[k, l] = Q[k, l] / spread[k]

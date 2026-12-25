@@ -101,6 +101,16 @@ task it runs. A replicate reuses this target's validated cells and centre layout
 and derivatives. A `Target` put together from functions by hand (`Target(names, effects, form, density, prior,
 pullback; coupled = falses(length(effects)))`) has `replicate === nothing`, which says that its functions may be
 called from several tasks at once.
+
+    Target(t::Target; density)
+
+The target `t` with another log density around its own: `density(f)` takes `t.density` and returns the function
+`(g, x) -> lp` to call in its place, for example one that counts calls or answers `-Inf` with a zero gradient where the
+model throws. Everything else is `t`'s, and the model is prepared when `t` would be, before the first call. Every
+replicate of the new target is a replicate of `t` with `density` applied to its own function, so what the returned
+function keeps to itself belongs to one task. What `density` shares between them needs a lock or atomics.
+
+    counted = Target(t; density = f -> (g, x) -> (Threads.atomic_add!(calls, 1); f(g, x)))
 """
 struct Target{D,P,B,C}
     names::Vector{String}
@@ -130,6 +140,17 @@ struct Target{D,P,B,C}
                    collect(Bool, coupled), density, prior, pullback, centres, replicate, Any[])
     end
 end
+
+# A density around another one, which `prepare_target!` still reaches.
+struct WrappedDensity{F,D} <: Function
+    call::F
+    inner::D
+end
+(d::WrappedDensity)(g, x)::Float64 = d.call(g, x)
+Target(t::Target; density) =
+    Target(t.names, t.effects, t.form, WrappedDensity(density(t.density), t.density), t.prior, t.pullback;
+           replicate = t.replicate === nothing ? nothing : () -> Target(t.replicate(); density),
+           coupled = t.coupled, centres = t.centres)
 
 dimension(@nospecialize(t::Target)) = length(t.names)
 centre_width(@nospecialize(t::Target)) = t.centres === nothing ? 0 : t.centres.width
@@ -312,8 +333,11 @@ function (d::PreparedSamplerDensity)(g, x)::Float64
     _sampler_density!(d.value, d.sampler, g, x)
     d.value[1]
 end
+prepare_density!(density, progress) = nothing          # a function given by hand
+prepare_density!(density::PreparedSamplerDensity, progress) = ensure_prepared!(density.state, progress)
+prepare_density!(density::WrappedDensity, progress) = prepare_density!(density.inner, progress)
 function prepare_target!(@nospecialize(t::Target), progress = nothing)
-    t.density isa PreparedSamplerDensity && ensure_prepared!(t.density.state, progress)
+    prepare_density!(t.density, progress)
     t
 end
 

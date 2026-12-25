@@ -2,7 +2,7 @@
 
 julia_version = "1.10.12"
 manifest_format = "2.0"
-project_hash = "ada611eb683247c87f1cef1802757c71fc51a680"
+project_hash = "a31289672c0c011a1db3a49a39882477feeabfe6"
 
 [[deps.ADTypes]]
 deps = ["PrecompileTools"]
@@ -389,6 +389,12 @@ deps = ["ArgCheck", "DocStringExtensions", "FillArrays", "LinearAlgebra", "LogDe
 git-tree-sha1 = "8701ca85151f7684474f95adcbee6ccc6b8dcc46"
 uuid = "bbc10e6e-7c05-544b-b16e-64fede858acb"
 version = "3.6.2"
+
+[[deps.Eigen_jll]]
+deps = ["Artifacts", "JLLWrappers", "Libdl"]
+git-tree-sha1 = "2010fdde58f4a31b80b4f0eda7e38e5c9b8df05e"
+uuid = "bc6bbf8a-a594-5541-9c57-10b0d0312c70"
+version = "5.0.1+0"
 
 [[deps.ElasticArrays]]
 deps = ["Adapt"]
@@ -1047,7 +1053,7 @@ version = "0.2.4"
 deps = ["ADTypes", "DifferentiationInterface", "Enzyme", "LineSearches", "LinearAlgebra", "PrecompileTools", "Preferences", "ReactiveKernels", "ReactiveKernelsPPL", "Serialization", "Statistics"]
 path = "../.."
 uuid = "43c545f7-d0b4-41fe-bd80-6887ff200c43"
-version = "0.1.81"
+version = "0.1.82"
 weakdeps = ["ReactiveKernelMethods", "Treebars", "WarmupHMC"]
 
     [deps.PreWarmupHMC.extensions]

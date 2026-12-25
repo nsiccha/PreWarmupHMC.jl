@@ -354,7 +354,7 @@ end
             A[b, 1] = sqrt(w[b])
             y[b, 1] = sqrt(w[b]) * Y[b, j]
         end
-        fit = few_lstsq(A, y)
+        fit = few_least_squares(A, y)
         intercept = fit[1, 1]
         for k in 1:q
             coef[k + 1, j] = ifelse(varies[k] > 0.0, fit[k + 1, 1] / scale[k], 0.0)
@@ -387,92 +387,11 @@ end
 
 # ---------------------------------------------------------------- the fit
 
-# The thin QR factorization of A (m x n, m >= n) by Householder reflections, with LAPACK's signs (R[k, k] has the sign
-# opposite to the column's leading entry): Q (m x n) and R (n x n).
-@traceable function few_qr(A)
-    m = size(A, 1)
-    n = size(A, 2)
-    R = copy(A)
-    V = zeros(m, n)
-    for k in 1:n
-        norm2 = 0.0
-        for i in k:m
-            norm2 = norm2 + R[i, k] * R[i, k]
-        end
-        alpha = sqrt(norm2)
-        lead = R[k, k]
-        beta = lead >= 0 ? -alpha : alpha
-        vnorm2 = norm2 - lead * lead + (lead - beta) * (lead - beta)
-        if vnorm2 > 0
-            scale = 1.0 / sqrt(vnorm2)
-            V[k, k] = (lead - beta) * scale
-            for i in k+1:m
-                V[i, k] = R[i, k] * scale
-            end
-            for l in k:n
-                t = 0.0
-                for i in k:m
-                    t = t + V[i, k] * R[i, l]
-                end
-                for i in k:m
-                    R[i, l] = R[i, l] - 2.0 * V[i, k] * t
-                end
-            end
-        end
-    end
-    Q = zeros(m, n)
-    for i in 1:n
-        Q[i, i] = 1.0
-    end
-    for kk in 1:n
-        k = n + 1 - kk
-        for l in 1:n
-            t = 0.0
-            for i in k:m
-                t = t + V[i, k] * Q[i, l]
-            end
-            for i in k:m
-                Q[i, l] = Q[i, l] - 2.0 * V[i, k] * t
-            end
-        end
-    end
-    Rn = zeros(n, n)
-    for i in 1:n
-        for l in i:n
-            Rn[i, l] = R[i, l]
-        end
-    end
-    (Q, Rn)
-end
-
-# The least-squares solution of A X = Y (A: m x n of full column rank, Y: m x c) through A's thin QR factorization.
-@traceable function few_lstsq(A, Y)
-    QR = few_qr(A)
-    Q = QR[1]
-    R = QR[2]
-    m = size(A, 1)
-    n = size(A, 2)
-    c = size(Y, 2)
-    X = zeros(n, c)
-    for l in 1:c
-        b = zeros(n)
-        for k in 1:n
-            t = 0.0
-            for i in 1:m
-                t = t + Q[i, k] * Y[i, l]
-            end
-            b[k] = t
-        end
-        for kk in 1:n
-            k = n + 1 - kk
-            t = b[k]
-            for j in k+1:n
-                t = t - R[k, j] * X[j, l]
-            end
-            X[k, l] = t / R[k, k]
-        end
-    end
-    X
+# The least-squares solution of A X = Y (A: m x n of full column rank, Y: m x c), all columns of Y from one
+# factorization.
+@traceable function few_least_squares(A, Y)
+    Q, R, _ = rk_try_qr(A)
+    rk_try_triangular_solve(UpperTriangular(R), transpose(Q) * Y)[1]
 end
 
 # The columns of V belonging to the k largest of the values ev, largest first (no sort: k passes of a maximum).
@@ -596,7 +515,7 @@ end
 # Y less its weighted regression on X1 (`X1w`: its weighted rows, with any ridge rows below them), the columns then
 # multiplied by `factor` (per column).
 @traceable function few_residual(X1, X1w, Y, sw, factor)
-    C = few_lstsq(X1w, few_pad_rows(few_weighted(Y, sw), size(X1w, 1)))
+    C = few_least_squares(X1w, few_pad_rows(few_weighted(Y, sw), size(X1w, 1)))
     F = X1 * C
     N = size(Y, 1)
     J = size(Y, 2)
@@ -647,14 +566,14 @@ end
     bt = nf == 0 ? few_residual(X1, X1w, Bt, sw, invD) : few_basis_residual(T, F, Bt, w, invD, ridge)
     yt = nf == 0 ? few_residual(X1, X1w, Y, sw, D) : few_basis_residual(T, F, Y, w, D, ridge)
     Yw = few_weighted(yt, sw)
-    QR = few_qr(Yw' * (Yw * omega))
+    QR = rk_try_qr(Yw' * (Yw * omega))
     Q = QR[1]
     for it in 1:2
-        QR = few_qr(Yw' * (Yw * Q))
+        QR = rk_try_qr(Yw' * (Yw * Q))
         Q = QR[1]
     end
     YQ = Yw * Q
-    eig = online_eigen(YQ' * YQ)
+    eig = rk_try_symmetric_eigen(YQ' * YQ)
     U = Q * few_leading(eig[1], eig[2], K)
     bu = bt * U
     yu = yt * U
@@ -664,7 +583,7 @@ end
             nyu[b, k] = -yu[b, k] * sw[b]
         end
     end
-    lam0 = few_lstsq(few_weighted(bu, sw), nyu)
+    lam0 = few_least_squares(few_weighted(bu, sw), nyu)
     lam = zeros(K, K)
     for k in 1:K
         for l in 1:K
@@ -702,7 +621,7 @@ end
             Mk[k, l] = t
         end
     end
-    eig2 = online_eigen(Mk)
+    eig2 = rk_try_symmetric_eigen(Mk)
     ec0 = eig2[1]
     Vc = eig2[2]
     UF0 = zeros(J, K)
@@ -732,7 +651,7 @@ end
             Yc[b, j] = nf == 0 ? t * sw[b] : t
         end
     end
-    cb = nf == 0 ? few_lstsq(X1w, few_pad_rows(Yc, size(X1w, 1))) : few_basis_fit(T, F, Yc, w, ridge)
+    cb = nf == 0 ? few_least_squares(X1w, few_pad_rows(Yc, size(X1w, 1))) : few_basis_fit(T, F, Yc, w, ridge)
     e = zeros(J)
     B = zeros(J, p)
     DF = zeros(J, nf)
@@ -1391,7 +1310,11 @@ end
             Gam[k, l] = shrink * (tg / n - gb[k] * gb[l])
         end
     end
-    e1 = online_eigen(Cz)
+    # In units of `r` the solution is Sg[k, l] / (r[k] r[l]).
+    r = online_scales(Cz)
+    Cz = Cz ./ (r .* transpose(r))
+    Gam = Gam .* (r .* transpose(r))
+    e1 = rk_try_symmetric_eigen(Cz)
     Vh = zeros(p, p)
     for k in 1:p
         for l in 1:p
@@ -1402,7 +1325,7 @@ end
             Vh[k, l] = t
         end
     end
-    e2 = online_eigen((Vh * Gam) * Vh)
+    e2 = rk_try_symmetric_eigen((Vh * Gam) * Vh)
     Mid = zeros(p, p)
     for k in 1:p
         for l in 1:p
@@ -1417,7 +1340,7 @@ end
     Sg = zeros(p, p)
     for k in 1:p
         for l in 1:p
-            Sg[k, l] = 0.5 * (Sg0[k, l] + Sg0[l, k])
+            Sg[k, l] = 0.5 * (Sg0[k, l] + Sg0[l, k]) * r[k] * r[l]
         end
     end
     m = zeros(p)

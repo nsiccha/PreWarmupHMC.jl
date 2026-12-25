@@ -2,7 +2,7 @@
 # the refit, the end of learning and the step size as methods (ext/online_methods.jl), and whole runs of the resumable
 # entries on a toy.
 using Random
-using Statistics: quantile
+using Statistics: cov, quantile
 
 const P_ONLINE = PreWarmupHMC
 include("psis_reference.jl")
@@ -122,6 +122,28 @@ function online_method_tests(rng)
         counts = [2, 0, 1]
         updated, added = ext.online_add_kept_div(counts, [2, 1, 2, 3, 0], [true, false, true, true, true], 4)
         @test counts == [2, 0, 1] && updated == [2, 2, 2] && added == 3
+    end
+    # Eigenvalues are accurate to rounding of the largest one, so both fits divide by the shared values' standard
+    # deviations first. Without that they are off by about 1e-10 at a ratio of scales of 1e4, and by 10 % at 1e8.
+    @testset "the shared values' Gaussian follows their units" begin
+        N, p, own = 200, 6, Xoshiro(80)      # not `rng`: that would replace the generator of the tests below
+        theta = randn(own, N, p) * (randn(own, p, p) ./ 4 + I)
+        gradient = -(theta / cov(theta)) .* (1 .+ 0.1 .* randn(own, N, p))
+        few(T, G) = ext.few_gaussian(T, G, ones(N), 1.0)
+        bam(T, G) = ext.online_gaussian(T, G, zeros(N, p), zeros(N, p), zeros(N, 1), zeros(N, 1), ones(N), zeros(p),
+                                        Matrix(1.0I, p, p), collect(1:p), P_ONLINE.FULL_STEP, 1.0)
+        for fit in (few, bam), widest in (1e4, 1e8)
+            units = exp10.(range(0, log10(widest); length = p))[randperm(own, p)]
+            m, L = fit(theta, gradient)
+            mu, Lu = fit(theta .* units', gradient ./ units')
+            @test all(isfinite, Lu) && maximum(abs, mu ./ units .- m) < 1e-11 && maximum(abs, Lu ./ units .- L) < 1e-11
+        end
+        # a gradient that is not finite: `few_gaussian` gives NaN, `online_gaussian` keeps the old Gaussian and says so
+        broken = copy(gradient)
+        broken[3, 2] = NaN
+        @test any(isnan, few(theta, broken)[2])
+        kept = bam(theta, broken)
+        @test kept[1] == zeros(p) && kept[2] == I && kept[5]
     end
     for reference in REFERENCE_REFITS
         t = reference_toy(reference.noisy)
@@ -1897,6 +1919,28 @@ end
                     gAB, rAB, nAB = groups_to_end(EAg, dataB)
                     gAA, rAA, _ = groups_to_end(EAg, mA.data)
                     @test rB.finished && rAB.finished && nAB > length(groupings_r)
+                    # the browser module of the entries (`online_wasm_sources`), without emitting the large ones: its
+                    # inputs and an entry's outputs give every input of every entry
+                    module_entries, module_inputs = EXT_RD.online_module_entries(EAg), EXT_RD.online_module_inputs(EAg)
+                    @test first.(module_entries) == [:online_start, :carried_start, :online_step, :online_inputs,
+                                                     :online_group, :online_coordinate]
+                    given = (:X0, :seeds, :data, keys(module_inputs)..., keys(module_inputs.group0)...,
+                             EXT_RD.ONLINE_STATE..., EXT_RD.ONLINE_REPORTS...)
+                    @test all(((name, entry, bindings),) -> issubset(keys(entry.inputs), given), module_entries)
+                    @test keys(module_inputs.group0) == keys(EXT_RD.GROUP_OUT_SIZES) == EXT_RD.GROUP_OUT
+                    out_5 = EXT_RD.online_group_out_exemplar(5, 2, 7, 3)
+                    @test size(out_5.g_X) == (5, 6) && size(out_5.r_acc) == (6,) && size(out_5.ran) == (2,)
+                    @test eltype(out_5.g_div) == Bool && eltype(out_5.r_n) == Int && eltype(out_5.g_F) == Float64
+                    module_meta = EXT_RD.online_module_meta(EAg)
+                    @test module_meta.coordinates == mA.names && module_meta.bulk == rset.bulk
+                    @test module_meta.control.length == length(gAA.control) && module_meta.trace.length == length(rAA.trace)
+                    mktempdir() do dir
+                        inputs_entry = ReactiveKernels.cpp_entry(ReactiveKernelMethods.resolved_kernel(EAg.entry_inputs;
+                            bindings = EAg.entry_inputs_bindings); want = :result, name = :online_inputs)
+                        ReactiveKernelMethods.wasm_sources(dir, [inputs_entry]; inputs = module_inputs, meta = module_meta)
+                        page = read(joinpath(dir, "meta.mjs"), String)
+                        @test all(k -> occursin(k, page), ("chart_family", "control", "trace", "per_chain", "g_div"))
+                    end
                     @test all(k -> isequal(gAB[k], sB[k]), EXT_RD.ONLINE_STATE)
                     @test rAA.finished && !isequal(gAA.X, gAB.X)
                 end
@@ -1922,6 +1966,25 @@ end
                     @test EXT_IN.online_default_control(tl, few) == [0.0; packed[2:end]]
                     @test EXT_IN.online_min_rows(tl, few) == 2 * (1 + K)
                 end
+                # a page's layout of a control names the numbers where the chart's packing puts them: with and without
+                # centre features, and past the shared values up to which slopes and factor are dense
+                parts_of(family, control, J, p) = ReactiveKernelMethods.unpack_layout(ReactiveKernelMethods.packed_layout(
+                    EXT_IN.online_control_parts(family, control, J, p)), control)
+                layout_rng = Xoshiro(81)
+                for (J, p) in ((5, 2), (2, 4), (3, 0), (6, P_ONLINE.DENSE_SHARED_LIMIT + 1)), F in (0, 2)
+                    K = min(3, J)
+                    numbers(n...) = randn(layout_rng, n...)
+                    packed_parts = (; dl = numbers(J), UF = numbers(J, K), e = numbers(J),
+                                    B = numbers(EXT_IN.few_slope_rows(J, p), EXT_IN.few_predictors(J, p)), m = numbers(p),
+                                    Lp = numbers(p, EXT_IN.few_factor_columns(p)), DF = numbers(J, F))
+                    named = parts_of(few, EXT_IN.few_control_pack_features(
+                        zeros(EXT_IN.few_control_length(J, K, p, F)), packed_parts...), J, p)
+                    @test named.flag == 1 && all(k -> named[k] == packed_parts[k], keys(packed_parts))
+                    @test F == 0 || named.feature_count == F
+                end
+                effects_chart = some_chart(layout_rng, 5, 3)
+                named_effects = parts_of(P_ONLINE.EffectChartFamily(), [1.0; P_ONLINE.chart_vector(effects_chart)], 5, 3)
+                @test all(k -> named_effects[k] == getfield(effects_chart, k), (:d, :beta, :rho, :m, :L))
                 own(m, family = P_ONLINE.EffectChartFamily()) =
                     P_ONLINE.online_entry_inputs(EXT_IN.layout_only_target(m), settings; data = m.data, family)
                 @test mr5.layout !== nothing && mr7.layout !== nothing

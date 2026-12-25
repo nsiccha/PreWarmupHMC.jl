@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.82
+
+- **Compiling the emitted C++ of an entry that fits a chart now needs Eigen's headers** (tested with 5.0.1, the
+  `include/eigen3` of Eigen_jll): pass them with `-isystem`. Until now `-DRK_CPP_MATVEC_LOOP` alone avoided them. These
+  entries cannot be exported to plain C for now.
+- The warm-up's eigenproblems, QR factorizations and least squares are each target's library now (LAPACK, `jnp.linalg`,
+  Eigen) through ReactiveKernels, instead of loops written here. `few_qr`, `few_lstsq` and `online_eigen` are gone. Fits
+  agree with the earlier ones to rounding, so a run can take another path from the same seed.
+- Charts now fit shared parameters on very different scales accurately. Before, the fitted covariance was off by about
+  1e-9 where the parameters' standard deviations differed by a factor of 1e4, and by 10 % or more at 1e8.
+- The metric no longer takes a direction in which the points or their gradients do not vary. With fewer points than
+  coordinates, as at a cold start, the variance along such a direction was the ratio of two rounding errors, 1e8 for
+  example, and the first step sizes were far too small. In a model with 8 coordinates this hit about one cold start of
+  four chains in ten. Where half the chains could not move, such a run could fail to end.
+- New: `Target(t; density = f -> ...)` gives a target another log density around its own, on every replicate too, and still
+  prepares the model before the first call.
+- New: `online_wasm_sources(dir, E; entries, inputs, meta)` writes the browser module of the resumable entries: its C++, the
+  fixed inputs, and the layouts of the packed chart and trace. Until now a page repeated these by hand.
+
 ## 0.1.81
 
 - A chart run whose learning ends without a chart now says so. Until now it sampled in the model's own coordinates while

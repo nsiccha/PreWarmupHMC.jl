@@ -164,7 +164,7 @@ end
     @test maximum(abs, small[2:end-1, 1]) < 1e-7
     # Without a feature the same ridge rows also regularize the padded QR solve.
     A = ext.few_ridge_rows(hcat(ws, Ts), Ts, ws, ridge)
-    plain = ext.few_lstsq(A, ext.few_pad_rows(fill(3.0, nsmall, 1), size(A, 1)))
+    plain = ext.few_least_squares(A, ext.few_pad_rows(fill(3.0, nsmall, 1), size(A, 1)))
     @test vec(plain) ≈ [3.0; zeros(psmall)] atol = 1e-7
     msmall, Lsmall = ext.few_gaussian(Ts, -Ts, ws, support)
     @test msmall ≈ zeros(psmall) atol = 1e-10

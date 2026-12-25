@@ -17,72 +17,23 @@
 # All of it also emits to ReactiveKernels' portable C++ (and from there to C) when the model is bound as RK graphs
 # (bench/online_cpp_check.jl). Many helpers read and write single elements because that emission did not translate
 # slices, `sort`, `clamp` or integer powers when they were written. It does now: write a new helper in the form its
-# mathematics has. JAX still cannot sort values a method computed, or take their median.
+# mathematics has.
 
 using PreWarmupHMC: Chart, ONLINE_GRID, FULL_STEP
 using PreWarmupHMC: online_implied, online_own_next, online_chart_steps
 using LinearAlgebra: I
 
-# ---------------------------------------------------------------- small dense linear algebra, written out
+# ---------------------------------------------------------------- small dense linear algebra
+#
+# Eigenproblems, QR and least squares are each target's library (LAPACK, jnp.linalg, Eigen) through ReactiveKernels'
+# `rk_try_...`. Where a matrix has an entry that is not finite, the factors are NaN and so is the fit. No call checks for
+# that itself: a chart is taken only if its loss is finite (`online_select_chart`), and `online_gaussian` keeps the old
+# Gaussian.
 
-# Eigenvalues and eigenvectors (columns) of a symmetric matrix by cyclic Jacobi rotations, until every off-diagonal
-# entry is below 1e-15 of the largest diagonal one or 60 sweeps have run.
-@traceable function online_eigen(S)
-    n = size(S, 1)
-    A = zeros(n, n)
-    V = zeros(n, n)
-    for i in 1:n
-        for j in 1:n
-            A[i, j] = 0.5 * (S[i, j] + S[j, i])
-        end
-        V[i, i] = 1.0
-    end
-    sweeps = 0
-    off = 1.0
-    scale = 0.0
-    for i in 1:n
-        scale = max(scale, abs(A[i, i]))
-    end
-    while (sweeps < 60) & (off > 0.0)
-        off = 0.0
-        for p in 1:n-1
-            for q in p+1:n
-                apq = A[p, q]
-                if abs(apq) > 1e-15 * scale
-                    off = max(off, abs(apq))
-                    theta = (A[q, q] - A[p, p]) / (2 * apq)
-                    t = (theta >= 0 ? 1.0 : -1.0) / (abs(theta) + sqrt(theta * theta + 1))
-                    c = 1 / sqrt(t * t + 1)
-                    s = t * c
-                    for k in 1:n
-                        akp = A[k, p]
-                        akq = A[k, q]
-                        A[k, p] = c * akp - s * akq
-                        A[k, q] = s * akp + c * akq
-                    end
-                    for k in 1:n
-                        apk = A[p, k]
-                        aqk = A[q, k]
-                        A[p, k] = c * apk - s * aqk
-                        A[q, k] = s * apk + c * aqk
-                    end
-                    for k in 1:n
-                        vkp = V[k, p]
-                        vkq = V[k, q]
-                        V[k, p] = c * vkp - s * vkq
-                        V[k, q] = s * vkp + c * vkq
-                    end
-                end
-            end
-        end
-        sweeps += 1
-    end
-    ev = zeros(n)
-    for i in 1:n
-        ev[i] = A[i, i]
-    end
-    (ev, V)
-end
+# The scale each row and column of a covariance is divided by before its eigenvalues are taken: its standard deviation,
+# 1 where that is not positive. An eigenvalue is accurate to rounding of the largest one only, so without this the fit
+# of a parameter on a scale 1e6 times smaller than another's would be lost.
+@traceable online_scales(C) = [C[k, k] > 0 ? sqrt(C[k, k]) : 1.0 for k in 1:size(C, 1)]
 
 # The lower Cholesky factor, NaN where the matrix is not positive definite.
 @traceable function online_cholesky(S)
@@ -1510,7 +1461,11 @@ end
             V[k, l] = ckl + lambda_bam * ckl
         end
     end
-    e1 = online_eigen(V)
+    # In units of `r` the solution S of S U S + S = V is S[k, l] / (r[k] r[l]).
+    r = online_scales(V)
+    V = V ./ (r .* transpose(r))
+    U = U .* (r .* transpose(r))
+    e1 = rk_try_symmetric_eigen(V)
     ev = e1[1]
     Q = e1[2]
     Vh = zeros(p, p)
@@ -1543,7 +1498,7 @@ end
             M[k, l] = s
         end
     end
-    e2 = online_eigen(M)
+    e2 = rk_try_symmetric_eigen(M)
     ea = e2[1]
     R = e2[2]
     mid = zeros(p, p)
@@ -1579,7 +1534,7 @@ end
     S = zeros(p, p)
     for k in 1:p
         for l in 1:p
-            S[k, l] = 0.5 * (S2[k, l] + S2[l, k])
+            S[k, l] = 0.5 * (S2[k, l] + S2[l, k]) * r[k] * r[l]
         end
     end
     m = zeros(p)
