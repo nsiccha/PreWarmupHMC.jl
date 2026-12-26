@@ -678,7 +678,8 @@ function _few_frame_prepare!(s::FewFrameState)
     lock(s.guard) do
         p = s.prepared[]
         if p === nothing
-            p = prepare_with_data(few_frame_method(few_method_inputs(s.target, s.Kb; slots = s.slots), (;)))
+            q = few_method_inputs(s.target, s.Kb; slots = s.slots, cache = s.cache)
+            p = prepare_with_data(few_frame_method(q, (;)))
             s.prepared[] = p
         end
         p
@@ -902,8 +903,8 @@ function online_closed_chart_bindings(@nospecialize(t::Target), family::FewChart
     K, L = few_family_width(t, family), family.levels
     nf = PreWarmupHMC.control_width(t, family.centre_slots)
     compact = PreWarmupHMC.compact_centres(t)
-    frame_features = few_frame_features(model, compact && nf == 0)
     compact && (model = few_closed_stream(model, PreWarmupHMC.centre_width(t)))
+    frame_features = few_frame_features(model, compact && nf == 0)
     record = few_record_for_width(nf)
     effects, shared, form = collect(Int, t.effects), collect(Int, t.shared), collect(Float64, t.form)
     native = online_bindings(t)

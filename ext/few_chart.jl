@@ -271,7 +271,7 @@ end
 
 @traceable function few_feature_location(e, D, F)
     out = copy(e)
-    for k in 1:size(D, 2)
+    for k in 1:size(F, 2)
         for j in 1:length(e)
             out[j] = out[j] + online_feature_term(D[j, k], F[j, k])
         end
@@ -279,9 +279,9 @@ end
     out
 end
 
-@traceable function few_feature_cotangents(cbar, D)
-    out = zeros(size(D, 1), size(D, 2))
-    for k in 1:size(D, 2)
+@traceable function few_feature_cotangents(cbar, D, n)
+    out = zeros(size(D, 1), n)
+    for k in 1:n
         for j in 1:size(D, 1)
             out[j, k] = cbar[j] * D[j, k]
         end
@@ -1470,7 +1470,7 @@ end
     f = lp + volume
     cot = few_cotangents(gx, s, fe, form, B, dg, h, A, Lg, w, beta, way[2], way[3], way[4], way[5], effects)
     pulled = pullback(q, cot[2], cot[3], 0.0, data)
-    CF = few_feature_cotangents(cot[5], DF)
+    CF = few_feature_cotangents(cot[5], DF, size(F, 2))
     feature_pulled = feature_pullback(q, CF, data)
     gq = online_chart_gradient(gx, cot[1], pulled .+ feature_pulled, cot[4], effects, shared)
     g = online_frame_gradient(gq, cL, shared)
@@ -1632,7 +1632,7 @@ FewChart(dl, UF, e, B, m, Lp) = FewChart(dl, UF, e, B, m, Lp, zeros(length(e), 0
 
 # The frame and the refit are also used independently by native entries.
 # In L levels, each level has its own block of `directions` columns in UF.
-function few_method_inputs(@nospecialize(t::Target), directions, bindings = online_bindings(t); slots = 8)
+function few_method_inputs(@nospecialize(t::Target), directions, bindings = online_bindings(t); slots = 8, cache = nothing)
     J, p, d = length(t.effects), length(t.shared), dimension(t)
     L = PreWarmupHMC.centre_level_count(t)
     K = L * Int(directions)
@@ -1642,11 +1642,11 @@ function few_method_inputs(@nospecialize(t::Target), directions, bindings = onli
     # Empty feature operations are already closed kernels, so existing
     # no-feature methods still emit with their original model bindings.
     !compact && nf == 0 && (b = merge(b, few_feature_kernels(t, (;), true)))
-    frame_features = few_frame_features(compact && nf > 0 ? bindings : b, compact && nf == 0)
-    pool = compact && nf > 0 ? PreWarmupHMC.centre_width(t) : 0     # the columns the frame picks a compact chart's from
+    nfeatures = compact ? div(nf, 2) : nf
+    frame_features = compact && nf > 0 ? few_slot_bindings(bindings, b, cache) : few_frame_features(b, compact)
     effects, shared, form = collect(Int, t.effects), collect(Int, t.shared), collect(Float64, t.form)
     candidates = !isempty(PreWarmupHMC.centre_candidate_names(t))
-    (; J, p, d, K, L, nf, b, frame_features, pool, effects, shared, form, candidates, compact,
+    (; J, p, d, K, L, nf, b, frame_features, nfeatures, effects, shared, form, candidates, compact,
        levels = L == 1 ? (1:J,) : t.centres.levels)
 end
 
@@ -1657,17 +1657,16 @@ function few_method_chart(q)
     (; dl = c[1], UF = zeros(J, K), e = c[3], B = c[4], DF = c[7], cm = c[5], cL = c[6])
 end
 
-# The features the frame calls: the model's own, also in a compact chart, whose slots the frame itself picks. A compact
-# chart without slots (`empty`) reads none.
+# A compact chart without slots reads no features.
 few_frame_features(model, empty) = empty ?
     (; features = PureKernel(few_empty_features; have = (:q, :data), want = :out),
        feature_pullback = PureKernel(few_empty_feature_pullback; have = (:q, :C, :data), want = :out)) :
     (; model.features, model.feature_pullback)
 
 function few_frame_method(q, data, chart = few_method_chart(q))
-    (; J, p, d, K, L, nf, b, frame_features, pool, effects, shared, form) = q
-    kernel = L == 1 && !q.compact ? few_frame_point : few_level_kernels(L, pool > 0).frame
-    hints = L == 1 && !q.compact ? few_frame_hints(J, K, p, d, nf) : few_level_frame_hints(L, J, K, p, d, nf, pool)
+    (; J, p, d, K, L, nf, b, frame_features, nfeatures, effects, shared, form) = q
+    kernel = L == 1 && !q.compact ? few_frame_point : few_level_kernels(L, q.compact && nf > 0).frame
+    hints = L == 1 && !q.compact ? few_frame_hints(J, K, p, d, nf) : few_level_frame_hints(L, J, K, p, d, nfeatures)
     # the model's single-point functions in place: the frame runs at every leapfrog step
     compile_state_transition(kernel, online_evaluate!,
         (; r = zeros(d), chart..., effects, shared, form, data);
@@ -1722,7 +1721,7 @@ function few_methods(@nospecialize(t::Target); directions::Integer = 8, rows::In
     frame = few_frame_method(q, data, chart)
     inverse = compile_state_transition(q.compact ? few_inverse_compact : few_inverse_point, online_evaluate!,
         (; x = zeros(d), chart..., effects, shared, form, data);
-        bindings = (; prior = b.prior, features = b.features), hints = few_inverse_hints(J, K, p, d, nf), outputs = (:r, :q))
+        bindings = (; prior = b.prior, features = b.features), hints = few_inverse_hints(J, K, p, d, q.nfeatures), outputs = (:r, :q))
     N = Int(rows)
     refit = few_refit_method(t, q, N, data, slots)
     prepared(m) = prepare ? prepare_with_data(m) : nothing

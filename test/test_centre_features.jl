@@ -1309,6 +1309,8 @@ end
     @test PreWarmupHMC.centre_picks(t, got[1]) == PreWarmupHMC.centre_picks(t, control)
     learned = fc(control)
     R, F, G = native.frame_rows(X, GX, lp, learned)
+    value, gradient = call(closed.vg_frame, R[1, :], learned)
+    @test value ≈ F[1] && gradient ≈ G[1, :]
     @test all(map(≈, Tuple(call(closed.frame_rows, X, GX, lp, learned)), (R, F, G)))
     @test all(map(≈, Tuple(call(closed.model_rows, R, G, F, learned)), (X, GX, lp)))
     @test call(closed.sits, X, learned) && call(closed.model_points, R, learned) ≈ X

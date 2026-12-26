@@ -11,7 +11,7 @@ end
 @traceable function few_stream_values(F, DF)
     J = size(DF, 1)
     h = div(size(DF, 2), 2)
-    out = zeros(J, 2 * h)
+    out = zeros(J, h)
     for k in 1:h
         for j in 1:J
             v = DF[j, h + k]
@@ -189,7 +189,7 @@ function few_stream_definitions(names, features, pullback, width)
     :(function $reverse_rows(X, C, DF, data)
         out = zeros(size(X, 1), size(X, 2))
         for b in 1:size(X, 1)
-            g = $back(few_row(X, b), few_feature_cotangents(few_row(C, b), DF), DF, data)
+            g = $back(few_row(X, b), few_feature_cotangents(few_row(C, b), DF, div(size(DF, 2), 2)), DF, data)
             for i in 1:size(X, 2)
                 out[b, i] = g[i]
             end
@@ -264,4 +264,124 @@ function few_closed_stream(model, width)
                     feature_pullback_rows = binding(fns.reverse_rows, :X, :C, :DF, :data),
                     candidate_fit = binding(fns.fit, :acc, :X, :Z, :G, :S, :T, :w, :Kb, :idx, :offset, :chains,
                                             :cells, :counts, :declared, :slots, :W, :ridge, :omega, :data)))
+end
+
+# For a model query the chosen columns are just another scatter plan over the same
+# borrowed values and reverse buffers. Keep the query's order (including a value
+# used both directly and logged). A missing feature of a cell stays zero.
+struct FewQuerySlots
+    values!::PreWarmupHMC.PreparedCentreValues
+    logs::Bool
+end
+
+function few_query_slots(v::PreWarmupHMC.PreparedCentreValues, ids)
+    slots = similar(v.slots)
+    logs = false
+    for (i, block) in enumerate(v.blocks)
+        sl = slots[i] = PreWarmupHMC.CentreSlot[]
+        isempty(block) && continue
+        columns = Dict{Int,Int}()
+        for k in axes(ids, 2)
+            id = ids[first(block), k]
+            # Fitted picks are per cell. A supplied chart may pick per effect.
+            all(j -> ids[j, k] == id, block) || return nothing
+            if id >= 1
+                haskey(columns, Int(id)) && return nothing
+                columns[Int(id)] = k
+            end
+        end
+        for (id, at, logged) in v.slots[i]
+            k = get(columns, id, 0)
+            k == 0 && continue
+            push!(sl, (k, at, logged))
+            logs |= logged
+        end
+    end
+    FewQuerySlots(PreWarmupHMC.PreparedCentreValues(v.query, v.single, v.blocks, slots), logs)
+end
+
+# A hand-written callback takes the full pool. Use the same selection as the
+# closed kernels, applied once to linear indices instead of to every new point.
+struct FewPoolSlots
+    pool::Matrix{Float64}
+    indices::Matrix{Int}
+end
+
+# A worker's frame already versions its private chart in few_frame_chart!.
+# Standalone few_frame callers can change DF in place, so compare the IDs
+# themselves there. A change to the slopes alone keeps the same plan.
+mutable struct FewSlotBinding{B} <: Function
+    binding::B
+    cache::Union{Nothing,FewChartCache}
+    version::Int
+    ids::Matrix{Float64}
+    plan::Union{Nothing,FewQuerySlots,FewPoolSlots}
+end
+FewSlotBinding(b, cache = nothing) = FewSlotBinding(b, cache, -1, zeros(0, 0), nothing)
+
+few_slot_query(b::NativeFeatures) = b.values!
+few_slot_query(b::NativeFeaturePullback) =
+    b.pullback! isa PreWarmupHMC.PreparedCentrePullback ? b.pullback!.values! : nothing
+
+function few_slots!(f::FewSlotBinding, DF)
+    cache = f.cache
+    cache !== nothing && f.version == cache.version && return f.plan
+    J, h = size(DF, 1), div(size(DF, 2), 2)
+    ids = view(DF, :, h+1:2h)
+    if f.plan === nothing || f.ids != ids
+        read! = few_slot_query(f.binding)
+        plan = read! isa PreWarmupHMC.PreparedCentreValues ? few_query_slots(read!, ids) : nothing
+        if plan === nothing
+            pool = zeros(J, f.binding.F)
+            indices = few_stream_values(reshape(1:length(pool), size(pool)), DF)
+            plan = FewPoolSlots(pool, Int.(indices))
+        end
+        f.ids = copy(ids)
+        f.plan = plan
+    end
+    cache === nothing || (f.version = cache.version)
+    f.plan
+end
+
+function (f::FewSlotBinding{NativeFeatures})(dest, q, DF, data)
+    plan = few_slots!(f, DF)
+    if plan isa FewQuerySlots
+        plan.values!(dest, q)
+    else
+        fill!(plan.pool, 0.0)
+        _native_fill!(f.binding.values!, plan.pool, q)
+        for i in eachindex(dest, plan.indices)
+            j = plan.indices[i]
+            dest[i] = j == 0 ? 0.0 : plan.pool[j]
+        end
+    end
+    dest
+end
+
+function (f::FewSlotBinding{NativeFeaturePullback})(dest, x, C, DF, data)
+    plan = few_slots!(f, DF)
+    fill!(dest, 0.0)
+    if plan isa FewQuerySlots
+        back! = f.binding.pullback!::PreWarmupHMC.PreparedCentrePullback
+        PreWarmupHMC._centre_pullback!(back!, dest, x, C, plan.values!, plan.logs)
+    else
+        # The seed is read-only to the callback. Every selected entry is
+        # overwritten, and a new selection starts with a fresh zero pool.
+        for i in eachindex(C, plan.indices)
+            j = plan.indices[i]
+            j == 0 || (plan.pool[j] = C[i])
+        end
+        _native_fill!(f.binding.pullback!, dest, x, plan.pool)
+    end
+    dest
+end
+
+# The interpreter and emitted graphs use the point bindings from few_stream_definitions.
+# In a prepared Julia frame write their results straight into the method's buffers.
+function few_slot_bindings(model, stream, cache)
+    values, back = model.features, model.feature_pullback
+    values isa NativeFeatures && back isa NativeFeaturePullback || return few_frame_features(stream, false)
+    binding(name, b) = BlackBoxKernel(name; native = NativeBinding(getproperty(stream, name);
+        prepare_into = (_...) -> FewSlotBinding(b, cache)))
+    (; features = binding(:features, values), feature_pullback = binding(:feature_pullback, back))
 end

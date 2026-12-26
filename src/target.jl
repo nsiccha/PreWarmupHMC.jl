@@ -872,11 +872,11 @@ mutable struct PreparedCentrePullback <: Function
     values!::PreparedCentreValues
     logs::Bool
 end
-function (p::PreparedCentrePullback)(out, x, c)
+(p::PreparedCentrePullback)(out, x, c) = _centre_pullback!(p, out, x, c, p.values!, p.logs)
+function _centre_pullback!(p::PreparedCentrePullback, out, x, c, v::PreparedCentreValues, logs::Bool)
     ensure_prepared!(p.state)
-    v = p.values!
     Base.invokelatest(_centre_pullback!, out, x, c, v.blocks, v.slots, p.prepared, p.buffers,
-                      p.logs ? v.query : nothing, p.exemplar, Val(v.single))
+                      logs ? v.query : nothing, p.exemplar, Val(v.single))
 end
 
 function _centre_pullback!(out, x, c, blocks, slots, prepared, buffers, query, exemplar,

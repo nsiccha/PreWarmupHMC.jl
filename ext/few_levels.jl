@@ -218,31 +218,20 @@ few_row_features(at, compact) = compact ? :(feature_rows($at, e, DF, data)) : :(
 few_row_feature_pullback(at, C, compact) =
     compact ? :(feature_pullback_rows($at, $C, DF, data)) : :(feature_pullback_rows($at, $C, data))
 
-# The frame runs at every leapfrog step, so its features are the model's own functions of one point, whose storage a
-# prepared method reuses. In a compact chart they read the whole pool: the frame then picks the slots its control names,
-# and puts their cotangents back into the pool's columns.
+# The frame uses the same slot-aware point bindings as the row maps. In a compact chart
+# only the first half of DF contains slopes, the second half tells the bindings what to read.
 function few_level_frame_kernel(L, compact)
-    function features!(body, F, at, k)
-        compact || return push!(body, :($F = features($at, data)))
-        pool = Symbol(:pool_, k)
-        push!(body, :($pool = features($at, data)), :($F = few_stream_values($pool, DF)))
-    end
-    function feature_pullback!(body, out, CF, k)
-        compact || return push!(body, :($out = feature_pullback(x, $CF, data)))
-        pool, seeds = Symbol(:pool_, k), Symbol(:seeds_, k)
-        push!(body, :($seeds = few_stream_seeds($CF, DF, size($pool, 2))), :($out = feature_pullback(x, $seeds, data)))
-    end
+    slots = compact ? (:DF,) : ()
     b = Any[:(q = online_unwhiten(r, cm, cL, shared)), :(theta = online_theta(q, shared)), :(pr = prior(q, data)),
             :(mu = pr[1]), :(ls = pr[2]), :(sf = few_scales(ls, form)), :(s = sf[1]), :(fe = sf[2])]
     at = :q
     for k in 1:L-1
         Fk, xk = Symbol(:F_, k), Symbol(:x_, k)
-        features!(b, Fk, at, k)
-        push!(b, :($xk = few_point_at(q, mu, s, fe, theta, form, dl, UF, e, B, DF, $Fk, effects)))
+        push!(b, :($Fk = features($at, $(slots...), data)),
+              :($xk = few_point_at(q, mu, s, fe, theta, form, dl, UF, e, B, DF, $Fk, effects)))
         at = xk
     end
-    features!(b, :F, at, L)
-    push!(b, :(ef = few_feature_location(e, DF, F)),
+    push!(b, :(F = features($at, $(slots...), data)), :(ef = few_feature_location(e, DF, F)),
           :(parts = few_parts(s, theta, dl, UF, ef, B)), :(dg = parts[2]), :(h = parts[3]),
           :(A = parts[4]), :(Lg = parts[5]), :(w = parts[6]), :(beta = parts[7]), :(a = parts[8]),
           :(way = few_to_model(q, mu, fe, form, a, h, A, Lg, effects)), :(x = way[1]),
@@ -253,15 +242,15 @@ function few_level_frame_kernel(L, compact)
     g = :gx
     for k in 1:L-1
         cot, CF, fp, gk = Symbol(:cot_, k), Symbol(:CF_, k), Symbol(:fp_, k), Symbol(:gx_, k)
-        push!(b, :($cot = $(cotangents(g))), :($CF = few_feature_cotangents($cot[5], DF)))
-        feature_pullback!(b, fp, CF, k)
-        push!(b, :($gk = few_effects_added(gx, $fp, effects)))
+        push!(b, :($cot = $(cotangents(g))), :($CF = few_feature_cotangents($cot[5], DF, size(F, 2))),
+              :($fp = feature_pullback(x, $CF, $(slots...), data)),
+              :($gk = few_effects_added(gx, $fp, effects)))
         g = gk
     end
     push!(b, :(cot = $(cotangents(g))), :(pulled = pullback(q, cot[2], cot[3], 0.0, data)),
-          :(CF = few_feature_cotangents(cot[5], DF)))
-    feature_pullback!(b, :feature_pulled, :CF, L)
-    push!(b, :(gq = online_chart_gradient(gx, cot[1], pulled .+ feature_pulled, cot[4], effects, shared)),
+          :(CF = few_feature_cotangents(cot[5], DF, size(F, 2))),
+          :(feature_pulled = feature_pullback(x, CF, $(slots...), data)),
+          :(gq = online_chart_gradient(gx, cot[1], pulled .+ feature_pulled, cot[4], effects, shared)),
           :(g = online_frame_gradient(gq, cL, shared)))
     few_level_kernel(:few_frame_point_levels,
                      (:r, :dl, :UF, :e, :B, :DF, :cm, :cL, :effects, :shared, :form, :data, :prior, :density, :pullback,
@@ -412,12 +401,9 @@ function few_level_kernels(L::Int, compact = false)
 end
 
 # The kernels' exemplars of the passes' values (`hints`), beyond the one-level kernels'.
-function few_level_frame_hints(L, J, K, p, d, nf, pool)
+function few_level_frame_hints(L, J, K, p, d, nf)
     v, e = zeros(d), zeros(J)
     extra = Pair{Symbol,Any}[]
-    for k in 1:(pool == 0 ? 0 : L)
-        push!(extra, Symbol(:pool_, k) => zeros(J, pool), Symbol(:seeds_, k) => zeros(J, pool))
-    end
     for k in 1:L-1
         push!(extra, Symbol(:F_, k) => few_feature_values_hint(J, nf), Symbol(:x_, k) => v,
               Symbol(:cot_, k) => (e, e, e, zeros(p), e), Symbol(:CF_, k) => zeros(J, nf), Symbol(:fp_, k) => v,

@@ -238,6 +238,60 @@ end
         @test dot(out, v) ≈ (rise(1e-6) - rise(-1e-6)) / 2e-6 rtol = 1e-6
         @test f != oracle(g, points[1], cold)
         @test warmed_bytes(x -> oracle(out, x, control), points) == 0
+        if compact
+            # Reuse the same arrays across changes of slots, including a scalar
+            # used both directly and logged, a vector and a cell with no picks.
+            bindings = ext.online_bindings(t)
+            forward = ext.FewSlotBinding(bindings.features)
+            reverse = ext.FewSlotBinding(bindings.feature_pullback)
+            h = div(nf, 2)
+            values, seed = zeros(J, h), C[:, 1:h]
+            ids = view(slopes, :, h+1:nf)
+            function check_slots(x)
+                pool = bindings.features(x, (;))
+                expected = ext.few_stream_values(pool, slopes)
+                @test size(expected) == (J, h)
+                @test forward(values, x, slopes, (;)) == expected
+                full = ext.few_stream_seeds(seed, slopes, F)
+                @test reverse(out, x, seed, slopes, (;)) ≈ bindings.feature_pullback(x, full, (;))
+            end
+            check_slots(points[1])
+            @test forward.plan isa ext.FewQuerySlots && reverse.plan isa ext.FewQuerySlots
+            @test length.(forward.plan.values!.slots) == [2, 0]
+            kept = forward.plan
+            slopes[:, 1] .*= -1
+            check_slots(points[2])
+            @test forward.plan === kept
+            slots = sort([findfirst(==(name), names) for name in (:s2, Symbol("log(s2)"))])
+            ids[:, 1:2] .= slots'
+            check_slots(points[1])
+            @test forward.plan !== kept && reverse.plan.logs
+            @test warmed_bytes(x -> reverse(out, x, seed, slopes, (;)), points) == 0
+            # A sampler's private plan follows the version of its unpacked
+            # chart, even when the caller edits the same control in place.
+            old = copy(control)
+            control .= ext.few_control_pack_features(cold, fill(0.3, J), zeros(J, K), chart.e, chart.B,
+                                                     chart.m, chart.Lp, slopes)
+            fresh = ext.NativeFrameOracle(P.segment_online_nuts(t; family, max_depth = 3).frame)
+            changed = fresh(g, points[1], control)
+            @test oracle(out, points[1], control) == changed != f
+            @test out == g
+            @test warmed_bytes(x -> oracle(out, x, control), points) == 0
+            control .= old
+            @test oracle(out, points[1], control) == f
+            @test fresh(g, points[1], control) == f && out == g
+
+            # A user-supplied chart can select different columns within one
+            # cell. Its dense fallback must not keep seeds of a previous call.
+            ids[1, 2] = 0
+            check_slots(points[2])
+            @test forward.plan isa ext.FewPoolSlots
+            seed .*= -2
+            check_slots(points[1])
+            fill!(ids, 0)
+            check_slots(points[2])
+            @test iszero(values) && iszero(out)
+        end
     end
     # A pool of any width: past 31 entries Julia's own `map` over a tuple allocates.
     wide = ntuple(i -> isodd(i) ? Float64(i) : fill(Float64(i), 2), 40)
