@@ -21,7 +21,8 @@ using ReactiveKernelMethods: @kernel, PureKernel
 isdefined(@__MODULE__, :EIGEN) || include(joinpath(@__DIR__, "eigen.jl"))
 
 # ------------------------------------------------------------------------------------------------- the model as graphs
-@traceable function toyc_vg(x)
+# The refit cost benchmark adds p - 2 independent standard normals before the effects.
+@traceable function toy_shared_vg(x, p)
     n = length(x)
     m = x[1]
     tl = x[2]
@@ -30,9 +31,13 @@ isdefined(@__MODULE__, :EIGEN) || include(joinpath(@__DIR__, "eigen.jl"))
     g = zeros(n)
     g1 = -m / 25
     g2 = -tl
-    for i in 3:n
+    for i in 3:p
+        lp = lp - 0.5 * x[i]^2
+        g[i] = -x[i]
+    end
+    for i in p+1:n
         z = x[i] - m
-        y = i - 2.0
+        y = i - p
         lp = lp - 0.5 * z^2 / tau2 - tl + y * x[i] - exp(x[i])
         g[i] = -z / tau2 + y - exp(x[i])
         g1 = g1 + z / tau2
@@ -42,6 +47,7 @@ isdefined(@__MODULE__, :EIGEN) || include(joinpath(@__DIR__, "eigen.jl"))
     g[2] = g2
     (lp, g)
 end
+@traceable toyc_vg(x) = toy_shared_vg(x, 2)
 @traceable function toyc_prior_f(q)
     n = length(q)
     mu = zeros(n - 2)
@@ -60,9 +66,9 @@ end
     end
     out
 end
-@traceable function toyc_prior_rows_f(X)
+@traceable function toy_shared_prior_rows(X, p)
     N = size(X, 1)
-    J = size(X, 2) - 2
+    J = size(X, 2) - p
     MU = zeros(N, J)
     LS = zeros(N, J)
     for b in 1:N
@@ -73,6 +79,7 @@ end
     end
     (MU, LS, zeros(N))
 end
+@traceable toyc_prior_rows_f(X) = toy_shared_prior_rows(X, 2)
 @traceable function toyc_pull_rows(X, CMU, CLS)
     N = size(X, 1)
     OUT = zeros(N, size(X, 2))
@@ -127,11 +134,13 @@ const TOYC_TYPED_BINDINGS =
 
 # The same model as the plain Julia's `Target` takes it, for building the methods (their bindings are replaced by the
 # graphs above when emitted or run closed).
-function toyc_target(J; typed = false)
-    density(g, x) = (r = toyc_vg(x); g .= r[2]; typed ? r[1] + Float32(x[1] / 3) : r[1])
+function toyc_target(J; typed = false, p = 2)
+    p >= 2 || throw(ArgumentError("the toy needs at least mu and log_tau as shared parameters"))
+    density(g, x) = (r = toy_shared_vg(x, p); g .= r[2]; typed ? r[1] + Float32(x[1] / 3) : r[1])
     prior(mu, ls, q) = (mu .= q[1]; ls .= q[2]; 0.0)
     pullback(out, q, cmu, cls, clambda) = (fill!(out, 0.0); out[1] = sum(cmu); out[2] = sum(cls); nothing)
-    PreWarmupHMC.Target(["mu"; "log_tau"; ["theta[$j]" for j in 1:J]], collect(3:J+2), ones(J), density, prior, pullback)
+    names = ["mu"; "log_tau"; ["z[$k]" for k in 1:p-2]; ["theta[$j]" for j in 1:J]]
+    PreWarmupHMC.Target(names, collect(p+1:p+J), ones(J), density, prior, pullback)
 end
 
 # ------------------------------------------------------------------------------------------------ the record ABI
