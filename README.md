@@ -237,6 +237,17 @@ end
 state, draws = warmup(entries, seeds, PreWarmupHMC.online_start(entries, x0[:, 1:16]))
 ```
 
+To reuse the rolling window and saved draws, give the run its own entries and change `online_step` above to
+`online_step!`. The slice of `kept_X` already copies the draws to keep. The call consumes the state and can
+reuse other report arrays on the next call. Save a checkpoint between calls and resume from it if a call
+fails. Use the original `online_step` when you need independent states. The WarmupHMC chart route reuses
+the arrays automatically, including when chains run in groups.
+
+With grouped entries, `online_coordinate!` applies the same updates after the groups join. For C++ and JAX,
+see the docstring of `PreWarmupHMC.online_barrier_entries` and the [JAX host helper](python/history.py).
+For WebAssembly, `online_wasm_sources(dir, entries; staged = true)` includes the
+[browser helper](js/history.mjs). Both helpers write the batch before a refit or convergence check reads it.
+
 Inside the loop, `PreWarmupHMC.centre_picks(model, reports)` gives each cell's proposed names at a refit,
 even if the sampler rejects the chart. With candidate slots it returns `nothing` between refits.
 `PreWarmupHMC.centre_picks(model, state.control)` gives the names with nonzero coefficients in the active chart.

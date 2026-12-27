@@ -1,7 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.1.83
 
+- The chart route now updates the rolling window and saved draws in place, including in runs with several
+  chain groups. Checkpoints still contain both histories. For the same behavior in Julia, use `online_step!`
+  or `online_coordinate!` on a run's private state and copy any draws or reports you want to keep.
+- `online_barrier_entries` gives C++ and JAX hosts the group, history and coordinator entries. The optional
+  `staged = true` mode of `online_wasm_sources` writes these entries and a browser helper. Hosts apply the
+  writes before the coordinator reads them in the same call. The original entries remain available.
+- Compact charts evaluate gradients using the selected centre columns. Fitting still considers all candidates.
 - Native few-directions chart refits with automatic candidates and more than 16 centre columns can use the
   chain groups' Julia threads while the chains wait. The refit reuses candidate buffers and QR factors for
   identical regressions. For standalone entries, use `refit_tasks` on `online_entries` (default 1).

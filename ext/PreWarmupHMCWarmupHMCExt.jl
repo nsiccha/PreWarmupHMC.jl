@@ -136,11 +136,9 @@ end
 carried_gradients(targets, carried) =
     carried.GD === nothing ? (draw_gradients(targets, carried.D), size(carried.D, 2)) : (carried.GD, 0)
 
-# How the route steps its chains from one report to the next. With one group, all chains in one call of the step entry
-# (`online_step`). With more, the groups at once on Julia's threads, each with its own native functions: the first on
-# the entries' own (`online_group`), the others on workers built on replicates of the target, then the coordinator's
-# work at the barrier (`online_join`, `online_coordinate`). Every grouping gives `online_step`'s draws and states bit
-# for bit (warmuphmc-use topic 35, "Chains in groups"), so the route's result does not depend on the threads.
+# The chart driver owns its histories between barriers. One group steps
+# every chain directly. Several groups run concurrently on separate targets,
+# then join before the coordinator writes any history or takes a look.
 struct ChainSteps{E}
     entries::E
     groups::Vector{UnitRange{Int}}
@@ -148,9 +146,9 @@ struct ChainSteps{E}
 end
 
 function chain_steps(ext, E, targets, groups)
+    ext.prepare_group!(E, length(groups[1]))
     length(groups) == 1 && return ChainSteps(E, groups, Any[])
     workers = [ext.group_worker(E, targets[g]) for g in 2:length(groups)]
-    ext.prepare_group!(E, length(groups[1]))
     foreach((w, g) -> ext.prepare_group!(w, length(g)), workers, groups[2:end])
     run = Any[(seeds, record, chains) -> PreWarmupHMC.online_group(E, seeds, record, chains)]
     for w in workers
@@ -162,7 +160,7 @@ end
 # The coordinator's call that prepares the first stretch from a start (`online_step` does that inside its first call).
 # That call keeps no draw and takes no look.
 function prepare_first(c::ChainSteps, seeds, s)
-    record, r = PreWarmupHMC.online_coordinate(c.entries, seeds, s)
+    record, r = PreWarmupHMC.online_coordinate!(c.entries, seeds, s)
     r.kept_count == 0 && isnan(r.look_row[1]) && !r.finished || error(
         "the coordinator's first call kept $(r.kept_count) draws (look $(r.look_row[1]), finished $(r.finished)); " *
         "it only prepares the first stretch")
@@ -177,7 +175,7 @@ end
 unprepared(s) = s.phase == 0 || s.phase == 2
 
 function step_chains(c::ChainSteps, seeds, s; stop::Bool)
-    length(c.groups) == 1 && return PreWarmupHMC.online_step(c.entries, seeds, s; stop, defer_thinned = true)
+    length(c.groups) == 1 && return PreWarmupHMC.online_step!(c.entries, seeds, s; stop, defer_thinned = true)
     unprepared(s) && !stop && (s = prepare_first(c, seeds, s))
     if !stop
         parts = Vector{Any}(undef, length(c.groups))
@@ -187,7 +185,7 @@ function step_chains(c::ChainSteps, seeds, s; stop::Bool)
         end
         s = PreWarmupHMC.online_join(c.entries, s, parts, c.groups)
     end
-    PreWarmupHMC.online_coordinate(c.entries, seeds, s; stop, defer_thinned = true)
+    PreWarmupHMC.online_coordinate!(c.entries, seeds, s; stop, defer_thinned = true)
 end
 
 # Why a chain that does not count was left out: its log density is not a number where it ended, the chart the others

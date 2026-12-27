@@ -472,7 +472,7 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol, rank, nu
         NX = zeros(sC, d), NGX = zeros(sC, d), NLP = zeros(sC), rc = v, f_c = 0.0, gc = v,
         step_c = 0.0, new_R = v, new_F = 0.0, new_G = v, new_X = v, new_GX = v, new_LP = 0.0,
         new_lp_now = 0.0, edge = 0.0, t_now = 0.0,
-        pushed = (zeros(N, d), zeros(N, d), zeros(N), zeros(N), 0, 0, bs, zeros(N)), row_chains = zeros(sC), use = bs, evidence = true,
+        pushed = (zeros(N, d), zeros(N, d), zeros(N), zeros(N), 0, 0, zeros(N), zeros(Int, sC)), learn_dest = zeros(Int, sC), row_chains = zeros(sC), use = bs, evidence = true,
         book = (0.0, bC, bC, false, 0.0, zeros(N), zeros(C)), arrived = bC, inside = bC, most = false, was_most = false, most_since = 0.0, first_in = 0.0,
         w = zeros(N), next_log_step = zeros(C), watched = bs, learn_edge = 0.0,
         row = zeros(online_trace_length(numbers)), taken = false, scored = false, train_w = zeros(N), refit_now = false,
@@ -513,7 +513,7 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol, rank, nu
         got = 0, new_kept_X = v, new_kept_F = 0.0, new_kept_G = v, new_kept_acc = 0.0, new_kept_steps = 0,
         new_kept_div = false, new_kept = 0, kd_add = (zeros(Int, C), 0), new_step = 0.0, warm_over = false, at_batch = false,
         one_X = zeros(1, d), one_GX = zeros(1, d), one_LP = zeros(1), kstamp = 0.0,
-        kpushed = (zeros(N, d), zeros(N, d), zeros(N), zeros(N), 0, 0, zeros(N)),
+        kpushed = (zeros(N, d), zeros(N, d), zeros(N), zeros(N), 0, 0, zeros(N), zeros(Int, B)),
         firsts = (0, 0.0), which = (bC, 0, 0.0), ffc = fc, RT = zeros(C, d), fpoints = zeros(C, d), kw = zeros(N),
         kprev = fc, kfit = refitted, knew = zeros(L), knfc = fc, ktaken = false, everyone = bC,
         # the store and the look (online_ess.jl)
@@ -756,27 +756,36 @@ function build_entry_part(E::OnlineEntries, kind::Symbol, ::Val{:value})
         q.prepare || return plan_state(q)
         return outputs_of(transition!(entry_part(E, :start, :prepared); X0 = zeros(q.d, q.C), q.data), ONLINE_STATE)
     end
+    kind === :barrier && return placed_entries(E)
+    if kind === :placed
+        q.prepare || runnable(nothing)
+        entries = entry_part(E, :barrier, :value)
+        return (; history = prepare_julia(entries.history),
+                coordinate = prepare_julia(entries.coordinate; data = (:data, HISTORY_FIELDS...)))
+    end
+    if kind === :slices
+        return group_slices(entry_part(E, :step, :inputs), E.bindings, q)
+    end
     kind === :groups || throw(ArgumentError("no part $kind"))
     q.groups || return nothing
-    online_group_entries(entry_part(E, :step, :inputs), E.bindings, q)
+    G = entry_part(E, :slices, :value)
+    coordinate = compile_state_transition(online_coord_point, :coordinate!,
+        merge(entry_part(E, :step, :inputs), G.out0); bindings = E.bindings, hints = plan_hints(q, :groups).coord,
+        outputs = (ONLINE_STATE..., :ran, ONLINE_REPORTS...))
+    (; G.group, coordinate, G.per_chain, G.steppers,
+     coordinate_prepared = q.prepare ? prepare_with_data(coordinate) : nothing, G.out0, G.group_inputs)
 end
 
-# The group and coordinate entries, from the step's inputs and the entries' plan `q`. `group` is compiled for a group of
-# all `q.C` chains; an emitted one sizes its arrays at run time and takes any number. `steppers` prepares it natively for
-# each size of group that runs.
-function online_group_entries(step_inputs, bindings, q)
+# Either coordinator can follow these group stretches. Preparing the chart
+# driver should never build the full-state coordinator's workspaces as well.
+function group_slices(step_inputs, bindings, q)
     out0 = online_group_out_exemplar(q.d, q.C, q.n_seg, q.rounds_per_batch)
     group_bindings = NamedTuple{GROUP_BINDINGS}(map(k -> bindings[k], GROUP_BINDINGS))
     group_of(C) = online_group_entry(step_inputs, group_bindings, q, C)
     group, group_inputs = group_of(q.C)
-    coordinate = compile_state_transition(online_coord_point, :coordinate!, merge(step_inputs, out0); bindings,
-                                          hints = plan_hints(q, :groups).coord, outputs = (ONLINE_STATE..., :ran, ONLINE_REPORTS...))
-    # The entries read the model's `data`, which `prepare_with_data` declares the same for every call of a run (so one
-    # preparation runs any dataset of the model, as `online_step`'s does).
-    (; group, coordinate, per_chain = (; inputs = GROUP_SLICED, outputs = GROUP_OUTPUTS),
+    (; group, per_chain = (; inputs = GROUP_SLICED, outputs = GROUP_OUTPUTS),
      steppers = GroupSteppers(C -> prepare_with_data(C == q.C ? group : first(group_of(C))), Dict{Int,Any}(),
-                              ReentrantLock(), bindings.advance_frame),
-     coordinate_prepared = q.prepare ? prepare_with_data(coordinate) : nothing, out0, group_inputs)
+                              ReentrantLock(), bindings.advance_frame), out0, group_inputs)
 end
 
 # The group entry prepared natively, by the number of chains it steps: a preparation fixes every input's axes. Each is
@@ -854,7 +863,7 @@ end
 
 # Prepares the worker's group entry for groups of `C` chains, so that its first stretch does not.
 prepare_group!(w::GroupWorker, C::Integer) = (with_stepper(_ -> nothing, w.steppers, Int(C)); w)
-prepare_group!(E::OnlineEntries, C::Integer) = (with_stepper(_ -> nothing, online_grouped(E).steppers, Int(C)); E)
+prepare_group!(E::OnlineEntries, C::Integer) = (with_stepper(_ -> nothing, entry_part(E, :slices, :value).steppers, Int(C)); E)
 
 function PreWarmupHMC.online_entries(model::NamedTuple; chains::Integer,
                                      settings::OnlineSettings = PreWarmupHMC.default_settings(model; chains),
@@ -1137,12 +1146,13 @@ function online_carried_rule(E::OnlineEntries, carried)
     rule
 end
 
-# The group and coordinate entries of `E`, prepared natively.
-function online_grouped(E::OnlineEntries)
-    E.groups === nothing && throw(ArgumentError(
+# Joining needs just the layout, even when native execution was disabled.
+function online_grouped(E::OnlineEntries; prepared = true)
+    q = getfield(E, :plan)
+    q.groups || throw(ArgumentError(
         "these entries were built without the group entries; rebuild them with `groups = true`"))
-    runnable(E.groups.coordinate_prepared)
-    E.groups
+    prepared && !q.prepare && runnable(nothing)
+    entry_part(E, :slices, :value)
 end
 
 # The chains of a group, as the caller names them (their numbers, or a mask over all chains), as their numbers.
@@ -1178,7 +1188,7 @@ function online_group_inputs(E::OnlineEntries, seeds, record::NamedTuple, chains
                              data::NamedTuple = E.inputs.data)
     mine = group_chains(E, chains)
     isempty(mine) && throw(ArgumentError("a group needs at least one chain"))
-    r = merge(E.groups.out0, record, (; seeds = collect(Int64, seeds), data))
+    r = merge(entry_part(E, :slices, :value).out0, record, (; seeds = collect(Int64, seeds), data))
     names = (GROUP_FIXED..., GROUP_OUTPUTS...)
     NamedTuple{names}(map(names) do k
         k in GROUP_SLICED ? chain_blocks(r[k], E.chains, mine) :
@@ -1191,9 +1201,12 @@ function PreWarmupHMC.online_join(E::OnlineEntries, record::NamedTuple, parts, g
         throw(DimensionMismatch("$(length(parts)) parts for $(length(groups)) groups"))
     chains = map(g -> group_chains(E, g), groups)
     allunique(Iterators.flatten(chains)) || throw(ArgumentError("a chain is in more than one of the groups $chains"))
-    r = merge(E.groups.out0, record)
+    # With a full partition each block will be overwritten. Only a partial
+    # join needs the original blocks for chains that have not run yet.
+    complete = sum(length, chains; init = 0) == E.chains
+    r = merge(online_grouped(E; prepared = false).out0, record)
     merge(r, NamedTuple{GROUP_OUTPUTS}(map(GROUP_OUTPUTS) do k
-        A = copy(r[k])
+        A = complete ? similar(r[k]) : copy(r[k])
         for (part, mine) in zip(parts, chains)
             block = part[k]
             columns = chain_columns(A, E.chains, mine)
@@ -1205,13 +1218,151 @@ function PreWarmupHMC.online_join(E::OnlineEntries, record::NamedTuple, parts, g
     end))
 end
 
+function history_entry(inputs)
+    ins = NamedTuple{HISTORY_INPUTS}(merge(inputs, (; rows = length(inputs.WS), store_columns = size(inputs.KS, 2))))
+    B, L = length(ins.kept_chain), length(ins.LLP)
+    hints = (; B, C = length(ins.kept), chains_checked = 0, kept_count = 0, order = zeros(Int, B), learn_dest = zeros(Int, L),
+             learn_stamp = 0.0, stream_dest = zeros(Int, B), store_dest = zeros(Int, B), compact = fill(false, B),
+             read_window = false, read_store = false, due = (false, 0.0),
+             all_ran = false, total = 0, natural = Int[], learning_rows = (zeros(Int, L), 0, 0),
+             first_round = 0, next_batch = 0, order_count = (zeros(Int, B), 0), stream_rows = (zeros(Int, B), 0, 0),
+             writes = (zeros(Int, B), fill(false, B), zeros(Int, length(ins.kept)), 0))
+    compile_state_transition(online_history_point, :history!, ins; hints, outputs = HISTORY_RESULTS)
+end
+
+function placed_entries(E)
+    q = getfield(E, :plan)
+    G = entry_part(E, :slices, :value)
+    inputs = merge(entry_part(E, :step, :inputs), G.out0)
+    history = history_entry(inputs)
+    hints = plan_hints(q, :groups).coord
+    extra = (; hints.learn_dest, hints.order)
+    coordinate = compile_state_transition(online_placed_point, :coordinate!, merge(inputs, extra);
+        bindings = E.bindings, hints = Base.structdiff(hints, extra), outputs = (PLACED_STATE..., :ran, ONLINE_REPORTS...))
+    (; G.group, history, coordinate, G.out0, G.per_chain, history_fields = HISTORY_FIELDS,
+     group_bindings = NamedTuple{GROUP_BINDINGS}(E.bindings))
+end
+
+function PreWarmupHMC.online_barrier_entries(E::OnlineEntries)
+    online_grouped(E; prepared = false)
+    entry_part(E, :barrier, :value)
+end
+
+# One group covering every chain needs neither slicing nor a join. Use the
+# same group entry even when no extra workers were requested.
+function all_chains(E::OnlineEntries, seeds, record; data = E.inputs.data)
+    G = entry_part(E, :slices, :value)
+    inputs = NamedTuple{(GROUP_FIXED..., GROUP_OUTPUTS...)}(merge(G.out0, record, E.inputs, (; seeds = collect(Int64, seeds), data)))
+    with_stepper(G.steppers, E.chains) do prepared
+        owning_charts(() -> transition!(prepared; inputs...), G.steppers.leaf)
+    end
+end
+
+# The driver owns the histories throughout a run. It applies the batch in
+# completion order, including repeated writes to the same slot on wrap.
+function apply_window!(s, dest, X, G, LP, stamp, chain, count, order)
+    for i in 1:count
+        j = dest[i]
+        j == 0 && continue
+        b = order[i]
+        for k in axes(X, 1)
+            s.WX[j, k] = X[k, b]
+            s.WGX[j, k] = G[k, b]
+        end
+        s.WS[j] = stamp
+        s.WLP[j] = LP[b]
+        s.WC[j] = chain[i]
+    end
+end
+
+function apply_history!(s, writes)
+    if writes.learn_stamp > 0
+        L, C = length(s.LLP), length(s.kept)
+        apply_window!(s, writes.learn_dest, s.LX, s.LGX, s.LLP, writes.learn_stamp,
+                      online_row_chains(div(L, C), C), L, 1:L)
+    elseif writes.kept_count > 0
+        apply_window!(s, writes.stream_dest, s.g_X, s.g_G, s.g_F, 1.0, writes.kept_chain,
+                      writes.kept_count, writes.order)
+        online_store_apply!(s.KS, s.kstored, writes.store_dest, writes.compact, s.g_X, writes.order,
+                            writes.kept_chain, writes.kept_count)
+    end
+    nothing
+end
+
+# RKM borrows the histories as data and consequently allows their axes
+# to vary. Reject an incompatible checkpoint before the first write.
+function check_histories(E, r)
+    q = getfield(E, :plan)
+    size(r.KS) == (q.d, q.K * q.C) ||
+        throw(DimensionMismatch("saved-draw store does not fit the entries' dimension, capacity and chains"))
+    size(r.WX) == size(r.WGX) == (q.N, q.d) && size(r.WS) == size(r.WLP) == size(r.WC) == (q.N,) ||
+        throw(DimensionMismatch("rolling window does not fit the entries' dimension and row count"))
+    if entry_built(E, :state0, :value) && any(k -> r[k] === E.state0[k], HISTORY_FIELDS)
+        throw(ArgumentError("the entries own E.state0; start with online_start or a private copy"))
+    end
+    nothing
+end
+
+function reset_window!(r, phase)
+    if r.phase < 3 && phase == 3
+        # The stream starts with an empty window. Clear it once, after
+        # learning's final refit, including slots which are no longer live.
+        for k in (:WX, :WGX, :WS, :WLP, :WC)
+            fill!(r[k], 0.0)
+        end
+    end
+    nothing
+end
+
+# Consume the caller's histories and borrow the other arrays from RKM's
+# alternating buffers. Read each report and serialize any checkpoint
+# before stepping again.
+function coordinate_owned!(E::OnlineEntries, seeds, record; stop = false, defer_thinned = false,
+                           data = E.inputs.data, carried = nothing)
+    G = entry_part(E, :slices, :value)
+    prepared = entry_part(E, :placed, :value)
+    r = merge(E.reports0, G.out0, record)
+    check_histories(E, r)
+    length(seeds) == E.chains || throw(DimensionMismatch("expected $(E.chains) seeds"))
+    rule = online_carried_rule(E, carried)
+    inputs = NamedTuple{HISTORY_INPUTS}(merge(E.inputs, r, (; stop, rows = length(r.WS), store_columns = size(r.KS, 2))))
+    writes = transition!(prepared.history; inputs...)
+    apply_history!(r, writes)
+    names = (ONLINE_STATE..., GROUP_OUT..., ONLINE_REPORTS..., :learn_dest, :order)
+    updated = NamedTuple{names}(merge(r, writes))
+    out = transition!(prepared.coordinate; seeds = collect(Int64, seeds), defer_thinned, stop, data, rule..., updated...)
+    reset_window!(r, out.phase)
+    merge(r, out), NamedTuple{ONLINE_REPORTS}(out)
+end
+
+function PreWarmupHMC.online_coordinate!(E::OnlineEntries, seeds::AbstractVector{<:Integer}, record::NamedTuple;
+                                         kwargs...)
+    online_grouped(E)
+    coordinate_owned!(E, seeds, record; kwargs...)
+end
+
+function PreWarmupHMC.online_step!(E::OnlineEntries, seeds::AbstractVector{<:Integer}, state::NamedTuple;
+                                   stop::Bool = false, defer_thinned::Bool = false,
+                                   data::NamedTuple = E.inputs.data, carried = nothing)
+    getfield(E, :plan).prepare || runnable(nothing)
+    length(seeds) == E.chains || throw(DimensionMismatch("expected $(E.chains) seeds"))
+    if !stop && state.phase != 4
+        if state.phase == 0 || state.phase == 2
+            state, _ = coordinate_owned!(E, seeds, state; data, carried)
+        end
+        state = merge(state, all_chains(E, seeds, state; data))
+    end
+    record, reports = coordinate_owned!(E, seeds, state; stop, defer_thinned, data, carried)
+    NamedTuple{ONLINE_STATE}(record), reports
+end
+
 function PreWarmupHMC.online_coordinate(E::OnlineEntries, seeds::AbstractVector{<:Integer}, record::NamedTuple;
                                         stop::Bool = false, defer_thinned::Bool = false,
                                         data::NamedTuple = E.inputs.data, carried = nothing)
     G = online_grouped(E)
     r = merge(E.reports0, G.out0, record)
     names = (ONLINE_STATE..., GROUP_OUT..., ONLINE_REPORTS...)
-    out = transition!(G.coordinate_prepared; seeds = collect(Int64, seeds), defer_thinned, stop, data,
+    out = transition!(E.groups.coordinate_prepared; seeds = collect(Int64, seeds), defer_thinned, stop, data,
                       online_carried_rule(E, carried)..., NamedTuple{names}(map(k -> r[k], names))...)
     reports = outputs_of(out, ONLINE_REPORTS)
     merge(r, outputs_of(out, (ONLINE_STATE..., :ran)), reports), reports

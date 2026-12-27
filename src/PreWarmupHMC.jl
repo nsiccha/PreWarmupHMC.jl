@@ -556,6 +556,17 @@ Neither fraction is a share of a preset warm-up length; there is none, and no re
 function online_step end
 
 """
+    online_step!(E, seeds, state; stop = false, defer_thinned = false, data = E.inputs.data, carried = nothing)
+
+Like [`online_step`](@ref), taking ownership of the state. Pass a fresh start or the state returned by the
+preceding call. The window and the saved draws are updated in place. The other arrays, including reports,
+can be reused by the next call on `E`. Read the report, copy any draws to retain, and serialize a checkpoint
+before stepping again. Give each run its own entries. A failed call can have changed the input. Resume from
+a checkpoint in that case. Use `online_step` to keep the previous state usable.
+"""
+function online_step! end
+
+"""
     online_group(E, seeds, record, chains; data = E.inputs.data) -> part
 
 One group's step, for entries built with `online_entries(...; groups = true)`: the chains `chains` (their numbers, or a
@@ -619,6 +630,47 @@ metric changed). A search costs a few gradients, against the hundreds of the seg
 step of a trajectory runs in the groups: the coordinator only starts it.
 """
 function online_coordinate end
+
+"""
+    online_coordinate!(E, seeds, record; stop = false, defer_thinned = false, data = E.inputs.data, carried = nothing)
+
+Like [`online_coordinate`](@ref) with the ownership rules of [`online_step!`](@ref). Join all groups before
+calling it. The call updates both histories before a chart refit or a convergence check reads them.
+"""
+function online_coordinate! end
+
+"""
+    online_barrier_entries(E)
+
+Compiled `group`, `history` and `coordinate` entries for hosts that own the window and saved draws. Build
+`E` with `groups = true`. For C++ use the returned `group_bindings` for `group`, no bindings for `history`
+and `E.bindings` for `coordinate`. The latter reads the six `history_fields` without returning them.
+The initial `out0` and the group layout `per_chain` are the same as for [`online_coordinate`](@ref).
+One group of all chains implements [`online_step!`](@ref).
+
+Use the grouped schedule, including its initial coordination before any group runs. Replace each coordination
+by these operations, with one-based indices and column-major storage.
+
+1. Call `history` on the joined record with the fixed settings, `stop`, `rows = length(WS)` and
+   `store_columns = size(KS, 2)`. Keep the old `kstored` until the writes are done.
+2. Install the nonzero `learn_dest[i]` rows in order from column `i` of `LX`, `LGX` and entry `i` of `LLP`.
+   Write `WX`, `WGX`, `WLP`, `WS = learn_stamp` and `WC` equal to the chain owning that block of learning slots.
+   In the stream, process indices `1:kept_count` in order. A nonzero `stream_dest[i]` gets column `order[i]`
+   of `g_X`, `g_G` and that entry of `g_F`, with stamp 1 and chain `kept_chain[i]`.
+3. For each of those same stream indices, if `compact[i]` is true, move the odd live columns in every
+   chain's block of `KS` to the front, in ascending order, leaving the rest untouched. Halve the live counts
+   rounding up. Then, if `store_dest[i]` is nonzero, copy column `order[i]` of `g_X` there and increment
+   that chain's live count. A single batch can compact repeatedly.
+4. Overlay the `history` results on the record. Call `coordinate` with its named inputs, including `order`
+   and `learn_dest`, and the same stop flag. Overlay its outputs. When phase changes from below 3 to 3,
+   zero the five window arrays after this call. Only checkpoint a complete barrier.
+
+A host that must copy inputs across a boundary can skip sending the contents of `KS` when `read_store`
+is false, and of the five window arrays when `read_window` is false. The browser helper uses small
+placeholders for these inputs. The ordinary grouped entries and [`online_step`](@ref) retain their
+single-call interface.
+"""
+function online_barrier_entries end
 
 """
     online_entry_inputs(t, settings; data = NamedTuple(), family = default_family(t)) -> (; start, carried, step)
@@ -705,7 +757,7 @@ variates are `nuts_variates`' kernel. See the package extension.
 function online_closed_bindings end
 
 """
-    online_wasm_sources(dir, E; entries = (), inputs = (;), meta = (;))
+    online_wasm_sources(dir, E; entries = (), inputs = (;), meta = (;), staged = false)
 
 Write the browser module of the resumable entries `E` to `dir`, with ReactiveKernelMethods' `wasm_sources`, whose
 result it returns. `E` comes from [`online_entries`](@ref) with closed bindings, best with `prepare = false`: the entries
@@ -715,6 +767,10 @@ of a `model` record, or [`online_closed_bindings`](@ref) passed as `bindings`. T
 - `online_inputs`, which gives a dataset's own inputs from its data, if `E` has the model's `layout`;
 - `online_group` and `online_coordinate`, if `E` was built with `groups = true`;
 - the `CppEntry`s `entries`, for example the model's derived data (`cpp_entry(built, plan; want = :data, name)`).
+
+With `groups = true` and `staged = true`, the module uses [`online_barrier_entries`](@ref). It omits
+`online_step` and supplies `online_history` followed by the read-only `online_coordinate`. The host helper
+`history.mjs` applies the writes. See `meta.groups.history_fields` for the six arrays the host retains.
 
 `inputs.mjs` holds what the entries take besides the starting points, the seeds, the data and the state they pass on: the
 settings, the chart inputs of the exemplar data, a unit `saved_mass`, and with groups the first `group0`. `meta.mjs` says

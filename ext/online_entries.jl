@@ -677,7 +677,21 @@ end
 # ends learning, from the learning buffer. A chain's
 # acceptance is its mean since the last barrier, or `target` (which leaves its step size as it is) if it ended no
 # transition. The clock `transitions` moves by the transitions a chain on average. The buffer is emptied for the next.
-const LEARN_BARRIER = quote
+# When a host owns the history it installs the rows before entering the
+# barrier. The pure entry builds a fresh window from the same placements.
+const PUSH_LEARNING = quote
+    row_chains = online_row_chains(slots, C)
+    pushed = online_window_push_columns(WX, WGX, WS, WLP, wnext, wfilled, LX, LGX, LLP, length(LLP), t_now, WC, row_chains)
+    WX = online_copy(pushed[1])
+    WGX = online_copy(pushed[2])
+    WS = online_copy(pushed[3])
+    WLP = online_copy(pushed[4])
+    WC = online_copy(pushed[7])
+    wnext = pushed[5] + 0
+    wfilled = pushed[6] + 0
+    learn_dest = online_copy(pushed[8])
+end
+learn_barrier(placed) = quote
     learn_total = online_int_sum(Lcount)
     acceptance = online_mean_or(Lacc, Lcount, target)
     steps_taken = online_copy(Lsteps)
@@ -685,13 +699,6 @@ const LEARN_BARRIER = quote
     NX = online_transpose(LX)
     NGX = online_transpose(LGX)
     NLP = online_copy(LLP)
-    LX = online_nan_matrix(dim, slots * C)
-    LGX = online_nan_matrix(dim, slots * C)
-    LLP = online_nan_fill(slots * C)
-    Lcount = online_int_zeros(C)
-    Lacc = online_zeros(C)
-    Lsteps = online_int_zeros(C)
-    Ldiv = online_int_zeros(C)
     per_chain = learn_total / C
     divergent = online_int_sum(seg_div)
     n_nuts = n_nuts + online_int_sum(steps_taken)
@@ -706,17 +713,16 @@ const LEARN_BARRIER = quote
     end
     edge = online_upper_quartile(lp_now) - band
     t_now = 1.0 * transitions
-    row_chains = online_row_chains(slots, C)
-    pushed = online_window_push(WX, WGX, WS, WLP, wnext, wfilled, NX, NGX, NLP, t_now, WC, row_chains)
-    WX = online_copy(pushed[1])
-    WGX = online_copy(pushed[2])
-    WS = online_copy(pushed[3])
-    WLP = online_copy(pushed[4])
-    WC = online_copy(pushed[8])
-    wnext = pushed[5] + 0
-    wfilled = pushed[6] + 0
+    $(online_statements(placed ? quote end : PUSH_LEARNING)...)
+    LX = online_nan_matrix(dim, slots * C)
+    LGX = online_nan_matrix(dim, slots * C)
+    LLP = online_nan_fill(slots * C)
+    Lcount = online_int_zeros(C)
+    Lacc = online_zeros(C)
+    Lsteps = online_int_zeros(C)
+    Ldiv = online_int_zeros(C)
     learn_edge = online_learn_edge(lp_now, band, bulk_band, learn_bulk)
-    use = online_use(pushed[7], NLP, learn_edge)
+    use = online_use(learn_dest, NLP, learn_edge)
     evidence = true
     # rows from before a majority was in the bulk are dropped, so the segment reads `in_since` only as a majority's
     was_most = 2.0 * held > 1.0 * C
@@ -1046,20 +1052,23 @@ end)
 # The stream's start: search any bad/missing `log_step` entry in the active
 # frame, reset the window so it holds only stationary kept draws for the post-sampling `next_control` refresh,
 # build the pooled step size from every chain's step size, and start every chain's first trajectory in round 1.
-const ROUTINE_STREAM_START = :(stream_start!() = begin
-    C = length(seeds)
-    dim = size(R, 1)
+const RESET_WINDOW = quote
     N = length(WS)
-    bad_step = online_bad_log_step(log_step)
-    if online_any(bad_step)
-        log_step = online_replace_bad_log_step(log_step, log_first_step)
-        search!(bad_step)
-    end
     WX = online_zeros_matrix(N, dim)
     WGX = online_zeros_matrix(N, dim)
     WS = online_zeros(N)
     WLP = online_zeros(N)
     WC = online_zeros(N)
+end
+stream_start(placed) = :(stream_start!() = begin
+    C = length(seeds)
+    dim = size(R, 1)
+    bad_step = online_bad_log_step(log_step)
+    if online_any(bad_step)
+        log_step = online_replace_bad_log_step(log_step, log_first_step)
+        search!(bad_step)
+    end
+    $(online_statements(placed ? quote end : RESET_WINDOW)...)
     wnext = 0
     wfilled = 0
     next_control = online_copy(control)
@@ -1182,27 +1191,30 @@ end
 
 # The kept draws of a call (`kept_X`, `kept_G`, `kept_F` in model coordinates, `kept_count` of them) into the window (for
 # the `next_control` refresh) and the store.
-const KEPT_POST = quote
+const PUSH_STREAM = quote
+    kstamp = 1.0
+    kpushed = online_window_push_columns(WX, WGX, WS, WLP, wnext, wfilled, kept_X, kept_G, kept_F, kept_count,
+                                         kstamp, WC, kept_chain)
+    WX = online_copy(kpushed[1])
+    WGX = online_copy(kpushed[2])
+    WS = online_copy(kpushed[3])
+    WLP = online_copy(kpushed[4])
+    WC = online_copy(kpushed[7])
+    wnext = kpushed[5] + 0
+    wfilled = kpushed[6] + 0
+    store_columns = size(KS, 2)
+    stored_now = online_store_places(kstored, kstride, kept, kept_chain, kept_count, store_columns)
+    store_source = online_copy(stored_now[1])
+    KS = online_store_fill(KS, store_source, kept_X)
+    kstored = online_copy(stored_now[2])
+    kstride = stored_now[3] + 0
+end
+kept_post(placed) = quote
     if kept_count > 0
         kd_add = online_add_kept_div(kept_divergent, kept_chain, kept_div, kept_count)
         kept_divergent = online_copy(kd_add[1])
         n_kept_divergent = n_kept_divergent + kd_add[2]
-        kstamp = 1.0
-        kpushed = online_window_push_columns(WX, WGX, WS, WLP, wnext, wfilled, kept_X, kept_G, kept_F, kept_count,
-                                             kstamp, WC, kept_chain)
-        WX = online_copy(kpushed[1])
-        WGX = online_copy(kpushed[2])
-        WS = online_copy(kpushed[3])
-        WLP = online_copy(kpushed[4])
-        WC = online_copy(kpushed[7])
-        wnext = kpushed[5] + 0
-        wfilled = kpushed[6] + 0
-        store_columns = size(KS, 2)
-        stored_now = online_store_places(kstored, kstride, kept, kept_chain, kept_count, store_columns)
-        store_source = online_copy(stored_now[1])
-        KS = online_store_fill(KS, store_source, kept_X)
-        kstored = online_copy(stored_now[2])
-        kstride = stored_now[3] + 0
+        $(online_statements(placed ? quote end : PUSH_STREAM)...)
     end
 end
 
@@ -1418,14 +1430,14 @@ end
         rounds = next_batch + 0
         trace = online_nan_like(trace)
         if online_int_sum(Lcount) >= n_seg * C
-            $(online_statements(LEARN_BARRIER)...)
+            $(online_statements(learn_barrier(false))...)
         end
     end
 
     $ROUTINE_BEGIN
     $ROUTINE_ADVANCE
     $ROUTINE_LAND
-    $ROUTINE_STREAM_START
+    $(stream_start(false))
     $ROUTINE_BARRIER
 
     # The stream to its next barrier: round by round up to the end of the
@@ -1500,7 +1512,7 @@ end
                 yielded = true
             end
         end
-        $(online_statements(KEPT_POST)...)
+        $(online_statements(kept_post(false))...)
     end
 
     $ROUTINE_FINISH
@@ -1569,7 +1581,12 @@ end
 # size, the kept draws merged in that order, the barrier's endings (`barrier!`), the window and the store, and the
 # look. Then the first searches (phase 0) or the stream's start (phase 2). A host calls `start` or `carried`, then
 # `coordinate`, then each group and, with every group's blocks back in the record, `coordinate`, until `finished`.
-@eval @kernel online_coord_point($(COORD_PARAMS...)) = begin
+const HISTORY_FIELDS = (:WX, :WGX, :WS, :WLP, :WC, :KS)
+const PLACED_STATE = filter(k -> !(k in HISTORY_FIELDS), ONLINE_STATE)
+const PLACED_PARAMS = (COORD_PARAMS..., :learn_dest, :order)
+for (point, params, placed) in ((:online_coord_point, COORD_PARAMS, false),
+                                (:online_placed_point, PLACED_PARAMS, true))
+@eval @kernel $point($(params...)) = begin
     $ROUTINE_SEARCH
 
     learn_barrier!() = begin
@@ -1578,12 +1595,12 @@ end
         rounds = next_batch + 0
         trace = online_nan_like(trace)
         if online_int_sum(Lcount) >= n_seg * C
-            $(online_statements(LEARN_BARRIER)...)
+            $(online_statements(learn_barrier(placed))...)
         end
     end
 
     $ROUTINE_BEGIN
-    $ROUTINE_STREAM_START
+    $(stream_start(placed))
     $ROUTINE_BARRIER
 
     stream_barrier!() = begin
@@ -1607,21 +1624,23 @@ end
             end
         end
         n_divergent = n_divergent + online_int_sum(w_div)
-        order_count = online_kept_order(g_round, g_n, rounds_per_batch, first_round, next_batch, buf)
-        order = online_copy(order_count[1])
-        kept_count = order_count[2] + 0
+        $(online_statements(placed ? quote end : quote
+            order_count = online_kept_order(g_round, g_n, rounds_per_batch, first_round, next_batch, buf)
+            order = online_copy(order_count[1])
+            kept_count = order_count[2] + 0
+            kept_chain = online_gather_chains(kept_chain, order, kept_count, rounds_per_batch)
+            kept = online_add_counts(kept, g_n)
+        end)...)
         kept_X = online_gather_columns(g_X, order, kept_count, buf)
         kept_G = online_gather_columns(g_G, order, kept_count, buf)
         kept_F = online_gather_entries(g_F, order, kept_count, buf)
-        kept_chain = online_gather_chains(kept_chain, order, kept_count, rounds_per_batch)
         kept_round = online_gather_into(kept_round, g_round, order, kept_count)
         kept_acc = online_gather_into(kept_acc, g_acc, order, kept_count)
         kept_steps = online_gather_into(kept_steps, g_steps, order, kept_count)
         kept_div = online_gather_into(kept_div, g_div, order, kept_count)
-        kept = online_add_counts(kept, g_n)
         rounds = next_batch + 0
         barrier!(next_batch)
-        $(online_statements(KEPT_POST)...)
+        $(online_statements(kept_post(placed))...)
     end
 
     $ROUTINE_FINISH
@@ -1630,7 +1649,7 @@ end
     coordinate!() = begin
         chains_checked = $(online_chains_checked(COORD_PARAMS))
         C = length(seeds)
-        kept_count = 0
+        $(online_statements(placed ? quote end : :(kept_count = 0))...)
         look_row = online_nan_fill(8)
         all_ran = online_all(ran)
         $(EARLY_STOP.args...)
@@ -1662,5 +1681,71 @@ end
         end
         progress = online_ess_progress(ess_bulk, ess_tail, ess_target)
         finished = phase == 4
+    end
+end
+end
+# A barrier has to use its incoming rows immediately. First decide what to
+# write without reading either history, then coordinate on read-only arrays.
+# The same entries serve a single group containing every chain.
+const HISTORY_INPUTS = (:phase, :ran, :stop, :n_seg, :transitions, :Lcount, :LX, :LGX, :LLP,
+    :rounds, :rounds_per_batch, :g_round, :g_n, :g_X, :g_G, :g_F, :kept_chain, :kept, :kstored, :kstride,
+    :wnext, :wfilled, :rows, :store_columns, :look_mark, :look_every)
+const HISTORY_RESULTS = (:kept_count, :order, :learn_dest, :learn_stamp, :stream_dest, :store_dest, :compact,
+    :kept_chain, :kept, :kstored, :kstride, :wnext, :wfilled, :read_store, :read_window)
+
+@eval @kernel online_history_point($(HISTORY_INPUTS...)) = begin
+    history!() = begin
+        chains_checked = $(foldl((c, f) -> :(online_same_chains($c, length($f))),
+                                  (:ran, :Lcount, :g_n, :kstored); init = :(length(kept))))
+        C = length(kept)
+        B = length(kept_chain)
+        kept_count = 0
+        order = online_int_zeros(B)
+        learn_dest = online_int_zeros(length(LLP))
+        learn_stamp = 0.0
+        stream_dest = online_int_zeros(B)
+        store_dest = online_int_zeros(B)
+        compact = online_bools(B, false)
+        # A browser binding marshals even read-only inputs. Tell it which
+        # buffers the coordinator can read before it copies them into Wasm.
+        read_window = false
+        read_store = false
+        all_ran = online_all(ran)
+        if all_ran & (phase == 1) & !stop
+            total = online_int_sum(Lcount)
+            if total >= n_seg * C
+                read_window = true
+                learn_stamp = 1.0 * (transitions + div(total, C))
+                natural = online_int_zeros(0)
+                learning_rows = online_window_places(LX, LGX, LLP, length(LLP), wnext, wfilled, rows, natural)
+                learn_dest = online_copy(learning_rows[1])
+                wnext = learning_rows[2] + 0
+                wfilled = learning_rows[3] + 0
+            end
+        end
+        # A stop after the groups ran still includes their last batch.
+        if all_ran & (phase == 3)
+            first_round = rounds + 1
+            next_batch = rounds + rounds_per_batch - rounds % rounds_per_batch
+            order_count = online_kept_order(g_round, g_n, rounds_per_batch, first_round, next_batch, B)
+            order = online_copy(order_count[1])
+            kept_count = order_count[2] + 0
+            kept_chain = online_gather_chains(kept_chain, order, kept_count, rounds_per_batch)
+            kept = online_add_counts(kept, g_n)
+            stream_rows = online_window_places(g_X, g_G, g_F, kept_count, wnext, wfilled, rows, order)
+            stream_dest = online_copy(stream_rows[1])
+            wnext = stream_rows[2] + 0
+            wfilled = stream_rows[3] + 0
+            writes = online_store_writes(kstored, kstride, kept, kept_chain, kept_count, store_columns)
+            store_dest = online_copy(writes[1])
+            compact = online_copy(writes[2])
+            kstored = online_copy(writes[3])
+            kstride = writes[4] + 0
+        end
+        if phase == 3
+            due = online_look_due(kept, look_mark, look_every)
+            read_store = stop | (all_ran & due[1])
+            read_window = read_store | false
+        end
     end
 end

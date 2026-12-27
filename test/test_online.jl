@@ -8,6 +8,21 @@ const P_ONLINE = PreWarmupHMC
 include("psis_reference.jl")
 include("online_reference.jl")
 
+# Include signed zeros, NaN payloads, and unwritten tails of sampler buffers.
+online_same_bits(x::AbstractArray{Float64}, y::AbstractArray{Float64}) =
+    size(x) == size(y) && reinterpret(UInt64, vec(x)) == reinterpret(UInt64, vec(y))
+online_same_bits(x::Float64, y::Float64) = x === y
+online_same_bits(x, y) = isequal(x, y)
+
+function compare_owned_barrier(ext, E, seeds, before, state, report; stop = false)
+    # Keep a snapshot only here. The chart driver gives up the old state.
+    owned = merge(before, NamedTuple{ext.HISTORY_FIELDS}(map(k -> copy(before[k]), ext.HISTORY_FIELDS)))
+    actual, result = Base.invokelatest(P_ONLINE.online_coordinate!, E, seeds, owned; stop)
+    @test all(k -> actual[k] === owned[k] && state[k] !== before[k], ext.HISTORY_FIELDS)
+    @test isempty([k for k in keys(state) if !online_same_bits(actual[k], state[k])])
+    @test isempty([k for k in keys(report) if !online_same_bits(result[k], report[k])])
+end
+
 # A chart with every part away from its trivial value, for a target with J effects and p shared parameters.
 function some_chart(rng, J, p)
     A = randn(rng, p, p)
@@ -708,8 +723,13 @@ end
             EXT_ONLINE = Base.get_extension(P_ONLINE, :PreWarmupHMCReactiveKernelMethodsExt)
             # the same calls with a store of 8 draws a chain: thinned evenly, every chain's store at most full
             KS8, stored8, stride8 = zeros(length(t.names), 8 * 4), zeros(Int, 4), 1
+            owned8 = copy(KS8)
             for (kept, X, chains) in pushes
+                n = length(chains)
+                dest, compact, ns, stride = EXT_ONLINE.online_store_writes(stored8, stride8, kept, chains, n, size(KS8, 2))
+                EXT_ONLINE.online_store_apply!(owned8, stored8, dest, compact, X, 1:n, chains, n)
                 KS8, stored8, stride8 = EXT_ONLINE.online_store_push(KS8, stored8, stride8, kept, X, chains, length(chains))
+                @test online_same_bits(owned8, KS8) && ns == stored8 && stride == stride8
             end
             @test stride8 > 1 && all(<=(8), stored8)
             # The agreement check's chains: every chain with at least 8 kept draws, cut to the fewest;
@@ -750,6 +770,23 @@ end
                 @test_throws DimensionMismatch join([part], [[1, 2], [3, 4]])
                 @test_throws DimensionMismatch join([part], [[1, 2, 3]])
             end
+            # The consuming call borrows alternating outputs. Feed them back
+            # directly, then continue from a private checkpoint instead.
+            let owned = Base.invokelatest(P_ONLINE.online_start, E, x0), ref = deepcopy(owned)
+                for k in (:KS, :WX, :WGX, :WS, :WLP, :WC)
+                    bad = merge(owned, NamedTuple{(k,)}((selectdim(owned[k], 1, 1:1),)))
+                    @test_throws DimensionMismatch Base.invokelatest(P_ONLINE.online_coordinate!, E, seeds, bad)
+                end
+                for call in 1:5
+                    call == 4 && (owned = deepcopy(owned))
+                    histories = NamedTuple{EXT_ONLINE.HISTORY_FIELDS}(owned)
+                    owned, report = Base.invokelatest(P_ONLINE.online_step!, E, seeds, owned)
+                    ref, reference = Base.invokelatest(P_ONLINE.online_step, E, seeds, ref)
+                    @test all(k -> owned[k] === histories[k], keys(histories))
+                    @test all(k -> online_same_bits(owned[k], ref[k]), keys(ref))
+                    @test all(k -> online_same_bits(report[k], reference[k]), keys(reference))
+                end
+            end
             # Chains in groups: the same run with the chains in groups between barriers, the grouping
             # changing at every barrier, gives the step's kept draws, its looks and its final state, bit for bit
             groupings = ([1:4], [1:2, 3:4], [[1], [2], [3], [4]], [[1, 3], [2, 4]])
@@ -789,6 +826,7 @@ end
                 record = Base.invokelatest(P_ONLINE.online_join, E, record, parts, groups)
                 before = record
                 record, rep = Base.invokelatest(P_ONLINE.online_coordinate, E, seeds, record)
+                compare_owned_barrier(EXT_ONLINE, E, seeds, before, record, rep)
                 # After every call the coordinator's state is the step's, the call in which learning ends included: both
                 # start the stream there (phase 3). So are the reports that are not draw buffers.
                 lockstep, lrep = Base.invokelatest(P_ONLINE.online_step, E, seeds, lockstep)
@@ -802,6 +840,7 @@ end
                     learning_ends += 1
                     @test record.phase == 3 && lockstep.phase == 3 && rep.kept_count == 0
                     stopped_g, srep_g = Base.invokelatest(P_ONLINE.online_coordinate, E, seeds, record; stop = true)
+                    compare_owned_barrier(EXT_ONLINE, E, seeds, record, stopped_g, srep_g; stop = true)
                     stopped_s, srep_s = Base.invokelatest(P_ONLINE.online_step, E, seeds, lockstep; stop = true)
                     @test stopped_g.phase == 4 && stopped_g.stopped && stopped_g.status == 1 && srep_g.finished &&
                           srep_g.kept_count == 0 && sum(stopped_g.kept) == 0

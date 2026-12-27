@@ -84,36 +84,6 @@ end
     ok
 end
 
-# The window after the rows of `NX`, `NGX`, `NLP` that are finite have been pushed, oldest overwritten first, each
-# made at transition `now` by the chain `NC` gives (its chain column `WC`); and which rows were pushed.
-@traceable function online_window_push(WX, WGX, WS, WLP, next, filled, NX, NGX, NLP, now, WC, NC)
-    N = length(WS)
-    X = copy(WX)
-    GX = copy(WGX)
-    S = copy(WS)
-    LP = copy(WLP)
-    CH = copy(WC)
-    pushed = fill(false, length(NLP))
-    nxt = next
-    fil = filled
-    for b in 1:length(NLP)
-        if online_row_finite(NX, NGX, NLP, b)
-            i = nxt + 1
-            for k in 1:size(NX, 2)
-                X[i, k] = NX[b, k]
-                GX[i, k] = NGX[b, k]
-            end
-            S[i] = now
-            LP[i] = NLP[b]
-            CH[i] = NC[b]
-            nxt = ifelse(nxt + 1 == N, 0, nxt + 1)
-            fil = min(N, fil + 1)
-            pushed[b] = true
-        end
-    end
-    (X, GX, S, LP, nxt, fil, pushed, CH)
-end
-
 # Whether column `b` of `A`, of `B` and entry `b` of `v` are all finite.
 @traceable function online_column_finite(A, B, v, b)
     ok = isfinite(v[b])
@@ -123,20 +93,38 @@ end
     ok
 end
 
-# The window after the first `count` columns of `NX`, `NGX` and entries of `NLP` that are finite have been pushed as
-# rows, oldest overwritten first, each stamped `now` and its chain from `NC` (the chain column `WC`).
+# Both the learning buffer and the reported draws hold points in columns.
+# Positions are assigned in order even if the buffer wraps more than once.
+@traceable function online_window_places(X, G, LP, count, next, filled, rows, order)
+    dest = fill(0, length(LP))
+    nxt = next
+    fil = filled
+    for i in 1:count
+        b = i
+        if length(order) > 0
+            b = order[i]
+        end
+        if online_column_finite(X, G, LP, b)
+            dest[i] = nxt + 1
+            nxt = ifelse(nxt + 1 == rows, 0, nxt + 1)
+            fil = min(rows, fil + 1)
+        end
+    end
+    (dest, nxt, fil)
+end
+
+# Materialise the window only for the pure, single-call entry.
 @traceable function online_window_push_columns(WX, WGX, WS, WLP, next, filled, NX, NGX, NLP, count, now, WC, NC)
-    N = length(WS)
+    plan = online_window_places(NX, NGX, NLP, count, next, filled, length(WS), fill(0, 0))
+    dest = plan[1]
     X = copy(WX)
     GX = copy(WGX)
     S = copy(WS)
     LP = copy(WLP)
     CH = copy(WC)
-    nxt = next
-    fil = filled
     for b in 1:count
-        if online_column_finite(NX, NGX, NLP, b)
-            i = nxt + 1
+        i = dest[b]
+        if i > 0
             for k in 1:size(NX, 1)
                 X[i, k] = NX[k, b]
                 GX[i, k] = NGX[k, b]
@@ -144,11 +132,9 @@ end
             S[i] = now
             LP[i] = NLP[b]
             CH[i] = 1.0 * NC[b]
-            nxt = ifelse(nxt + 1 == N, 0, nxt + 1)
-            fil = min(N, fil + 1)
         end
     end
-    (X, GX, S, LP, nxt, fil, CH)
+    (X, GX, S, LP, plan[2], plan[3], CH, dest)
 end
 
 # Equal unit weight on every filled slot of the kept-draw window (`WS[i] > 0`), 0 on empty slots.
@@ -760,7 +746,7 @@ end
     m = length(pushed)
     out = fill(false, m)
     for b in 1:m
-        out[b] = pushed[b] & (NLP[b] >= edge)
+        out[b] = (pushed[b] > 0) & (NLP[b] >= edge)
     end
     out
 end

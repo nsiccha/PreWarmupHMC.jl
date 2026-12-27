@@ -75,22 +75,17 @@ end
     (online_store_fill(KS, placed[1], kept_X), placed[2], placed[3])
 end
 
-# Where each of the store's `columns` columns comes from: a stored draw's column (its own, if it stays), or, beyond
-# `columns`, kept draw `i` as `columns + i`. With each chain's number of stored draws and the stride after the call.
-# The entries call this and `online_store_fill` apart, so that the store, their largest array, is written once.
-@traceable function online_store_places(stored, stride, kept, kept_chain, count, columns)
+# A write is indexed by the draw's position in this batch, not by a slot in
+# the (usually much larger) store. Zero skips a draw. Compact *before* that
+# write: one batch can cross several thresholds and move its own earlier draws.
+@traceable function online_store_writes(stored, stride, kept, kept_chain, count, columns)
     C = length(stored)
     capacity = div(columns, C)
-    source = fill(0, columns)
-    for q in 1:columns
-        source[q] = q
-    end
+    dest = fill(0, length(kept_chain))
+    compact = fill(false, length(kept_chain))
     st = copy(stored)
     s = stride
-    seen = fill(0, C)
-    for c in 1:C
-        seen[c] = kept[c]
-    end
+    seen = copy(kept)
     for i in 1:count
         c = kept_chain[i]
         seen[c] = seen[c] - 1
@@ -101,22 +96,76 @@ end
         k = seen[c]
         if (k - 1) % s == 0
             if st[c] >= capacity
+                compact[i] = true
                 for cc in 1:C
-                    h = div(st[cc] + 1, 2)
-                    for q in 1:h
-                        source[(cc - 1) * capacity + q] = source[(cc - 1) * capacity + 2 * q - 1]
-                    end
-                    st[cc] = h
+                    st[cc] = div(st[cc] + 1, 2)
                 end
                 s = 2 * s
             end
             if (k - 1) % s == 0
                 st[c] = st[c] + 1
-                source[(c - 1) * capacity + st[c]] = columns + i
+                dest[i] = (c - 1) * capacity + st[c]
             end
         end
     end
-    (source, st, s)
+    (dest, compact, st, s)
+end
+
+# Only the host's exclusively owned store is writable. Move odd slots in
+# increasing order, never touching the tail (including now-unused slots).
+function online_store_apply!(KS, stored, dest, compact, X, order, kept_chain, count)
+    capacity = div(size(KS, 2), length(stored))
+    live = copy(stored)
+    d = size(KS, 1)
+    for i in 1:count
+        if compact[i]
+            for c in eachindex(live)
+                offset = (c - 1) * capacity
+                live[c] = cld(live[c], 2)
+                for q in 2:live[c]
+                    copyto!(KS, (offset + q - 1) * d + 1, KS, (offset + 2q - 2) * d + 1, d)
+                end
+            end
+        end
+        col = dest[i]
+        if col > 0
+            copyto!(KS, (col - 1) * d + 1, X, (order[i] - 1) * d + 1, d)
+            live[kept_chain[i]] += 1
+        end
+    end
+    KS
+end
+
+# The pure, single-call entry needs the final source of every slot. Expand
+# the same batch instructions only for that entry, including unused slots.
+@traceable function online_store_places(stored, stride, kept, kept_chain, count, columns)
+    plan = online_store_writes(stored, stride, kept, kept_chain, count, columns)
+    dest = plan[1]
+    compact = plan[2]
+    C = length(stored)
+    capacity = div(columns, C)
+    source = fill(0, columns)
+    for q in 1:columns
+        source[q] = q
+    end
+    live = copy(stored)
+    for i in 1:count
+        if compact[i]
+            for c in 1:C
+                offset = (c - 1) * capacity
+                live[c] = div(live[c] + 1, 2)
+                for q in 2:live[c]
+                    source[offset + q] = source[offset + 2 * q - 1]
+                end
+            end
+        end
+        if dest[i] > 0
+            c = kept_chain[i]
+            source[dest[i]] = columns + i
+            live[c] = live[c] + 1
+        end
+    end
+    (source, plan[3], plan[4])
 end
 @traceable function online_store_fill(KS, source, kept_X)
     S = copy(KS)
