@@ -307,60 +307,78 @@ end
 # on the positive-weight rows directly. A varying column can matter even below
 # the scale floor. QR includes ridge rows and leaves the intercept unpenalized.
 # Shared slopes also take a ridge determined by the number of training rows.
+@traceable function few_basis_factor(T, F, w, ridge, J, j, W)
+    N, p = size(T, 1), size(T, 2)
+    q = p + div(size(F, 2), max(J, 1))
+    centre, scale, varies = zeros(q), zeros(q), zeros(q)
+    A = zeros(N + q, q + 1)
+    for k in 1:q
+        c = 0.0
+        seen = false
+        previous = 0.0
+        for b in 1:N
+            v = k <= p ? T[b, k] : F[b, (k - p - 1) * J + j]
+            c = c + w[b] * v
+            if w[b] > 0.0
+                if seen & (v != previous)
+                    varies[k] = 1.0
+                end
+                previous = v
+                seen = true
+            end
+        end
+        centre[k] = ifelse(varies[k] > 0.0, c / W, previous)
+        v2 = 0.0
+        for b in 1:N
+            v = k <= p ? T[b, k] : F[b, (k - p - 1) * J + j]
+            v2 = v2 + w[b] * (v - centre[k]) * (v - centre[k])
+        end
+        scale[k] = sqrt(max(v2 / W, 1e-24))
+        for b in 1:N
+            v = k <= p ? T[b, k] : F[b, (k - p - 1) * J + j]
+            A[b, k + 1] = sqrt(w[b]) * (v - centre[k]) / scale[k]
+        end
+        # the shared values' slopes also take a ridge of strength `ridge`, from the rows' support (`online_ridge`)
+        A[N + k, k + 1] = sqrt((1e-10 + ifelse(k <= p, ridge, 0.0)) * W)
+    end
+    for b in 1:N
+        A[b, 1] = sqrt(w[b])
+    end
+    Q, R, _ = rk_try_qr(A)
+    (centre, scale, varies, Q, R)
+end
+
+@traceable function few_basis_column(factor, Y, w, j)
+    N = length(w)
+    q = length(factor[1])
+    y = zeros(N + q, 1)
+    for b in 1:N
+        y[b, 1] = sqrt(w[b]) * Y[b, j]
+    end
+    fit = few_qr_solve(factor[4], factor[5], y)
+    coef = zeros(q + 1)
+    intercept = fit[1, 1]
+    for k in 1:q
+        coef[k + 1] = ifelse(factor[3][k] > 0.0, fit[k + 1, 1] / factor[2][k], 0.0)
+        intercept = intercept - coef[k + 1] * factor[1][k]
+    end
+    coef[1] = intercept
+    coef
+end
+
 @traceable function few_basis_fit(T, F, Y, w, ridge)
-    N = size(T, 1)
     J = size(Y, 2)
-    p = size(T, 2)
-    nf = div(size(F, 2), max(J, 1))
-    q = p + nf
+    q = size(T, 2) + div(size(F, 2), max(J, 1))
     coef = zeros(q + 1, J)
     W = 0.0
-    for b in 1:N
+    for b in 1:length(w)
         W = W + w[b]
     end
     for j in 1:J
-        centre, scale, varies = zeros(q), zeros(q), zeros(q)
-        A, y = zeros(N + q, q + 1), zeros(N + q, 1)
-        for k in 1:q
-            c = 0.0
-            seen = false
-            previous = 0.0
-            for b in 1:N
-                v = k <= p ? T[b, k] : F[b, (k - p - 1) * J + j]
-                c = c + w[b] * v
-                if w[b] > 0.0
-                    if seen & (v != previous)
-                        varies[k] = 1.0
-                    end
-                    previous = v
-                    seen = true
-                end
-            end
-            centre[k] = ifelse(varies[k] > 0.0, c / W, previous)
-            v2 = 0.0
-            for b in 1:N
-                v = k <= p ? T[b, k] : F[b, (k - p - 1) * J + j]
-                v2 = v2 + w[b] * (v - centre[k]) * (v - centre[k])
-            end
-            scale[k] = sqrt(max(v2 / W, 1e-24))
-            for b in 1:N
-                v = k <= p ? T[b, k] : F[b, (k - p - 1) * J + j]
-                A[b, k + 1] = sqrt(w[b]) * (v - centre[k]) / scale[k]
-            end
-            # the shared values' slopes also take a ridge of strength `ridge`, from the rows' support (`online_ridge`)
-            A[N + k, k + 1] = sqrt((1e-10 + ifelse(k <= p, ridge, 0.0)) * W)
+        column = few_basis_column(few_basis_factor(T, F, w, ridge, J, j, W), Y, w, j)
+        for k in 1:q+1
+            coef[k, j] = column[k]
         end
-        for b in 1:N
-            A[b, 1] = sqrt(w[b])
-            y[b, 1] = sqrt(w[b]) * Y[b, j]
-        end
-        fit = few_least_squares(A, y)
-        intercept = fit[1, 1]
-        for k in 1:q
-            coef[k + 1, j] = ifelse(varies[k] > 0.0, fit[k + 1, 1] / scale[k], 0.0)
-            intercept = intercept - coef[k + 1, j] * centre[k]
-        end
-        coef[1, j] = intercept
     end
     coef
 end
@@ -391,6 +409,10 @@ end
 # factorization.
 @traceable function few_least_squares(A, Y)
     Q, R, _ = rk_try_qr(A)
+    few_qr_solve(Q, R, Y)
+end
+
+@traceable function few_qr_solve(Q, R, Y)
     rk_try_triangular_solve(UpperTriangular(R), transpose(Q) * Y)[1]
 end
 
@@ -703,9 +725,9 @@ end
 # A candidate's part of effect `j`'s centre in fold `f`: its column residualized on the base and on the cell's picks so
 # far (`fp`, every row: the training rows' residual and the held-out rows' extension), and its coefficient `g` from
 # the training residual (0 for a column without spread left on the training rows).
-@traceable function few_candidate_part(FT, GB, RES, fold, w, f, j, n, J, cap)
-    N = size(FT, 1)
-    fp = zeros(N)
+# Spliced into the trial and winner loops so both can reuse a private fp
+# without writing through an input of a traceable function.
+const FEW_CANDIDATE_PART = quote
     col = (f - 1) * J + j
     for b in 1:N
         fp[b] = FT[b, col]
@@ -733,7 +755,6 @@ end
     end
     ok = (nrm > 1e-10 * tot) & (nrm > 0.0)
     g = ifelse(ok, num / max(nrm, 1e-300), 0.0)
-    (fp, g, ok, nrm)
 end
 
 # Each cell's held-out miss of its centre, from the held-out residuals `R` (N x J, the natural term less the centre)
@@ -965,57 +986,23 @@ end
     (Dg, LW, B0, GD, same, scale, RES, held, current)
 end
 
-# Residualize one candidate on the fixed base of both folds.
-@traceable function few_pick_column(F, k, B0, GD, same, fold, w, cells, declared)
-    N = size(F, 1)
-    J = length(cells)
-    q0 = div(size(B0, 2), 2)
-    FT = zeros(N, 2 * J)
-    for f in 1:2
-        wt = zeros(N)
-        for b in 1:N
-            wt[b] = ifelse((fold[b] > 0.0) & (fold[b] != f), w[b], 0.0)
-        end
-        for j in 1:J
-            if cells[j] > 0.0
-                col = (f - 1) * J + j
-                dup = same[j] > 0.0
-                if dup
-                    for b in 1:N
-                        dup = dup & (F[b, (k - 1) * J + j] == F[b, (k - 1) * J + j - 1])
-                    end
-                end
-                if dup
-                    for b in 1:N
-                        FT[b, col] = FT[b, col - 1]
-                    end
-                else
-                    v = zeros(N)
-                    for b in 1:N
-                        v[b] = F[b, (k - 1) * J + j]
-                    end
-                    v = few_project_column(v, B0, (f - 1) * q0, q0, 1, wt)
-                    v = few_project_column(v, GD, ((f - 1) * declared) * J + j - J, declared, J, wt)
-                    for b in 1:N
-                        FT[b, col] = v[b]
-                    end
-                end
-            end
-        end
-    end
-    FT
-end
-
 # Carry the best loss, global index and residual columns across blocks.
 # Strict improvement after the first qualifying candidate preserves tie order.
-@traceable function few_pick_panel(best, panel, offset, width, base, GB, RES, held, fold, w, cells,
-                                   declared, UF, cap, count, done, picks)
+@eval @traceable function few_pick_panel(best, panel, offset, width, base, GB, RES, held, fold, w, cells,
+                                         declared, UF, cap, count, done, picks)
     limit = copy(best[1])
     chosen = copy(best[2])
     winners = copy(best[3])
     N = length(w)
     J = length(cells)
     ncells = length(count)
+    # Private to this panel. Every active column on both folds is overwritten
+    # before it is read. Inactive cells do not enter another cell's loss.
+    FT = zeros(N, 2 * J)
+    trial = zeros(N, J)
+    fp = zeros(N)
+    q0 = div(size(base[3], 2), 2)
+    wt = zeros(N)
     for k in 1:width
         slot = offset + k
         used = zeros(ncells)
@@ -1026,16 +1013,39 @@ end
                 end
             end
         end
-        FT = few_pick_column(panel, k, base[3], base[4], base[5], fold, w, cells, declared)
-        trial = copy(held)
-        for j in 1:J
-            c = Int(cells[j])
-            if c > 0
-                if (done[c] == 0.0) & (used[c] == 0.0)
-                    for f in 1:2
-                        part = few_candidate_part(FT, GB, RES, fold, w, f, j, Int(count[c]), J, cap)
-                        fp = part[1]
-                        g = part[2]
+        for f in 1:2
+            for b in 1:N
+                wt[b] = ifelse((fold[b] > 0.0) & (fold[b] != f), w[b], 0.0)
+            end
+            for j in 1:J
+                c = Int(cells[j])
+                if c > 0
+                    if (done[c] == 0.0) & (used[c] == 0.0)
+                        col = (f - 1) * J + j
+                        src = (k - 1) * J + j
+                        dup = base[5][j] > 0.0
+                        if dup
+                            for b in 1:N
+                                dup = dup & (panel[b, src] == panel[b, src - 1])
+                            end
+                        end
+                        if dup
+                            for b in 1:N
+                                FT[b, col] = FT[b, col - 1]
+                            end
+                        else
+                            v = zeros(N)
+                            for b in 1:N
+                                v[b] = panel[b, src]
+                            end
+                            v = few_project_column(v, base[3], (f - 1) * q0, q0, 1, wt)
+                            v = few_project_column(v, base[4], (f - 1) * declared * J + j - J, declared, J, wt)
+                            for b in 1:N
+                                FT[b, col] = v[b]
+                            end
+                        end
+                        n = Int(count[c])
+                        $FEW_CANDIDATE_PART
                         for b in 1:N
                             if fold[b] == f
                                 trial[b, j] = held[b, j] - g * fp[b]
@@ -1072,7 +1082,7 @@ end
 # Only this loop needs a model-specific operation. The native binding reads
 # a block from its target. A closed kernel calls its model's own query. The
 # dense helper for small pools and reference checks reads the supplied rows.
-function few_pick_definition(name, read)
+function few_pick_definition(name, read, score = :few_pick_panel, source = :data)
     :(function $name(T, F, Yc, S, dl, UF, w, chains, cells, counts, declared, slots, P, X, idx, data)
         J = length(cells)
         N = length(w)
@@ -1084,10 +1094,12 @@ function few_pick_definition(name, read)
         q = 1 + size(T, 2) + declared
         if (cap > 0) & (folds[2] > q + 1) & (folds[3] > q + 1)
             base = few_pick_base(T, F, Yc, S, dl, UF, w, fold, cells, counts, declared)
+            reader = $source
             RES = copy(base[7])
             held = copy(base[8])
             current = copy(base[9])
             GB = zeros(N, 2 * J * cap)
+            fp = zeros(N)
             count = zeros(ncells)
             # Cells in other levels have no effects in this scan.
             done = ones(ncells)
@@ -1109,9 +1121,9 @@ function few_pick_definition(name, read)
                 for block in 1:ifelse(scan, div(P + 7, 8), 0)
                     offset = (block - 1) * 8
                     width = min(P - offset, 8)
-                    panel = $read(X, idx, declared + offset, width, data)
-                    best = few_pick_panel(best, panel, offset, width, base, GB, RES, held, fold, w, cells,
-                                          declared, UF, cap, count, done, picks)
+                    panel = $read(X, idx, declared + offset, width, reader)
+                    best = $score(best, panel, offset, width, base, GB, RES, held, fold, w, cells,
+                                  declared, UF, cap, count, done, picks)
                 end
                 chosen = best[2]
                 FT = best[3]
@@ -1131,10 +1143,8 @@ function few_pick_definition(name, read)
                         if winner > 0
                             n = Int(count[c]) - 1
                             for f in 1:2
-                                part = few_candidate_part(FT, GB, RES, fold, w, f, j, n, J, cap)
-                                fp = part[1]
-                                g = part[2]
-                                sn = ifelse(part[3], 1.0 / sqrt(max(part[4], 1e-300)), 0.0)
+                                $FEW_CANDIDATE_PART
+                                sn = ifelse(ok, 1.0 / sqrt(max(nrm, 1e-300)), 0.0)
                                 gcol = ((f - 1) * cap + n) * J + j
                                 rcol = (f - 1) * J + j
                                 for b in 1:N

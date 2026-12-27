@@ -164,8 +164,10 @@ another dimension or other cells, use the emitted module and `entry_inputs`). Us
 C++/WASM builds to skip native `prepare_julia`.
 
 With a native target `t` and `bindings = nothing`, the result caches the supporting functions on first use.
-Pass `refit_tasks > 1` (default `1`) to spread the native effects chart's refit over blocks of effects across Julia
-threads; keep `1` when chains or concurrent fits already use the threads.
+Pass `refit_tasks > 1` (default `1`) to split a native effects chart's refit into blocks of effects.
+For a few-directions chart with automatic candidates and more than 16 centre columns, this also sets the maximum
+number of Julia tasks for scoring cells and fitting effect regressions. Model queries stay on the calling task.
+Keep `1` when chains or concurrent fits already use the threads.
 [`draws_chart`](@ref) prepares the refit. The diagonal option and [`frame_draws`](@ref) also prepare the map and its validity check. Both
 skip sampler setup. You can then sample with the same entries. A start needs the model density. The first step,
 first use of `entries.groups` with `groups = true` or explicit read of `entries.bindings` builds the complete set,
@@ -278,8 +280,7 @@ function carried_start end
                 tasks = default_refit_tasks(entries))
 
 The `draws` entry of [`online_entries`](@ref): today's chart fitted from carried draws before the first transition.
-Pass `tasks > 1` to spread the native effects chart's refit across `tasks` Julia threads (`entries`'s `refit_tasks`,
-default `1`, when omitted).
+`tasks` overrides the native refit task count set by `refit_tasks` on [`online_entries`](@ref) (default `1`).
 `D` holds the draws (one a column, in today's model coordinates), `GD` the gradients at them (today's density's, or
 yesterday's posterior's: the entry evaluates no density, so what they cost is the caller's to count) and `logw` a log
 weight a draw (equal by default). The fit is the learning's own refit, from the family's default chart, on the draws
@@ -320,8 +321,8 @@ end
                 log_step = fill(NaN, entries.chains), data = entries.draws_inputs.data,
                 tasks = default_refit_tasks(entries)) -> state
 
-[`draws_chart`](@ref) then [`carried_start`](@ref) from the whole fit. Pass `tasks > 1` to spread the native effects
-chart's refit across Julia threads (`entries`'s `refit_tasks`, default `1`, when omitted). The diagonal inverse mass stays fixed
+[`draws_chart`](@ref) then [`carried_start`](@ref) from the whole fit. The native refit uses the same
+`tasks` setting as [`draws_chart`](@ref). The diagonal inverse mass stays fixed
 through step-size search, warm-up and sampling. Pass `metric = :unit` for chart-only trajectories.
 Returns a `phase = 2` state
 when the fitted chart holds the starts, the cold start from them otherwise. The model evaluations it spends are the

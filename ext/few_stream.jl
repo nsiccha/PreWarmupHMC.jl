@@ -89,7 +89,9 @@ end
 #
 # For a native method these calls reference ordinary Julia functions.
 # Closed entries bind the same names to the model's point kernels (`few_closed_stream`).
-function few_stream_definitions(names, features, pullback, width)
+function few_stream_definitions(names, features, pullback, width; native = false)
+    score = native ? :few_native_pick_panel : :few_pick_panel
+    effects_fit = native ? :few_native_effects : :few_effects_fit_features
     (; panel, pick, gather, fit, point, rows, back, reverse_rows) = names
     (
     :(function $panel(X, idx, offset, width, data)
@@ -105,7 +107,7 @@ function few_stream_definitions(names, features, pullback, width)
         end
         out
     end),
-    few_pick_definition(pick, panel),
+    few_pick_definition(pick, panel, score, native ? :(few_panel_reader(X, idx, data)) : :data),
     :(function $gather(X, idx, ids, data)
         n = length(idx)
         h = size(ids, 2)
@@ -140,7 +142,7 @@ function few_stream_definitions(names, features, pullback, width)
             end
         end
         Fd = $gather(X, idx, ids, data)
-        base = few_effects_fit_features(Z, G, S, T, Fd, w, omega, K, ridge)
+        base = $effects_fit(Z, G, S, T, Fd, w, omega, K, ridge)
         Yc = few_centre_target(Z, G, S, base[1], base[2])
         P = W - declared
         picks = $pick(T, Fd, Yc, S, base[1], base[2], w, chains, local_cells, counts, declared, slots, P, X, idx, data)
@@ -152,7 +154,7 @@ function few_stream_definitions(names, features, pullback, width)
             act = few_active_slots(local_cells, counts, declared, W, picks, min(slots, P))
             selected = few_gather_features(zeros(0, 0), act, div(size(acc[6], 2), 2))[2]
             F = $gather(X, idx, selected, data)
-            final = few_effects_fit_features(Z, G, S, T, F, w, omega, K, ridge)
+            final = $effects_fit(Z, G, S, T, F, w, omega, K, ridge)
             result = few_stream_put(acc, final, selected, F, picks, idx, offset)
         else
             result = few_stream_put(acc, base, ids, Fd, picks, idx, offset)
@@ -203,31 +205,142 @@ const STREAM_NAMES = (; panel = :few_native_panel, pick = :few_native_pick, gath
                         back = :few_native_back, reverse_rows = :few_native_reverse_rows)
 few_stream_query(q, d) = d.values(q, d.data)
 few_stream_pullback(q, C, d) = d.pullback(q, C, d.data)
-for definition in few_stream_definitions(STREAM_NAMES, :few_stream_query, :few_stream_pullback, :(data.width))
+for definition in few_stream_definitions(STREAM_NAMES, :few_stream_query, :few_stream_pullback, :(data.width); native = true)
     Core.eval(@__MODULE__, definition)
+end
+
+# The compact fit is a native binding of the level method. Its queries borrow
+# target buffers, so only the work on the resulting numbers may run in parallel.
+few_tasks() = get(task_local_storage(), :prewarmuphmc_refit_tasks, 1)::Int
+
+# Keep each cell's effects together and in their original order: the loss
+# sums over them before solving for the directions. Cell IDs can have gaps
+# and a matrix column's effects need not be consecutive.
+function few_pick_groups(cells, done, tasks)
+    members = [Int[] for _ in eachindex(done)]
+    for j in eachindex(cells)
+        c = Int(cells[j])
+        c > 0 && done[c] == 0 && push!(members[c], j)
+    end
+    live = findall(!isempty, members)
+    sort!(live; by = c -> length(members[c]), rev = true)
+    nt = min(tasks, length(live))
+    [(cs, reduce(vcat, members[cs])) for cs in (live[i:nt:end] for i in 1:nt)]
+end
+
+function few_native_pick_panel(best, panel, offset, width, base, GB, RES, held, fold, w, cells,
+                               declared, UF, cap, count, done, picks)
+    tasks = few_tasks()
+    if tasks <= 1 || length(count) <= 1
+        return few_pick_panel(best, panel, offset, width, base, GB, RES, held, fold, w, cells,
+                              declared, UF, cap, count, done, picks)
+    end
+    J = length(cells)
+    limit, chosen, winners = map(copy, best)
+    @sync for (cs, js) in few_pick_groups(cells, done, tasks)
+        Threads.@spawn begin
+            # Only index lists and the worker's own output and scratch are
+            # private. In particular no worker copies the window or fold basis.
+            columns(n) = [k * J + j for k in 0:n-1 for j in js]
+            cols = columns(2)
+            local_id = Dict(c => i for (i, c) in enumerate(cs))
+            ids = [Float64(local_id[Int(cells[j])]) for j in js]
+            prior = (view(best[1], cs), view(best[2], cs), view(best[3], :, cols))
+            basis = (view(base[1], :, js), base[2], base[3], view(base[4], :, columns(2declared)), view(base[5], js))
+            part = few_pick_panel(prior, view(panel, :, columns(width)), offset, width, basis,
+                                  view(GB, :, columns(2cap)), view(RES, :, cols), view(held, :, js),
+                                  fold, w, ids, declared, view(UF, js, :), cap, count[cs], done[cs],
+                                  picks[[(c - 1) * cap + i for c in cs for i in 1:cap]])
+            limit[cs] .= part[1]
+            chosen[cs] .= part[2]
+            winners[:, cols] .= part[3]
+        end
+    end
+    (limit, chosen, winners)
+end
+
+# Tag only the compact binding's gathered columns. The emitted and native
+# fits use the same factorization and solve; Julia can schedule independent
+# right-hand sides and keep a factor for consecutive identical designs.
+struct FewBasis <: AbstractMatrix{Float64}
+    values::Matrix{Float64}
+end
+Base.size(F::FewBasis) = size(F.values)
+Base.getindex(F::FewBasis, i::Int, j::Int) = F.values[i, j]
+
+few_native_effects(Z, G, S, T, F, w, omega, K, ridge) =
+    few_effects_fit_features(Z, G, S, T, FewBasis(F), w, omega, K, ridge)
+
+function few_basis_fit(T, F::FewBasis, Y, w, ridge)
+    J = size(Y, 2)
+    nf = div(size(F, 2), max(J, 1))
+    q = 1 + size(T, 2) + nf
+    coef = zeros(q, J)
+    W = 0.0
+    for b in eachindex(w)
+        W += w[b]
+    end
+    # Keep simultaneous padded QR systems within the refit's linear workspace.
+    nt = min(few_tasks(), max(1, div(J, q)))
+    function solve(js)
+        factor = few_basis_factor(T, F.values, w, ridge, J, first(js), W)
+        for j in js
+            if j != first(js) && !all(k -> isequal(view(F.values, :, k * J + j),
+                                                    view(F.values, :, k * J + j - 1)), 0:nf-1)
+                factor = few_basis_factor(T, F.values, w, ridge, J, j, W)
+            end
+            coef[:, j] .= few_basis_column(factor, Y, w, j)
+        end
+    end
+    if nt == 1
+        J > 0 && solve(1:J)
+    else
+        @sync for js in Iterators.partition(1:J, cld(J, nt))
+            Threads.@spawn solve(js)
+        end
+    end
+    coef
 end
 
 # Filter the scatter plan once per panel. The query borrows its model
 # values for one point, and only the requested slots are broadcast across
 # effects. Custom targets can still fill one complete point in place.
+struct FewPanelReader
+    values::NativeFeatures
+    panel::Matrix{Float64}
+    buf::Matrix{Float64}
+    q::Vector{Float64}
+end
+
+few_panel_reader(X, idx, data) = data
+function few_panel_reader(X, idx, d::NamedTuple{(:values, :pullback, :data, :width), T}) where
+                         {T<:Tuple{NativeFeatures, Any, Any, Any}}
+    v = d.values
+    width = v.values! isa PreWarmupHMC.PreparedCentreValues ? 8 : v.F
+    FewPanelReader(v, zeros(size(X, 1), 8length(idx)), zeros(v.J, width), zeros(size(X, 2)))
+end
+
 function few_native_panel(X, idx, offset, width, d::NamedTuple{(:values, :pullback, :data, :width), T}) where
                          {T<:Tuple{NativeFeatures, Any, Any, Any}}
-    values = d.values
-    read! = values.values!
+    few_native_panel(X, idx, offset, width, few_panel_reader(X, idx, d))
+end
+
+# The next panel can overwrite this one once every scoring task has joined.
+function few_native_panel(X, idx, offset, width, reader::FewPanelReader)
+    read! = reader.values.values!
     if read! isa PreWarmupHMC.PreparedCentreValues
         slots = [PreWarmupHMC.CentreSlot[(k - offset, at, logged) for (k, at, logged) in cell
                                         if offset < k <= offset + width] for cell in read!.slots]
         subset! = PreWarmupHMC.PreparedCentreValues(read!.query, read!.single, read!.blocks, slots)
-        return few_fill_panel(subset!, X, idx, values.J, 8, 0, width)
+        return few_fill_panel!(reader, subset!, X, idx, 0, width)
     end
-    few_fill_panel(read!, X, idx, values.J, values.F, offset, width)
+    few_fill_panel!(reader, read!, X, idx, offset, width)
 end
 
-function few_fill_panel(read!, X, idx, J, W, offset, width)
+function few_fill_panel!(reader, read!, X, idx, offset, width)
     N, n = size(X, 1), length(idx)
-    out = zeros(N, 8n)
-    buf = zeros(J, W)
-    q = zeros(size(X, 2))
+    out, buf, q = reader.panel, reader.buf, reader.q
+    width < 8 && fill!(view(out, :, width*n+1:8n), 0.0)
     for b in 1:N
         copyto!(q, view(X, b, :))
         fill!(buf, 0.0)

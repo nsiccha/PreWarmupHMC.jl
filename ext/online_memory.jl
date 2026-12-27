@@ -45,7 +45,9 @@ function chart_layout(family::FewChartFamily, J, p, tasks, width = family.centre
     fixed += 4point + 4trace * (family.levels + 1)
     # The panel, two fold residuals and winner, projected columns and
     # trial loss coexist during a scan. The selected basis is N × 2J × cap.
-    # The scan has ended when the regression with its winners starts.
+    # Compact workers partition those columns and share the fold bases.
+    # The scan ends before the regressions start. Their concurrent padded
+    # systems use at most J columns in total (or one system if wider).
     if cap > 0
         work = max(work, J * (36 + 2cap + 3declared))
     end
@@ -101,7 +103,7 @@ function chart_storage(d, J, p, C, layout, settings, depth, groups)
     # at 128 rows. Reserve 32 MiB, also for the separate grouped entries.
     prepared = (groups ? 2 : 1) * 32 * 2^20
     # Each simultaneous chain group may retain a point query, its
-    # cotangent and work copies. The refit itself runs on the coordinator.
+    # cotangent and work copies. Refit workers share the coordinator's window.
     workers += 4 * (groups ? C : 1) * layout.point + copies * layout.trace
     # Two padded real Fourier buffers and two lag vectors for a long positive sequence.
     workspace = prepared + 8 * (copies * live + 12batch*d + workers + 14C*capacity + (Int128(1) << depth))

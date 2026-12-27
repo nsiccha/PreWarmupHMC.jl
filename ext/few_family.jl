@@ -850,6 +850,7 @@ end
 
 struct FewChartRefit
     target::Any
+    default_tasks::Int
     slots::Int
     q::Any
     rows::Int
@@ -876,8 +877,11 @@ function _native_refit(state::FewChartRefit, X, GX, w, chains, levels, fc)
     read = online_weighted_rows(w)
     prepared = _few_refit_prepared(state, length(read.rows))
     candidates = state.q.candidates
-    out = few_refit_result(prepared, state.L, candidates, X[read.rows, :], GX[read.rows, :], read.w,
-                           chains[read.rows], state.omega, fc.data)
+    key = :prewarmuphmc_refit_tasks
+    out = task_local_storage(key, get(task_local_storage(), key, state.default_tasks)) do
+        few_refit_result(prepared, state.L, candidates, X[read.rows, :], GX[read.rows, :], read.w,
+                         chains[read.rows], state.omega, fc.data)
+    end
     numbers = candidates ? few_refit_trace_picks(out.ec, out.picks) : few_refit_trace(out.ec)
     (few_control_pack_features(fc.control, out.dl, out.UF, out.e, out.B, out.m, out.Lp, out.DF), numbers)
 end
@@ -888,7 +892,7 @@ function online_chart_refit(@nospecialize(t::Target), family::FewChartFamily; ro
     q = few_method_inputs(t, few_family_directions(t, family); slots = family.centre_slots)
     L = q.L
     omega = L == 1 ? few_omega(q.J, min(q.K + 8, q.J)) : nothing
-    NativeRefit(FewChartRefit(t, family.centre_slots, q, Int(rows), data, L, omega,
+    NativeRefit(FewChartRefit(t, Int(tasks), family.centre_slots, q, Int(rows), data, L, omega,
                                Dict{Int,Any}(), Int[], ReentrantLock()))
 end
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Native few-directions chart refits with automatic candidates and more than 16 centre columns can use the
+  chain groups' Julia threads while the chains wait. The refit reuses candidate buffers and QR factors for
+  identical regressions. For standalone entries, use `refit_tasks` on `online_entries` (default 1).
+
 ## 0.1.82
 
 - **Compiling the emitted C++ of an entry that fits a chart now needs Eigen's headers** (tested with 5.0.1, the

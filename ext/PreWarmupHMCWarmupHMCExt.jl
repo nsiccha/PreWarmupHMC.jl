@@ -803,6 +803,9 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
     settings = saved === nothing ? something(settings, default_settings(t; chains = n)) : saved.settings
     family = saved === nothing ? something(family, default_family(t)) : saved.family
     settings.chains == n || throw(ArgumentError("`settings.chains` is $(settings.chains); there are $n RNGs"))
+    # While the groups are joined, the compact chart can use their task
+    # budget for the independent cells and regressions of a refit.
+    refit_tasks = family isa PreWarmupHMC.FewChartFamily && PreWarmupHMC.compact_centres(t) ? length(groups) : 1
     rows = saved === nothing ? nothing : size(saved.state.WX, 1)
     saved_rows = saved === nothing && draws isa NamedTuple && get(draws, :D, nothing) isa AbstractMatrix ?
         size(draws.D, 2) : 0
@@ -811,9 +814,9 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
     memory = if saved !== nothing && saved.finished
         nothing  # returning finished results builds no entries
     elseif saved !== nothing
-        ext.resumed_chart_memory(t; chains = n, settings, family, rows, groups = grouped, memory_limit_bytes)
+        ext.resumed_chart_memory(t; chains = n, settings, family, rows, groups = grouped, refit_tasks, memory_limit_bytes)
     else
-        ext.checked_chart_memory(t; chains = n, settings, family, groups = grouped, saved_rows, memory_limit_bytes)
+        ext.checked_chart_memory(t; chains = n, settings, family, groups = grouped, refit_tasks, saved_rows, memory_limit_bytes)
     end
     if memory !== nothing
         saved === nothing || length(saved.state.control) == memory.control_length || throw(ArgumentError(
@@ -842,7 +845,7 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
     targets = PreWarmupHMC.replicates(t, min(n, threads))
     if saved === nothing
         run, E, s = chart_start(p, ext, rngs, t, n, d; init, draws, settings, family, first_stage,
-                                probe = plan !== nothing, targets, grouped, memory, clock)
+                                probe = plan !== nothing, targets, grouped, refit_tasks, memory, clock)
         checks, finished = NO_CHECKS, false
         X = [Vector{Float64}[] for _ in 1:n]
         div = [Bool[] for _ in 1:n]
@@ -855,7 +858,7 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
         if !finished
             phase!(p, :building_entries, "Building sampling entries")
             started = time_ns()
-            E = PreWarmupHMC.online_entries(t; chains = n, run.settings, run.family, groups = grouped,
+            E = PreWarmupHMC.online_entries(t; chains = n, run.settings, run.family, groups = grouped, refit_tasks,
                                                memory.rows, memory.memory_limit_bytes)
             timed!(clock, :entries, started)
         end
@@ -970,7 +973,7 @@ const RUN_KEYS = (:sampler, :schema, :names, :effects, :form, :coupled, :centres
 # the chart fitted from `draws`, then the entries and their first state. Returns the run (`RUN_KEYS`), the entries and
 # that state.
 function chart_start(p, ext, rngs, t::Target, n, d; init, draws, settings, family, first_stage, probe::Bool, targets,
-                     grouped::Bool, memory, clock::ChartTime)
+                     grouped::Bool, refit_tasks, memory, clock::ChartTime)
     pool = draws === nothing ? pool_matrix(init, d, n) : nothing
     carried = draws === nothing ? nothing : draws_checked(draws, init, first_stage, d, n, memory.rows)
     # Two counter-based seeds a chain, drawn from its RNG in this order: the first stage's lane, then the warm-up's
@@ -993,7 +996,7 @@ function chart_start(p, ext, rngs, t::Target, n, d; init, draws, settings, famil
     timed!(clock, :first_stage, started)
     phase!(p, :building_entries, "Building sampling entries")
     started = time_ns()
-    E = PreWarmupHMC.online_entries(t; chains = n, settings, family, groups = grouped, memory.rows,
+    E = PreWarmupHMC.online_entries(t; chains = n, settings, family, groups = grouped, refit_tasks, memory.rows,
                                     memory.memory_limit_bytes)
     timed!(clock, :entries, started)
     started = time_ns()

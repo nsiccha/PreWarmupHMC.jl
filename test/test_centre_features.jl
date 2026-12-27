@@ -1112,6 +1112,59 @@ end
     @test acc[6] ≈ [0 0; -4 0; 0 -4; 0 -4] atol = 1e-5
 end
 
+@testset "compact refit across tasks" begin
+    ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
+    rng = Xoshiro(131)
+    N, J, W = 128, 24, 19
+    w = 0.1 .+ rand(rng, N)
+    w[1:13:end] .= 0
+    chains = repeat(1.0:8; inner = 16)
+    chains[2] = 0.0
+    T = randn(rng, N, 2)
+    # A cell can be split in the model's order. Cell 2 has no effects in
+    # this level, cell 4 needs no candidate and some effects have no cell.
+    cells = repeat([1.0, 3, 5, 5, 0, 4], 4)
+    UF = randn(rng, J, 2)
+    F = randn(rng, N, J * W)
+    F[:, 4:J:end] .= F[:, 3:J:end]
+    F[:, 17J+1:18J] .= F[:, J+1:2J]  # tie in the last panel
+    Y = F[:, J+1:2J] + 0.5F[:, 18J+1:end]
+    Y[:, cells .== 4] .= 0
+    # The native point callback owns mutable workspace. Only the caller
+    # may use it, even when several tasks score its results.
+    owner = current_task()
+    function values!(dest, q)
+        current_task() === owner || error("concurrent query")
+        copyto!(dest, q)
+    end
+    data = (; values = ext.NativeFeatures(values!, J, W), pullback = nothing, data = (;), width = W)
+    for declared in (0, 1)
+        args = (T, F[:, 1:declared*J], Y, ones(N, J), ones(J), UF, w, chains, cells, fill(1.0 * declared, 5),
+                declared, 3, W - declared, F, collect(1:J))
+        picks = ext.few_pick_stored(args..., (;))
+        @test picks[1:2] == [2, W] .- declared
+        @test iszero(picks[[4:6; 10:12]])
+        for tasks in (1, 2, 8)
+            got = task_local_storage(:prewarmuphmc_refit_tasks, tasks) do
+                ext.few_native_pick(args..., data)
+            end
+            @test got == picks
+        end
+    end
+
+    # Change just the last value of the second slot after a run of equal
+    # designs. Even one differing row must invalidate the previous QR.
+    basis = repeat(randn(rng, N, 1), 1, 2J)
+    basis[end, J+4] += 1
+    ref = ext.few_basis_fit(T, basis, Y, w, 0.25)
+    for tasks in (1, 3)
+        fit = task_local_storage(:prewarmuphmc_refit_tasks, tasks) do
+            ext.few_basis_fit(T, ext.FewBasis(basis), Y, w, 0.25)
+        end
+        @test isequal(fit, ref)
+    end
+end
+
 # The last candidate explains both effects. Extra candidates in earlier
 # blocks are distractors. The same model can be fitted with just the winner.
 function pool_target(W, levels)
@@ -1171,6 +1224,15 @@ end
         end
         maps = ext.online_chart_maps(t, family; data = (;))
         fc = ext.online_frame_control(control, t.effects, t.shared, t.form, (;))
+        entries = PreWarmupHMC.online_entries(t; chains = 8, family, rows = N, refit_tasks = 2, prepare = false)
+        refit = ext.entry_part(entries, :refit, :binding).refit
+        @test refit.state.default_tasks == 2
+        parallel = refit(X, GX, ones(N), chains, 4, fc)
+        serial = task_local_storage(:prewarmuphmc_refit_tasks, 1) do
+            refit(X, GX, ones(N), chains, 4, fc)
+        end
+        @test isequal(parallel, serial)
+        @test parallel[1] == control
         rr, f, gg = maps.frame_rows(X, GX, lp, fc)
         @test maps.model_points(rr, fc) ≈ X
         @test maps.sits(X, fc)
