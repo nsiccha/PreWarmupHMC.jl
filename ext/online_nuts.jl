@@ -234,21 +234,29 @@ end
 PreparedAdvance{I,O,S}(prototypes::P, native::W, oracle::R, buffers::NTuple{2,B}) where {I,O,S,P<:NamedTuple,W,R,B<:Tuple} =
     PreparedAdvance{I,O,S,P,W,R,B}(prototypes, native, oracle, buffers, Ref(1))
 
+# That step with a metric of a diagonal and `rank` directions, for `d` coordinates, trees of at most `D` doublings and a
+# control of `L` numbers: the method on `target`, the prototypes of its inputs, and a fresh tree. The tree is read from
+# the step's own result, so its fields are those this method takes and returns: they depend on the metric, and change
+# with ReactiveKernelMethods' versions.
+function advance_method(target, rule, d, D, rank, L)
+    method = nuts_advance_method(; value_and_gradient = target, rule, metric = :lowrank)
+    prototypes = nuts_advance_prototypes(method; variates = nuts_variates(0, 1, 1, d, D), position = zeros(d),
+                                         logdensity = 0.0, gradient = zeros(d), step_size = 0.1, inverse_mass = ones(d),
+                                         metric_directions = zeros(d, rank), metric_variances = ones(rank),
+                                         control = zeros(L), max_depth = D, divergence_threshold = 1000.0)
+    (; tree) = nuts_advance_result(method, map(name -> prototypes[name], nuts_advance_outputs(method)))
+    (; method, prototypes, tree)
+end
+
 function advance_prepared(n::SegmentOnlineNUTS, rank::Int)
     get!(n.advancing, rank) do
-        d = dimension(n.target)
-        method = nuts_advance_method(; value_and_gradient = online_joint_target(n.frame), rule = n.rule, metric = :lowrank)
-        prototypes = nuts_advance_prototypes(method; variates = nuts_variates(0, 1, 1, d, n.max_depth),
-                                             position = zeros(d), logdensity = 0.0, gradient = zeros(d), step_size = 0.1,
-                                             inverse_mass = ones(d), metric_directions = zeros(d, rank),
-                                             metric_variances = ones(rank), control = zeros(n.control_length),
-                                             max_depth = n.max_depth, divergence_threshold = 1000.0)
+        (; method, prototypes, tree) = advance_method(online_joint_target(n.frame), n.rule, dimension(n.target),
+                                                      n.max_depth, rank, n.control_length)
         inputs, outputs = nuts_advance_inputs(method), nuts_advance_outputs(method)
-        slots = keys(nuts_advance_state(zeros(d), n.max_depth; rule = n.rule))
         native = prepare_julia(resolve_method(method; valid = inputs, outputs), prototypes; gradient = :eval)
         oracle = bind_julia_oracle(native, NativeFrameOracle(n.frame))
         buffer() = map(name -> (x = prototypes[name]; x isa AbstractArray ? similar(x) : nothing), outputs)
-        PreparedAdvance{inputs,outputs,slots}(prototypes, native, oracle, (buffer(), buffer()))
+        PreparedAdvance{inputs,outputs,keys(tree)}(prototypes, native, oracle, (buffer(), buffer()))
     end
 end
 
@@ -283,7 +291,7 @@ end
                     metric_variances, control, max_depth, divergence_threshold) -> NamedTuple
 
 One leapfrog step of a NUTS transition from the integrator's point `(r, f, g)` (ReactiveKernelMethods'
-`nuts_advance_kernel`, run natively): `tree` is the transition's tree so far (a fresh `nuts_advance_state` at its start)
+`nuts_advance_kernel`, run natively): `tree` is the transition's tree so far (`advance_method`'s fresh one at its start)
 and `variates` the transition's, its column `transition`. The result has the kernel's fields (`tree`, `position`,
 `logdensity`, `gradient`, `done`, `n_states`, `depth`, `diverged`, `acceptance_rate`); it shares buffers that the call
 after next overwrites, so read it before then. While `done` is false every input but the tree and the point must stay

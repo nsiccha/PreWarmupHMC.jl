@@ -796,7 +796,8 @@ field names a group's entry takes (`inputs`), those that hold one block a chain 
 its name, element type and, for each axis, the sizes whose product it is (`out`; `d` coordinates, `C` chains, `W` rounds
 a batch). Fields of the keywords `inputs` and `meta` are added, and replace those of the same name.
 
-It exists once ReactiveKernelMethods and ReactiveKernels are loaded. Compiling the C++ needs Eigen's headers.
+It exists once ReactiveKernelMethods and ReactiveKernels are loaded. From ReactiveKernelMethods 0.1.99 on, writing the
+C++ also needs ReactiveKernelsCpp loaded. Compiling it needs Eigen's headers.
 """
 function online_wasm_sources end
 

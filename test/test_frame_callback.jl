@@ -380,7 +380,7 @@ Base.getindex(v::ReadCount, i::Int) = (v.reads += 1; v.data[i])
         worker() = (m = segment(); ext.advance_bindings(ext.advance_prepared(m, 0), m, zeros(L)))
         shared_worker = worker()
         pinned = hcat(chart, moved, cold)
-        tree = ext.nuts_advance_state(zeros(d), 3; rule = n.rule)
+        (; tree) = ext.advance_method(ext.online_joint_target(n.frame), n.rule, d, 3, 0, L)
         v = ext.nuts_variates(1, 1, 1, d, 3)
         function leaf(w, pinned, c; trajectory = 1, start = fresh(pinned[:, c], r))
             step = pinned[1, c] == 0 ? w.advance_model : w.advance_frame

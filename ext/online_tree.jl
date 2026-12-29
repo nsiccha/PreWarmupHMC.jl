@@ -5,20 +5,21 @@
 # tree lives in the state between calls, beside the integrator's point (`PR`, `PF`, `PG`) and what the tree is pinned
 # to while it runs.
 #
-# The tree is ReactiveKernelMethods' opaque record (`nuts_advance_state`): scalars, counts, flags, vectors of the
-# dimension and `max_depth`×d checkpoints, all zero in a fresh tree. The entries hold every chain's tree in one state
-# field, `Ttree`, with one column a chain, as the first stage holds its walkers (`first_walker_get`): the scalars,
-# counts and flags first, one row each in the slots' order (a count as its value, at most 2^max_depth, and a flag as 1
-# or 0), then the vectors, then the checkpoints, each column-major. A chain's tree is written back by one indexed
-# write of its own column, a group takes and returns its chains' columns like any other's, and a fresh tree is a zero
-# column. One field keeps the entries small: ReactiveKernelMethods compiles a point into one Julia function with each
-# routine written out at every call, so a state field a slot (36 of them) added several statements a slot at every
-# `begin!` and `advance!`. The slots' names, number and order are ReactiveKernelMethods' and change with its versions,
+# The tree is ReactiveKernelMethods' opaque record (`advance_method`, online_nuts.jl): scalars, counts, flags, vectors
+# of the dimension and `max_depth`×d checkpoints. The entries hold every chain's tree in one state field, `Ttree`, with
+# one column a chain, as the first stage holds its walkers (`first_walker_get`): the scalars, counts and flags first,
+# one row each in the slots' order (a count as its value, at most 2^max_depth, and a flag as 1 or 0), then the vectors,
+# then the checkpoints, each column-major. A chain's tree is written back by one indexed write of its own column, a
+# group takes and returns its chains' columns like any other's, and a fresh tree is `online_fresh_tree`'s column. One
+# field keeps the entries small: ReactiveKernelMethods compiles a point into one Julia function with each routine
+# written out at every call, so a state field a slot (36 of them) added several statements a slot at every `begin!` and
+# `advance!`. The slots' names, number and order are ReactiveKernelMethods' and change with its versions,
 # so a saved `Ttree` is read only in the layout it was written in (`tree_layout_matches`).
 
 # The stopping rule the entries' NUTS runs (`nuts_segment_method`'s default, ReactiveKernelMethods' `:dynamichmc`).
 const TREE_RULE = :dynamichmc
-const TREE_EXEMPLAR = nuts_advance_state(zeros(2), 2; rule = TREE_RULE)
+# A fresh tree of the step the entries run, on a target that is never called.
+const TREE_EXEMPLAR = advance_method(online_joint_target(nothing), TREE_RULE, 2, 2, 0, 1).tree
 const TREE_SLOTS = keys(TREE_EXEMPLAR)
 tree_kind(::Bool) = :flag
 tree_kind(::Integer) = :count
@@ -36,7 +37,8 @@ tree_row(s) = findfirst(==(s), TREE_SMALL)
 # The rows of a chain's column for `d` coordinates and checkpoints of `D` rows.
 tree_height(d, D) = TREE_N_SMALL + (TREE_N_VECTORS + TREE_N_CHECKPOINTS * D) * d
 # Whether a saved `Ttree` has this layout. `slots` are the names its save recorded, `nothing` before 0.1.74: the height
-# alone then tells ReactiveKernelMethods 0.1.90's layout (18 vectors) from 0.1.91's (16).
+# alone then tells the layouts of ReactiveKernelMethods 0.1.90 (18 vectors), 0.1.91 (16) and 0.1.99 (16, and the flag
+# `standard_momentum`, which says that the momenta are in the metric's own coordinates) apart.
 tree_layout_matches(Ttree, slots, d, D) = size(Ttree, 1) == tree_height(d, D) && (slots === nothing || slots == TREE_SLOTS)
 
 # A running tree is pinned to what it started with, since ReactiveKernelMethods requires every input but the point to
@@ -125,6 +127,18 @@ tree_pack_small(s) = (x = :(tree.$s); k = TREE_KINDS[findfirst(==(s), TREE_SLOTS
     column
 end
 
+# The rows of a fresh tree's column that are not 0, with their values: none before ReactiveKernelMethods 0.1.99, and since
+# then `standard_momentum`.
+const TREE_FRESH = Tuple(row => x for (row, x) in enumerate(online_tree_pack(TREE_EXEMPLAR)) if x != 0)
+all(first(entry) <= TREE_N_SMALL for entry in TREE_FRESH) || error(
+    "ReactiveKernelMethods $(pkgversion(ReactiveKernelMethods)) starts a NUTS tree with a vector that is not 0, which " *
+    "`online_fresh_tree` does not write")
+@eval @traceable function online_fresh_tree(height)
+    column = zeros(height)
+    $((:(column[$row] = $x) for (row, x) in TREE_FRESH)...)
+    column
+end
+
 # The chains whose tree reported `done` on its last call (it is no longer in a transition).
 @eval @traceable function online_tree_done(T)
     C = size(T, 2)
@@ -136,7 +150,7 @@ end
 end
 
 # The statements that make the tree fields for `C` chains in a start, for checkpoints of `max_depth` rows, after the
-# metric: every tree fresh, nothing pinned yet.
+# metric: nothing pinned yet, and no tree, which each chain gets with its first trajectory (`begin!`).
 const TREE_INIT = quote
     Tt = online_int_zeros(C)
     Tcontrol = online_zeros_matrix(length(default_control), C)
@@ -152,7 +166,8 @@ tree_state_exemplar(d, C, L, k, D) =
     (; Tt = zeros(Int, C), Tcontrol = zeros(L, C), Tim = zeros(d, C), TU = zeros(d * k, C), TS = zeros(k, C),
        Ttree = zeros(tree_height(d, D), C))
 function tree_hints(d, k, D)
-    tree = nuts_advance_state(zeros(d), D; rule = TREE_RULE)
-    (; tree_c = tree, tree_new = zeros(tree_height(d, D)), fresh_tree = zeros(tree_height(d, D)),
+    column = online_fresh_tree(tree_height(d, D))
+    tree = online_tree_take(reshape(column, :, 1), 1, d)
+    (; tree_c = tree, tree_new = column, fresh_tree = column,
        leaf_tree = tree, leaf_done = false, leaf_depth = 0)
 end

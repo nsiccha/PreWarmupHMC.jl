@@ -872,9 +872,9 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
             ext.tree_layout_matches(saved.state.Ttree, get(saved, :tree_slots, nothing), length(t.names), settings.max_depth) ||
             throw(ArgumentError(
                 "The checkpoint's running trajectories were saved with another version of ReactiveKernelMethods, whose " *
-                "tree has a different layout ($(pkgversion(ext.ReactiveKernelMethods)) is loaded; 0.1.91 changed it). " *
-                "Resume with the version that wrote the checkpoint, or start afresh with `overwrite = true` in place of " *
-                "`resume = true`."))
+                "tree has a different layout ($(pkgversion(ext.ReactiveKernelMethods)) is loaded; 0.1.91 and 0.1.99 " *
+                "changed it). Resume with the versions of PreWarmupHMC and ReactiveKernelMethods that wrote the " *
+                "checkpoint, both of them, or start afresh with `overwrite = true` in place of `resume = true`."))
         if p.node !== nothing
             need = Base.format_bytes(Int(memory.estimated_bytes))
             limit = Base.format_bytes(memory.memory_limit_bytes)

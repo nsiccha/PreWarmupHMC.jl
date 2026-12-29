@@ -965,7 +965,7 @@ const ROUTINE_BEGIN = :(begin!(c, at_round) = begin
     PG[:, c] = new_PG
     no_steps = 0
     Pn[c] = no_steps
-    fresh_tree = online_zeros(size(Ttree, 1))
+    fresh_tree = online_fresh_tree(size(Ttree, 1))
     Ttree[:, c] = fresh_tree
 end)
 

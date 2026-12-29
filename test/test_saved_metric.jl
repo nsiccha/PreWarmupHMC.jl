@@ -63,6 +63,8 @@ using ReactiveKernelMethods, Random
         next = ext.segment_run(args...; inverse_mass = fit.inverse_mass)
         @test r.Tim[:, c] == fit.inverse_mass && r.Tcontrol[:, c] == fit.control && r.Tt[c] == 1 && r.Pn[c] == 0
         @test r.PR[:, c] == s0.R[:, c]
+        # fresh, not merely zeros: since ReactiveKernelMethods 0.1.99 a tree says which coordinates its momenta are in
+        @test r.Ttree[:, c] == ext.online_fresh_tree(size(r.Ttree, 1))
         tree = ext.online_tree_take(r.Ttree, c, size(r.R, 1))
         U = ext.online_unvec(r.TU[:, c], 2, size(r.TS, 1))
         v = b.variates(seeds[c], r.Tt[c], 1, 2, D_max)

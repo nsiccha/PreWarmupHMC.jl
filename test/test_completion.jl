@@ -801,6 +801,11 @@ end
             Base.invokelatest(ext.atomic_serialize, joinpath(tall, "cp_latest.jls"),
                               merge(before_74, (; state = merge(saved.state, (; Ttree = taller)), finished = false)))
             renamed = other_trees(; tree_slots = reverse(saved.tree_slots), finished = false)
+            # one with a number fewer, as ReactiveKernelMethods 0.1.98 has against 0.1.99, with its names and without
+            kept_rows = setdiff(axes(saved.state.Ttree, 1), method_ext.TREE_N_SMALL)
+            shorter = (; state = merge(saved.state, (; Ttree = saved.state.Ttree[kept_rows, :])), finished = false)
+            short = other_trees(; shorter..., tree_slots = filter(!=(last(method_ext.TREE_SMALL)), saved.tree_slots))
+            short_unnamed = other_trees(; shorter..., tree_slots = nothing)
             @test refusal(() -> complete(fresh(), t8; adaptation = :chart, resume = true,
                                          checkpoint_dir = other_trees(; tree_slots = ()))) === nothing
             rngs = fresh()
@@ -819,6 +824,8 @@ end
                     (t8, (; checkpoint_dir = foreign, resume = true), "not written by the chart route"),
                     (t8, (; checkpoint_dir = tall, resume = true), "another version of ReactiveKernelMethods"),
                     (t8, (; checkpoint_dir = renamed, resume = true), "another version of ReactiveKernelMethods"),
+                    (t8, (; checkpoint_dir = short, resume = true), "another version of ReactiveKernelMethods"),
+                    (t8, (; checkpoint_dir = short_unnamed, resume = true), "another version of ReactiveKernelMethods"),
                     (t8, (; checkpoint_dir = older, resume = true), "has checkpoint schema 2; this PreWarmupHMC reads 3 and 4"))
                 e = refusal(() -> complete(rngs, target; adaptation = :chart, init = pool8, kw...))
                 @test e isa ArgumentError && occursin(needle, e.msg)

@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.85
+
+- **An unfinished chart run saved with ReactiveKernelMethods 0.1.91 to 0.1.98 is refused under 0.1.99,** which stores
+  another momentum in a running NUTS tree. Earlier releases of this package resume such a run there without an error, and
+  the transition each chain had running at the save is then wrong wherever the metric is not the identity. Finish the
+  run with the versions of both packages that saved it, or start afresh with `overwrite = true`. Finished runs still
+  return their result, and saves move freely between 0.1.91 and 0.1.98 as before.
+- **Do not take an unfinished run back from ReactiveKernelMethods 0.1.99 if 0.1.84 or an earlier release of this package
+  saved it.** Those saves record the old layout's names, so no release can tell them from older ones: this one refuses
+  them under 0.1.99, and under 0.1.98 every release misreads them without an error.
+- The tree's layout is now read from the step that the entries run, so a later change of its fields is noticed too.
+  Emitted sources compute the same numbers.
+- ReactiveKernelMethods 0.1.99 writes C++ only where ReactiveKernelsCpp is loaded. With it, add that package to your
+  project and load it before `online_wasm_sources`, `cpp_source` or `cpp_entry`.
+- Known gap: with ReactiveKernelMethods 0.1.99 the step entry cannot be written as C++ yet. The writer refuses a vector
+  of flags (`book`) whose type is not the declared one. Native runs are not affected. Write it with 0.1.93, which
+  `bench/env` pins.
+
 ## 0.1.84
 
 - **A chain stranded in a region of negligible posterior mass no longer keeps a chart run from ending.** Such a chain, for
