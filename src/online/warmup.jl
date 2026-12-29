@@ -92,6 +92,17 @@ Base.@kwdef struct OnlineSettings
     refit_growth::Float64 = 0.1
 end
 
+# How many nats below the best chain the posterior mass a chain explores may lie before the chain is left out, by
+# default: WarmupHMC's own default for `max_admitted_log_mass_gap`. Not a field of `OnlineSettings`, since a saved run
+# holds that struct field by field.
+const LOG_MASS_GAP = 25.0
+
+function checked_log_mass_gap(gap)
+    gap isa Real && !(gap isa Bool) && gap >= 0 || throw(ArgumentError(
+        "`max_admitted_log_mass_gap` must be a number ≥ 0, in nats (Inf leaves no chain out for its mass); got $(repr(gap))"))
+    Float64(gap)
+end
+
 window_size(s::OnlineSettings) = s.window > 0 ? s.window : 16_000
 
 """

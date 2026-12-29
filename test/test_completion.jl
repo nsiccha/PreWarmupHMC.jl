@@ -77,7 +77,9 @@ end
 
 function divergence_state(div)
     kept_divergent = count.(div)
-    (; kept = length.(div), kept_divergent, n_kept_divergent = sum(kept_divergent))
+    n, none = length(div), fill(NaN, length(div))
+    (; kept = length.(div), kept_divergent, n_kept_divergent = sum(kept_divergent), low_mass = falses(n), log_mass = none,
+       log_mass_se = none, log_mass_ceiling = none)
 end
 
 # Read the two sets directly from the flags, including earlier looks in a saved run.
@@ -786,7 +788,7 @@ end
             older = mktempdir()     # this run's save as an older schema says it, as 0.1.47 wrote it (schema 1)
             saved = Base.invokelatest(ext.deserialize, joinpath(dir, "cp_latest.jls"))
             Base.invokelatest(ext.atomic_serialize, joinpath(older, "cp_latest.jls"),
-                              merge(saved, (; schema = ext.CHECKPOINT_SCHEMA - 1)))
+                              merge(saved, (; schema = 2)))
             # an unfinished run's save as ReactiveKernelMethods 0.1.90 wrote it, whose tree has two vectors more, and one of
             # a layout with the same height and other names. A finished run's trees are never read.
             method_ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
@@ -817,7 +819,7 @@ end
                     (t8, (; checkpoint_dir = foreign, resume = true), "not written by the chart route"),
                     (t8, (; checkpoint_dir = tall, resume = true), "another version of ReactiveKernelMethods"),
                     (t8, (; checkpoint_dir = renamed, resume = true), "another version of ReactiveKernelMethods"),
-                    (t8, (; checkpoint_dir = older, resume = true), "has checkpoint schema 2; this PreWarmupHMC reads 3"))
+                    (t8, (; checkpoint_dir = older, resume = true), "has checkpoint schema 2; this PreWarmupHMC reads 3 and 4"))
                 e = refusal(() -> complete(rngs, target; adaptation = :chart, init = pool8, kw...))
                 @test e isa ArgumentError && occursin(needle, e.msg)
             end
@@ -832,9 +834,9 @@ end
             scratch = mktempdir()
             e = refusal(() -> complete(rngs, t8; adaptation = :chart, init = pool8, n_draws = 100,
                                        checkpoint_dir = joinpath(scratch, "x"), scale_centering = true,
-                                       callback = nothing, max_admitted_log_mass_gap = 10, nonlinear_adapt = true))
+                                       callback = nothing, stuck_stepsize_ratio = 10, nonlinear_adapt = true))
             @test e isa ArgumentError
-            for k in ("n_draws", "scale_centering", "callback", "max_admitted_log_mass_gap", "nonlinear_adapt")
+            for k in ("n_draws", "scale_centering", "callback", "stuck_stepsize_ratio", "nonlinear_adapt")
                 @test occursin("`$k`", e.msg)
             end
             @test !occursin("`checkpoint_dir`", e.msg) && !ispath(joinpath(scratch, "x"))  # taken, but never reached
@@ -849,6 +851,10 @@ end
             @test e isa ArgumentError && occursin("at least 4 points", e.msg)
             e = refusal(() -> complete(rngs, t8; adaptation = :chart, init = pool8, min_completed = 5))
             @test e isa ArgumentError && occursin("min_completed", e.msg)
+            for bad_gap in (-1, NaN, true, "25")
+                e = refusal(() -> complete(rngs, t8; adaptation = :chart, init = pool8, max_admitted_log_mass_gap = bad_gap))
+                @test e isa ArgumentError && occursin("max_admitted_log_mass_gap", e.msg)
+            end
             for bad_w in (-0.1, 1.5, NaN)
                 e = refusal(() -> complete(rngs, t8; adaptation = :chart, init = pool8, warn_divergent_fraction = bad_w))
                 @test e isa ArgumentError && occursin("warn_divergent_fraction", e.msg)
@@ -1290,7 +1296,7 @@ end
             ext = Base.get_extension(PreWarmupHMC, :PreWarmupHMCReactiveKernelMethodsExt)
             function check_saved(looks, finished)
                 saved = driver.deserialize(joinpath(dir, driver.CHECKPOINT))
-                @test saved.schema == 3 && saved.finished == finished
+                @test saved.schema == 4 && saved.finished == finished
                 @test saved.div isa Vector{Vector{Bool}}
                 @test saved.state.kept == length.(saved.div)
                 @test saved.state.kept_divergent == count.(saved.div)

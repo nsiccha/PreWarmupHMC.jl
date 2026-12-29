@@ -32,4 +32,5 @@ include("toy.jl")
     end
     include("test_first.jl")
     include("test_completion.jl")
+    include("test_online_mass.jl")
 end

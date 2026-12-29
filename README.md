@@ -351,14 +351,28 @@ or when the run stops.
 
 The route counts the warm-up in lockstep (`lockstep_gradient_calls`, with `chains` gradients a round).
 WarmupHMC's `gradient_calls`, which counts actual gradient requests, is `nothing`. `min_completed` sets how many
-chains must count. The route takes `settings`, `family` and `first_stage`, and WarmupHMC's checkpoint keywords
-(below). WarmupHMC's own keywords that the route cannot honour, such as `n_draws` or `callback`, are refused by name.
+chains must count. The route takes `settings`, `family` and `first_stage`, WarmupHMC's checkpoint keywords (below) and its
+`max_admitted_log_mass_gap`. WarmupHMC's own keywords that the route cannot honour, such as `n_draws` or `callback`,
+are refused by name.
 
 ### What kept the chains running?
 
 The sampler checks the smallest bulk and tail effective sample sizes (ESS) across coordinates. Even when both
 reach `settings.ess`, the largest R-hat must fall below `settings.rhat` for the counted chains and then for all
 chains with at least eight kept draws. A lagging chain can delay completion. Lowering `ess` alone may save no draws.
+
+A chain can also settle in a minor mode, where it keeps as many draws as the others and never agrees with them. Since
+0.1.84 each check scores the counted chains and leaves out one whose region holds a negligible share of the posterior
+mass. The score is the chain's mean log density plus the log of the volume it covers. A chain is left out when it is
+more than `max_admitted_log_mass_gap` nats (default 25) and more than four combined standard errors below the best one.
+The run then ends on the others, logs a warning and reports the chain with `stuck_reason = :low_mass`.
+
+- Every chain's `log_mass`, `log_mass_se` and `reference_log_mass` are in `completion.chains`.
+- A check never leaves fewer chains than `min_completed`, or than half of them when it is not set. The run goes on instead.
+- A lagging chain does not count, so it is not judged and still holds the end.
+- The score ignores correlations between coordinates, so in a large, strongly correlated model it can leave out a real
+  mode. If the warning names a region that could be one, rerun with `max_admitted_log_mass_gap = Inf`, which keeps every
+  chain.
 
 Routine checks use up to `settings.capacity` draws per chain, keeping every second draw when full, then every
 fourth and so on. A passing subset can hide disagreement in the intervening draws. Before declaring success,
@@ -410,7 +424,8 @@ in one rename. A resume reads no RNG and runs no first stage. Its draws, checks 
 one call that was never stopped, because every chain's variates are counted from its seed. After a kill, the work
 since the last save is done again, with the same result. The resume refuses a different number of chains, a target
 with other coordinates or cells or another log density at a saved point, and other `settings` or `family`. The
-resume applies its own `min_completed`, `warn_divergent_fraction`, `stop_requested` and `checkpoint_interval`. A
+resume applies its own `min_completed`, `max_admitted_log_mass_gap`, `warn_divergent_fraction`, `stop_requested` and
+`checkpoint_interval`. A
 finished run's save returns its outcome again. A compatible older finished save without confirmation is
 checked on its saved draws. If they fail, the sampler throws `CompletionQuorumError` with
 `stop_reason = :diagnostics_unmet`. That save has no pre-finish state to continue from.
@@ -477,6 +492,7 @@ to inspect a live state tree. The observer receives immutable named tuples synch
   `online_lockstep_gradient_calls` covers chart learning and sampling, excluding initialization and result
   evaluation. The remaining fields follow `online_step`'s `look_row`. `rhat_all` measures agreement across chains
   with enough draws, and `z_agree` measures agreement with carried estimates. An unevaluated diagnostic is `NaN`.
+  `low_mass` (0.1.84) names the chains this check left out for their mass.
 - `look.divergences` (0.1.67) counts the kept draws that diverged, over two sets. `common` holds the first `cut` draws
   of each counted chain (`chains`), which the results would hold if the run ended there: `n_divergent` of `n_draws`,
   and `divergent` by counted chain. `all` holds every kept draw: `n_divergent` of `n_draws`, with `divergent` and `kept`

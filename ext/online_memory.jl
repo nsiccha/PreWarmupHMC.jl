@@ -92,7 +92,8 @@ function chart_storage(d, J, p, C, layout, settings, depth, groups)
     copies = 8
     control = layout.control
     charts = 8 * (copies * (C + 2) + 16) * control
-    store = 8 * copies * d * C * capacity
+    # The saved draws and their log densities.
+    store = 8 * copies * (d + 1) * C * capacity
     trees = C * (tree_height(d, depth) + d * (1 + rank) + rank)
     live = trees + d * (6C + 3 + rank + 2segment) + C * (4p + 64) + settings.flat_segments + segment
     # Group slices and worker preparations duplicate the chain fields, never

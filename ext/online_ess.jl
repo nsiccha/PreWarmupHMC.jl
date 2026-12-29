@@ -113,7 +113,7 @@ end
 
 # Only the host's exclusively owned store is writable. Move odd slots in
 # increasing order, never touching the tail (including now-unused slots).
-function online_store_apply!(KS, stored, dest, compact, X, order, kept_chain, count)
+function online_store_apply!(KS, KF, stored, dest, compact, X, F, order, kept_chain, count)
     capacity = div(size(KS, 2), length(stored))
     live = copy(stored)
     d = size(KS, 1)
@@ -124,16 +124,18 @@ function online_store_apply!(KS, stored, dest, compact, X, order, kept_chain, co
                 live[c] = cld(live[c], 2)
                 for q in 2:live[c]
                     copyto!(KS, (offset + q - 1) * d + 1, KS, (offset + 2q - 2) * d + 1, d)
+                    KF[offset + q] = KF[offset + 2q - 1]
                 end
             end
         end
         col = dest[i]
         if col > 0
             copyto!(KS, (col - 1) * d + 1, X, (order[i] - 1) * d + 1, d)
+            KF[col] = F[order[i]]
             live[kept_chain[i]] += 1
         end
     end
-    KS
+    nothing
 end
 
 # The pure, single-call entry needs the final source of every slot. Expand
@@ -182,6 +184,21 @@ end
                     S[j, q] = KS[j, from]
                 end
             end
+        end
+    end
+    S
+end
+
+# The same instructions for the draws' log densities.
+@traceable function online_store_fill_entries(KF, source, kept_F)
+    S = copy(KF)
+    columns = length(KF)
+    for q in 1:columns
+        from = source[q]
+        if from > columns
+            S[q] = kept_F[from - columns]
+        else
+            S[q] = KF[from]
         end
     end
     S

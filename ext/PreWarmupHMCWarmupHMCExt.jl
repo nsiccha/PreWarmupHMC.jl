@@ -31,7 +31,6 @@ const REFUSED = Dict{Symbol,String}(
     :stuck_stepsize_ratio => "the chart route counts chains by its own rule (at least half the median number of " *
                              "kept draws, and 8, with every chain's draws agreeing)",
     :max_admitted_divergent_fraction => "the chart route counts chains by its own rule, not by their divergences",
-    :max_admitted_log_mass_gap => "the chart route counts chains by its own rule, not by a mass comparison",
 )
 
 function refuse(kwargs)
@@ -143,18 +142,19 @@ struct ChainSteps{E}
     entries::E
     groups::Vector{UnitRange{Int}}
     run::Vector{Any}    # run[g](seeds, record, chains) -> part, one per group
+    masses::NamedTuple  # which counted chains a look may leave out for their mass
 end
 
-function chain_steps(ext, E, targets, groups)
+function chain_steps(ext, E, targets, groups, masses)
     ext.prepare_group!(E, length(groups[1]))
-    length(groups) == 1 && return ChainSteps(E, groups, Any[])
+    length(groups) == 1 && return ChainSteps(E, groups, Any[], masses)
     workers = [ext.group_worker(E, targets[g]) for g in 2:length(groups)]
     foreach((w, g) -> ext.prepare_group!(w, length(g)), workers, groups[2:end])
     run = Any[(seeds, record, chains) -> PreWarmupHMC.online_group(E, seeds, record, chains)]
     for w in workers
         push!(run, (seeds, record, chains) -> ext.worker_group(w, E, seeds, record, chains))
     end
-    ChainSteps(E, groups, run)
+    ChainSteps(E, groups, run, masses)
 end
 
 # The coordinator's call that prepares the first stretch from a start (`online_step` does that inside its first call).
@@ -175,7 +175,8 @@ end
 unprepared(s) = s.phase == 0 || s.phase == 2
 
 function step_chains(c::ChainSteps, seeds, s; stop::Bool)
-    length(c.groups) == 1 && return PreWarmupHMC.online_step!(c.entries, seeds, s; stop, defer_thinned = true)
+    length(c.groups) == 1 && return PreWarmupHMC.online_step!(c.entries, seeds, s; stop, defer_thinned = true,
+                                                                          c.masses...)
     unprepared(s) && !stop && (s = prepare_first(c, seeds, s))
     if !stop
         parts = Vector{Any}(undef, length(c.groups))
@@ -185,13 +186,33 @@ function step_chains(c::ChainSteps, seeds, s; stop::Bool)
         end
         s = PreWarmupHMC.online_join(c.entries, s, parts, c.groups)
     end
-    PreWarmupHMC.online_coordinate!(c.entries, seeds, s; stop, defer_thinned = true)
+    PreWarmupHMC.online_coordinate!(c.entries, seeds, s; stop, defer_thinned = true, c.masses...)
 end
 
-# Why a chain that does not count was left out: its log density is not a number where it ended, the chart the others
+# Why a chain that does not count was left out: the last look found that its region holds a negligible share of the
+# posterior mass, its log density is not a number where it ended, the chart the others
 # sampled in never held its point, it never ended its warm-up, or it kept too few draws to count.
-left_out_reason(s, i) = !isfinite(s.F[i]) ? :not_finite : !s.in_chart[i] ? :outside_chart :
+left_out_reason(s, i) = s.low_mass[i] ? :low_mass : !isfinite(s.F[i]) ? :not_finite : !s.in_chart[i] ? :outside_chart :
                         s.warming[i] != 0 ? :warming : :lagging
+
+# The last look's mass scores (online_mass.jl), `nothing` where the entries hold NaN: a chain that did not count or whose
+# draws give none.
+function mass_scores(ext, s)
+    number(x) = isnan(x) ? nothing : Float64(x)
+    best = ext.online_mass_reference(s.log_mass, s.log_mass_se)
+    reference = best == 0 ? (; reference_log_mass = nothing, reference_log_mass_se = nothing) :
+                (; reference_log_mass = number(s.log_mass[best]), reference_log_mass_se = number(s.log_mass_se[best]))
+    map(eachindex(s.log_mass)) do i
+        (; log_mass = number(s.log_mass[i]), log_mass_se = number(s.log_mass_se[i]),
+           log_mass_ceiling = number(s.log_mass_ceiling[i]), reference...)
+    end
+end
+
+# The chains left out for their mass and how far below the best chain each lies.
+function low_mass_text(scores, chains)
+    gap(i) = round(scores[i].reference_log_mass - scores[i].log_mass; sigdigits = 3)
+    join(("chain $i ($(gap(i)) nats below the best)" for i in chains), ", ")
+end
 
 const NO_CHECKS = (; n = 0, first_ess = nothing, waiting_for_rhat = 0, waiting_for_rhat_all = 0)
 
@@ -228,9 +249,10 @@ end
 
 # The row from a fresh unthinned look already describes the full sample. A previously finished checkpoint
 # may have only the bounded store's numbers, so without such a row always read the saved draws.
-function chart_evidence(ext, X, kept, stride, settings; row = nothing)
-    counted, cut, _ = ext.online_counted(kept)
-    eligible, cut_all = ext.online_with_draws(kept)
+# `low_mass` are the chains the look left out for their mass. Its verdict holds for the full draws too.
+function chart_evidence(ext, X, kept, stride, settings; row = nothing, low_mass = falses(length(kept)))
+    counted, cut = ext.online_admitted(kept, ext.online_counted(kept)[1], low_mass)
+    eligible, cut_all = ext.online_admitted(kept, ext.online_with_draws(kept)[1], low_mass)
     stored(n) = n == 0 ? 0 : ext.online_stored_cut(n, stride)
     sample = (; kstride = stride, stored_cut = stored(cut), stored_cut_all = stored(cut_all), cut_all)
     ess_bulk = ess_tail = rhat = rhat_all = NaN
@@ -287,7 +309,10 @@ const CHECKPOINT = "cp_latest.jls"
 # 2 from 0.1.50: 0.1.48's chart rule added keys to the entries' state (`in_chart`, `uncharted_var`, …), which a
 # schema-1 save (0.1.47) lacks.
 # Schema 3 also binds every saved coefficient to its specific centre source.
-const CHECKPOINT_SCHEMA = 3
+# Schema 4 (0.1.84) adds the log densities of the stored draws and the last look's masses to the state. A schema-3 save
+# is still read: `with_masses` adds what it lacks.
+const CHECKPOINT_SCHEMA = 4
+const READABLE_SCHEMAS = (3, 4)
 
 checkpoint_files(dir) =
     isdir(dir) ? sort!(filter(f -> startswith(f, "cp_") && endswith(f, ".jls"), readdir(dir))) : String[]
@@ -337,8 +362,9 @@ function checkpoint_plan(dir, resume::Bool, overwrite::Bool, interval)
         saved = deserialize(latest)
         saved isa NamedTuple && get(saved, :sampler, nothing) === :chart_route || throw(ArgumentError(
             "$(repr(latest)) was not written by the chart route; resume it with the sampler that wrote it"))
-        saved.schema == CHECKPOINT_SCHEMA || throw(ArgumentError(
-            "$(repr(latest)) has checkpoint schema $(saved.schema); this PreWarmupHMC reads $CHECKPOINT_SCHEMA"))
+        saved.schema in READABLE_SCHEMAS || throw(ArgumentError(
+            "$(repr(latest)) has checkpoint schema $(saved.schema); this PreWarmupHMC reads " *
+            join(READABLE_SCHEMAS, " and ")))
     else
         throw(ArgumentError("$(repr(dir)) already holds checkpoints ($(join(existing, ", "))). Pass `resume = true` " *
                             "to continue that run, or `overwrite = true` to delete them and start afresh"))
@@ -380,6 +406,23 @@ function resume_probe(saved, t)
         "the target's log density at the checkpoint's probe point is $lp, the checkpointed run's " *
         "$(saved.probe.lp): this is another model or other data"))
     nothing
+end
+
+# The state of a schema-3 save with what schema 4 adds. An unfinished run still judges its chains, so the target's log
+# density is evaluated once at every stored draw. A finished run left no chain out for its mass.
+function with_masses(saved, targets)
+    saved.schema == CHECKPOINT_SCHEMA && return saved.state
+    s = saved.state
+    C, KF = length(s.kstored), zeros(size(s.KS, 2))
+    capacity = size(s.KS, 2) ÷ C
+    if !saved.finished
+        threaded_map(targets, [(c - 1) * capacity + j for c in 1:C for j in 1:s.kstored[c]]) do t, q
+            KF[q] = Float64(t.density(zeros(size(s.KS, 1)), s.KS[:, q]))
+            nothing
+        end
+    end
+    merge(s, (; KF, low_mass = fill(false, C), log_mass = fill(NaN, C), log_mass_se = fill(NaN, C),
+                log_mass_ceiling = fill(NaN, C)))
 end
 
 # The saves of one call: where they go, how many there were and when the last one was, and the seconds the run took
@@ -695,8 +738,8 @@ end
 # holds every kept draw of every chain, so a chain that is ahead of the others weighs more in it. `div[c]` are chain
 # c's flags in order, `chains` the counted chains, `divergent` and `kept` one number a chain.
 function divergence_status(ext, s, div, blocks)
-    (; kept, kept_divergent, n_kept_divergent) = s
-    counted, cut, _ = ext.online_counted(kept)
+    (; kept, kept_divergent, n_kept_divergent, low_mass) = s
+    counted, cut = ext.online_admitted(kept, ext.online_counted(kept)[1], low_mass)
     chains = findall(counted)
     common = [divergences_through(s, div, blocks, c, cut) for c in chains]
     (; common = (; cut = Int(cut), chains = Tuple(chains), divergent = Tuple(common), n_divergent = sum(common; init = 0),
@@ -742,11 +785,13 @@ function report_step!(p, ext, learning, s, r, div, blocks)
     isnan(row[1]) && return
     look = (; cut = Int(row[1]), n_counted = Int(row[2]), n_warming = warming,
             online_lockstep_gradient_calls = Int(row[3]), ess_bulk = row[4], ess_tail = row[5],
-            rhat = row[6], rhat_all = row[7], z_agree = row[8], divergences)
+            rhat = row[6], rhat_all = row[7], z_agree = row[8], low_mass = Tuple(findall(s.low_mass)), divergences)
     if p.node !== nothing
+        left = isempty(look.low_mass) ? "" :
+               ", left out for low mass: " * low_mass_text(mass_scores(ext, s), look.low_mass)
         all_chains = isnan(look.rhat_all) ? "" : ", all $(round(look.rhat_all; sigdigits = 5))"
         update_progress!(p.node, nothing;
-            last_check = "$(look.cut) draws per chain, $(look.n_counted) chains counted",
+            last_check = "$(look.cut) draws per chain, $(look.n_counted) chains counted$left",
             online_lockstep_gradients = look.online_lockstep_gradient_calls,
             ESS = "bulk $(round(look.ess_bulk; sigdigits = 4)), tail $(round(look.ess_tail; sigdigits = 4))",
             R_hat = "counted $(round(look.rhat; sigdigits = 5))$all_chains")
@@ -768,7 +813,8 @@ end
 # `threads`: how many of Julia's threads the chains are spread over (`chain_groups`); the first stage's lanes take
 # `lanes`' own default.
 function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Threads.nthreads(); init = missing,
-                   draws = nothing, min_completed = nothing, settings = nothing, family = nothing,
+                   draws = nothing, min_completed = nothing, max_admitted_log_mass_gap = PreWarmupHMC.LOG_MASS_GAP,
+                   settings = nothing, family = nothing,
                    first_stage::NamedTuple = (;), memory_limit_bytes = nothing,
                    stop_requested = nothing, warn_divergent_fraction::Real = 0.01, checkpoint_dir = nothing,
                    resume::Bool = false, overwrite::Bool = false, checkpoint_interval = nothing, kwargs...)
@@ -778,6 +824,9 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
     n > 0 || throw(ArgumentError("At least one RNG is required."))
     min_completed === nothing || min_completed isa Integer && !(min_completed isa Bool) && 1 <= min_completed <= n ||
         throw(ArgumentError("`min_completed` must be an integer in 1:$n."))
+    # A look never leaves fewer chains than the quorum, or than half of them without one: the run then goes on.
+    masses = (; max_admitted_log_mass_gap = PreWarmupHMC.checked_log_mass_gap(max_admitted_log_mass_gap),
+                min_counted = min_completed === nothing ? cld(n, 2) : Int(min_completed))
     (isfinite(warn_divergent_fraction) && 0 <= warn_divergent_fraction <= 1) ||
         throw(ArgumentError("`warn_divergent_fraction` must be finite and in [0, 1]; pass 1.0 to suppress the warning"))
     stop_requested === nothing || applicable(stop_requested) ||
@@ -850,9 +899,10 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
         steps = [Int[] for _ in 1:n]
     else
         # A resume reads no RNG: the seeds, the first stage and the start are the saved run's.
-        run = merge(NamedTuple{RUN_KEYS}(map(k -> saved[k], RUN_KEYS)), (; tree_slots = ext.TREE_SLOTS))
+        run = merge(NamedTuple{RUN_KEYS}(map(k -> saved[k], RUN_KEYS)),
+                    (; schema = CHECKPOINT_SCHEMA, tree_slots = ext.TREE_SLOTS))
         (; checks, X, div, steps, finished) = saved
-        s, E = saved.state, nothing
+        s, E = with_masses(saved, targets), nothing
         if !finished
             phase!(p, :building_entries, "Building sampling entries")
             started = time_ns()
@@ -876,7 +926,7 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
     observed = p.node !== nothing || (!finished && p.observer !== nothing)
     blocks = observed ? divergence_index(div) : nothing
     if !finished
-        stepping = chain_steps(ext, E, targets, groups)
+        stepping = chain_steps(ext, E, targets, groups, masses)
         p.node === nothing || show_warmup!(p.node, warmup_status(ext, run, s, warmup_members, refused))
         # a resumed stream shows its saved draws before its first call, which can compile for minutes
         p.node === nothing || s.phase < 2 || show_stream!(p.node, s, divergence_status(ext, s, div, blocks))
@@ -918,11 +968,11 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
             checks = record_check(checks, s, r, run.settings)
             if r.finished
                 # An unthinned success or the caller's last look. A forced thinned look cannot certify success.
-                evidence = chart_evidence(ext, X, s.kept, s.kstride, settings; row = r.look_row)
+                evidence = chart_evidence(ext, X, s.kept, s.kstride, settings; row = r.look_row, s.low_mass)
                 stop && !evidence.evidence_met && (s = merge(s, (; stopped = true)))
                 break
             elseif s.kstride > 1 && r.look_row[7] < settings.rhat && sum(s.kept) >= validation.next_at
-                candidate = chart_evidence(ext, X, s.kept, s.kstride, settings)
+                candidate = chart_evidence(ext, X, s.kept, s.kstride, settings; s.low_mass)
                 if candidate.evidence_met
                     # Finish once, without another stretch, progress event or check in the summary.
                     started = time_ns()
@@ -949,7 +999,7 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
         saves === nothing || s.stopped ||
             save!(saves, run, began, s, X, div, steps, checks, validation, warmup_members, refused, clock; evidence)
     elseif evidence === nothing
-        evidence = chart_evidence(ext, X, s.kept, s.kstride, settings)
+        evidence = chart_evidence(ext, X, s.kept, s.kstride, settings; s.low_mass)
     end
     warmup = warmup_status(ext, run, s, warmup_members, refused)
     if finished && p.node !== nothing
@@ -957,7 +1007,8 @@ function run_chart(p, rngs::AbstractVector, t::Target, threads::Integer = Thread
         show_stream!(p.node, s, divergence_status(ext, s, div, blocks))
     end
     show_time!(p.node, clock)
-    chart_outcome(p, ext, t, run, s, X, div, blocks, steps, checks, validation, evidence; min_completed, warmup,
+    chart_outcome(p, ext, t, run, s, X, div, blocks, steps, checks, validation, evidence; min_completed,
+                  masses.max_admitted_log_mass_gap, warmup,
                   warn_divergent_fraction, began, saves, resumed = saved !== nothing, targets, groups, memory,
                   time = time_report(clock))
 end
@@ -1041,7 +1092,7 @@ end
 # log densities, gradients and ESS evaluated here, and the completion WarmupHMC's quorum sampler reports. Throws
 # `WarmupHMC.CompletionQuorumError` with that outcome when the quorum is not met.
 function chart_outcome(p, ext, t::Target, run, s, X, div, blocks, steps, checks, validation, evidence;
-                       min_completed, warmup, warn_divergent_fraction, began, saves, resumed, targets, groups, memory,
+                       min_completed, max_admitted_log_mass_gap, warmup, warn_divergent_fraction, began, saves, resumed, targets, groups, memory,
                        time)
     phase!(p, :results, "Preparing results")
     n, d = length(X), length(t.names)
@@ -1080,6 +1131,7 @@ function chart_outcome(p, ext, t::Target, run, s, X, div, blocks, steps, checks,
     # time adds the seconds it took up to the save it resumed from.
     before = saves === nothing ? 0.0 : saves.before
     elapsed = before + (time_ns() - began) / 1e9
+    scores = mass_scores(ext, s)
     chains = map(1:n) do i
         used = s.counted[i] ? cut : 0
         sampling = costs.all[i]   # every kept draw of the chain, those beyond `cut` and an omitted chain's included
@@ -1091,7 +1143,7 @@ function chart_outcome(p, ext, t::Target, run, s, X, div, blocks, steps, checks,
                 gradient_calls = nothing,
                 initialization_gradient_calls = stage === nothing ? 0 : Int(stage.gradients_by_lane[i]),
                 sampling_gradient_calls = sampling, total_evaluation_counter = nothing,
-                sampling_evaluation_counter = sampling)
+                sampling_evaluation_counter = sampling, scores[i]...)
         s.counted[i] ? base : merge(base, (; stuck_reason = left_out_reason(s, i)))
     end
     floor = something(min_completed, 1)
@@ -1112,7 +1164,16 @@ function chart_outcome(p, ext, t::Target, run, s, X, div, blocks, steps, checks,
             "The warning threshold is $(100 * warn_divergent_fraction)%. Inspect the draws before using this fit."
         @warn selection_warning
     end
-    completion = (; policy = :chart_route, adaptation = :chart, min_completed = floor,
+    low = findall(s.low_mass)
+    if ended_on_evidence && !isempty(low)
+        text = "$(length(low)) of $n chains were left out because the region they sampled holds a negligible share of the " *
+            "posterior mass (`stuck_reason = :low_mass`): $(low_mass_text(scores, low)). The estimate of that mass " *
+            "ignores correlations between coordinates. If the region could be a real mode, pass " *
+            "`max_admitted_log_mass_gap = Inf` to keep every chain."
+        @warn text
+        selection_warning = isempty(selection_warning) ? text : selection_warning * "\n" * text
+    end
+    completion = (; policy = :chart_route, adaptation = :chart, min_completed = floor, max_admitted_log_mass_gap,
         n_requested = n, n_started = n, n_completed = length(counted), n_failed = 0, n_stuck = length(left),
         n_omitted = length(left), requested_chain_indices = collect(1:n), started_chain_indices = collect(1:n),
         completed_chain_indices = counted, failed_chain_indices = Int[], stuck_chain_indices = left,

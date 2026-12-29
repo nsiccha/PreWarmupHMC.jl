@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.1.84
+
+- **A chain stranded in a region of negligible posterior mass no longer keeps a chart run from ending.** Such a chain, for
+  example in a minor mode, keeps as many draws as the others and never agrees with them, so R-hat could not pass. At
+  each check the sampler now scores the counted chains with WarmupHMC's mass estimate and leaves out those more than
+  25 nats and more than four combined standard errors below the best one. The run ends on the others, warns, and reports
+  the chain with `stuck_reason = :low_mass`.
+  - `completion_warmup_mcmc(...; adaptation = :chart)` takes WarmupHMC's `max_admitted_log_mass_gap` (default 25). `Inf`
+    keeps every chain, as before.
+  - A check never leaves fewer chains than `min_completed`, or than half of them when it is not set. The run then goes on
+    sampling. Each check judges afresh.
+  - A chain that does not count is not judged. A lagging chain still holds the end until its draws agree.
+  - The score ignores correlations between coordinates. In a large, strongly correlated model it can leave out a real
+    mode, and the warning names the chains.
+- `completion.chains[i]` gains `log_mass`, `log_mass_se`, `log_mass_ceiling`, `reference_log_mass` and
+  `reference_log_mass_se`, and an observer's `look` gains `low_mass`.
+- **The entries' inputs and state change**, so regenerate emitted C++, wasm and JAX modules. The inputs gain
+  `max_admitted_log_mass_gap` and `min_counted`. The state gains `KF`, the log densities of the stored draws, which joins
+  the history fields, and `low_mass`, `log_mass`, `log_mass_se` and `log_mass_ceiling`. In Julia, `online_step`,
+  `online_step!`, `online_coordinate` and `online_coordinate!` take the two inputs as keywords.
+- Checkpoints have schema 4. Schema-3 saves (0.1.60 to 0.1.83) still resume: the log density is evaluated once at
+  each stored draw. Earlier releases refuse a schema-4 save.
+
 ## 0.1.83
 
 - The chart route now updates the rolling window and saved draws in place, including in runs with several

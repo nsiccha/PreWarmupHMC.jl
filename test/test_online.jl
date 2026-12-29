@@ -723,13 +723,19 @@ end
             EXT_ONLINE = Base.get_extension(P_ONLINE, :PreWarmupHMCReactiveKernelMethodsExt)
             # the same calls with a store of 8 draws a chain: thinned evenly, every chain's store at most full
             KS8, stored8, stride8 = zeros(length(t.names), 8 * 4), zeros(Int, 4), 1
-            owned8 = copy(KS8)
+            owned8, KF8 = copy(KS8), zeros(8 * 4)
+            ownedF8 = copy(KF8)
             for (kept, X, chains) in pushes
                 n = length(chains)
                 dest, compact, ns, stride = EXT_ONLINE.online_store_writes(stored8, stride8, kept, chains, n, size(KS8, 2))
-                EXT_ONLINE.online_store_apply!(owned8, stored8, dest, compact, X, 1:n, chains, n)
+                F = [sum(x) for x in eachcol(X)]     # stands in for each draw's log density
+                EXT_ONLINE.online_store_apply!(owned8, ownedF8, stored8, dest, compact, X, F, 1:n, chains, n)
+                source = EXT_ONLINE.online_store_places(stored8, stride8, kept, chains, n, size(KS8, 2))[1]
+                KF8 = EXT_ONLINE.online_store_fill_entries(KF8, source, F)
                 KS8, stored8, stride8 = EXT_ONLINE.online_store_push(KS8, stored8, stride8, kept, X, chains, length(chains))
                 @test online_same_bits(owned8, KS8) && ns == stored8 && stride == stride8
+                @test online_same_bits(ownedF8, KF8) &&
+                      all(KF8[(c-1)*8+j] == sum(KS8[:, (c-1)*8+j]) for c in 1:4 for j in 1:stored8[c])
             end
             @test stride8 > 1 && all(<=(8), stored8)
             # The agreement check's chains: every chain with at least 8 kept draws, cut to the fewest;
@@ -773,7 +779,7 @@ end
             # The consuming call borrows alternating outputs. Feed them back
             # directly, then continue from a private checkpoint instead.
             let owned = Base.invokelatest(P_ONLINE.online_start, E, x0), ref = deepcopy(owned)
-                for k in (:KS, :WX, :WGX, :WS, :WLP, :WC)
+                for k in (:KS, :KF, :WX, :WGX, :WS, :WLP, :WC)
                     bad = merge(owned, NamedTuple{(k,)}((selectdim(owned[k], 1, 1:1),)))
                     @test_throws DimensionMismatch Base.invokelatest(P_ONLINE.online_coordinate!, E, seeds, bad)
                 end

@@ -19,7 +19,8 @@
 #   The host only calls `step` until `finished`: when learning ends, when a chain's warm-up ends and when to stop are
 #   decided inside. The stream ends on evidence, not on a number of draws (online_ess.jl): once the smallest bulk and
 #   tail ESS over all coordinates of the chains that count reach `ess_target`, the largest rank-normalized R-hat
-#   is below `rhat_below`, and so is the largest R-hat over every chain with at least 8 kept draws, counted or not,
+#   is below `rhat_below`, and so is the largest R-hat over every chain with at least 8 kept draws, counted or not
+#   (but for counted chains left out because their region holds a negligible share of the mass, online_mass.jl),
 #   looked at every `look_every` kept draws of the median chain. A host that must end earlier
 #   passes `stop = true` to its next call: that call ends the run as the evidence would (a last look, the counted
 #   chains, `X`, `next_control`) and reports `stopped`.
@@ -48,14 +49,16 @@ const ONLINE_STATE = (:phase, :R, :F, :G, :X, :LP, :GX, :in_chart, :log_step, :n
     :own_steps, :own_metric_since, :own_step_since, :own_start, :completed, :own_step, :anchor, :pool_settled,
     :warming, :pool_change, :pool_error, :settled_pooled, :start, :PR, :PF, :PG, :Pacc, :Pn, :Pdiv, TREE_STATE..., :ended_round, :kept,
     :kept_divergent, :records,
-    :first_batch, :rounds, :pool_round, :counted, :cut, :status, :KS, :kstored, :kstride, :look_mark, :ess_bulk, :ess_tail, :rhat, :stopped,
-    :metric_applied)
+    :first_batch, :rounds, :pool_round, :counted, :cut, :status, :KS, :KF, :kstored, :kstride, :look_mark, :ess_bulk, :ess_tail, :rhat,
+    :low_mass, :log_mass, :log_mass_se, :log_mass_ceiling, :stopped, :metric_applied)
 
 # The state's end of the stream (online_ess.jl): `KS` holds up to `capacity` kept draws a chain (model coordinates,
-# chain c's in columns `(c - 1) capacity + 1 ..`), `kstored` how many of each chain's it holds, `kstride` which of them
-# (kept draws 1, 1 + kstride, ...); `look_mark` the median chain's kept draws at the last look, rounded down to a
+# chain c's in columns `(c - 1) capacity + 1 ..`) and `KF` their log densities there, `kstored` how many of each
+# chain's it holds, `kstride` which of them (kept draws 1, 1 + kstride, ...); `look_mark` the median chain's kept draws at the last look, rounded down to a
 # multiple of `look_every`; `ess_bulk`, `ess_tail` and `rhat` the latest look's smallest bulk and tail ESS and largest
-# R-hat (NaN before it); `stopped` whether the host's `stop` ended the run before the evidence did.
+# R-hat (NaN before it); `low_mass` the chains that look left out because their region holds a negligible share of the
+# posterior mass, from the scores `log_mass`, their standard errors and their ceilings (online_mass.jl; NaN for a chain
+# without one); `stopped` whether the host's `stop` ended the run before the evidence did.
 #
 # What a call of `step` reports besides the state. `progress` is the stream's: the smaller of the latest look's bulk
 # and tail ESS over `ess_target`, at most 1 (0 while learning and before the first look; it can fall when a later look
@@ -180,12 +183,17 @@ const START_REST = quote
     kept_steps = online_int_zeros(buffer)
     kept_div = online_bools(buffer, false)
     KS = online_zeros_matrix(dim, capacity * C)
+    KF = online_zeros(capacity * C)
     kstored = online_int_zeros(C)
     kstride = 1
     look_mark = 0.0
     ess_bulk = online_nan(0.0)
     ess_tail = online_nan(0.0)
     rhat = online_nan(0.0)
+    low_mass = online_bools(C, false)
+    log_mass = online_nan_fill(C)
+    log_mass_se = online_nan_fill(C)
+    log_mass_ceiling = online_nan_fill(C)
     stopped = false
     look_row = online_nan_fill(8)
 end
@@ -451,6 +459,9 @@ const STEP_FIXED = (:seeds, :n_seg, :max_depth, :effects, :shared, :form, :defau
     # the daily update's carried draws: the effective size they count for (0: none, the standard
     # end), their weighted mean and standard deviation per model coordinate, and rule B's family-wise level
     :ess_carried, :mean_c, :sd_c, :agree,
+    # how many nats below the best chain a counted chain's posterior mass may lie before it is left out (Inf: any), and
+    # the fewest counted chains that may remain (online_mass.jl)
+    :max_admitted_log_mass_gap, :min_counted,
     # the host's request to end the run now (false on every call but the last, if any)
     :defer_thinned, :stop, :data)
 # The model and its chart (`online_native_bindings` in online_entries_build.jl).
@@ -486,11 +497,12 @@ const COORD_PARAMS = (STEP_FIXED..., ONLINE_STATE..., GROUP_OUT..., ONLINE_REPOR
 # these a point takes must hold as many. A natively prepared entry refuses any other call already, since its
 # preparation fixes every input's axes; an emitted one sizes its arrays at run time, so without
 # the check a `seeds` one short ran one chain fewer and returned status 0. The blocks of a kind a chain (the store
-# `KS`, the learning buffer `LX`, a batch's `r_*` and `g_*`) are sized by run-time settings and left to the bounds
+# `KS` and `KF`, the learning buffer `LX`, a batch's `r_*` and `g_*`) are sized by run-time settings and left to the bounds
 # checks.
 const CHAIN_ENTRIES = (:seeds, :F, :LP, :in_chart, :log_step, :next_t, :lp_now, :step, :own_reports, :own_steps,
     :own_metric_since, :own_step_since, :own_start, :completed, :own_step, :warming, :settled_pooled, :start, :PF,
-    :Pacc, :Pn, :Pdiv, :ended_round, :kept, :kept_divergent, :counted, :kstored, :Lcount, :Lacc, :Lsteps, :Ldiv, :r_n, :g_n, :w_div,
+    :Pacc, :Pn, :Pdiv, :ended_round, :kept, :kept_divergent, :counted, :kstored, :low_mass, :log_mass,
+    :log_mass_se, :log_mass_ceiling, :Lcount, :Lacc, :Lsteps, :Ldiv, :r_n, :g_n, :w_div,
     :ran, TREE_ENTRIES...)
 const CHAIN_COLUMNS = (:R, :G, :X, :GX, :PR, :PG, TREE_COLUMNS...)
 
@@ -1206,6 +1218,7 @@ const PUSH_STREAM = quote
     stored_now = online_store_places(kstored, kstride, kept, kept_chain, kept_count, store_columns)
     store_source = online_copy(stored_now[1])
     KS = online_store_fill(KS, store_source, kept_X)
+    KF = online_store_fill_entries(KF, store_source, kept_F)
     kstored = online_copy(stored_now[2])
     kstride = stored_now[3] + 0
 end
@@ -1218,7 +1231,8 @@ kept_post(placed) = quote
     end
 end
 
-# The end of the stream: the gradients, the chains that count and the draws they are cut to, every chain's final
+# The end of the stream: the gradients, the chains that count, less those the last look left out for their mass, and the
+# draws they are cut to, every chain's final
 # position in model coordinates, and `next_control` refitted once from the kept draws in the window.
 const ROUTINE_FINISH = :(finish!() = begin
     C = length(seeds)
@@ -1227,8 +1241,10 @@ const ROUTINE_FINISH = :(finish!() = begin
     n_nuts = n_nuts + C + C * pool_round
     n_kept_nuts = C * (rounds - pool_round)
     which = online_counted(kept)
-    counted = online_copy(which[1])
-    cut = which[2] + 0
+    everyone_counted = online_copy(which[1])
+    admitted = online_admitted(kept, everyone_counted, low_mass)
+    counted = online_copy(admitted[1])
+    cut = admitted[2] + 0
     status = ifelse(online_any(counted) & (cut >= 8), 0, 1)
     if control[1] != 0.0
         ffc = online_frame_control(control, effects, shared, form, data)
@@ -1266,6 +1282,9 @@ end)
 # more kept draws than at the last look, or when the host asks to stop (`forced`), the chains that count
 # (`online_counted`) are cut to the shortest of them, and if at least 8 draws a chain are there and every stored
 # value is finite, the smallest bulk and tail ESS and the largest R-hat are taken over every coordinate.
+# Before that a counted chain in a region of negligible posterior mass is left out (`online_low_mass`): it keeps as many
+# draws as the others and would never agree with them. The verdict is taken afresh at every look. A chain that does
+# not count is not judged, so a lagging chain still holds the end.
 # Standalone entries end on the stored evidence. A host that retains every draw can defer the finish after a
 # thinned look, then confirm it with a stop at this same barrier or continue the stream.
 const ROUTINE_LOOK = :(look!(forced) = begin
@@ -1277,8 +1296,24 @@ const ROUTINE_LOOK = :(look!(forced) = begin
         lwhich = online_counted(kept)
         lcounted = online_copy(lwhich[1])
         lcut = lwhich[2] + 0
+        low_mass = online_bools(C, false)
+        log_mass = online_nan_fill(C)
+        log_mass_se = online_nan_fill(C)
+        log_mass_ceiling = online_nan_fill(C)
         if online_any(lcounted) & (lcut >= 8)
             lstored = online_stored_cut(lcut, kstride)
+            if online_mass_judged(max_admitted_log_mass_gap, ess_carried)
+                masses = online_log_masses(KS, KF, lcounted, lstored)
+                log_mass = online_copy(masses[1])
+                log_mass_se = online_copy(masses[2])
+                log_mass_ceiling = online_copy(masses[3])
+                low_mass = online_low_mass(log_mass, log_mass_se, log_mass_ceiling, lcounted,
+                                           max_admitted_log_mass_gap, min_counted)
+                admitted = online_admitted(kept, lcounted, low_mass)
+                lcounted = online_copy(admitted[1])
+                lcut = admitted[2] + 0
+                lstored = online_stored_cut(lcut, kstride)
+            end
             diag = worst_ess_rhat(KS, lcounted, lstored)
             if diag[4]
                 ess_bulk = diag[1] + 0.0
@@ -1306,11 +1341,13 @@ const ROUTINE_LOOK = :(look!(forced) = begin
                 reached = online_ess_reached(ess_bulk, ess_tail, rhat, ess_target, rhat_below)
                 # Once the counted chains meet the evidence, every chain with kept draws must agree with them: a
                 # chain left out for lagging, often one exploring a region the counted
-                # chains never reach, holds the end until its draws agree.
+                # chains never reach, holds the end until its draws agree. Only a chain judged above is not asked.
                 if reached & !reached_b
                     awhich = online_with_draws(kept)
-                    acounted = online_copy(awhich[1])
-                    acut = awhich[2] + 0
+                    everyone_drawn = online_copy(awhich[1])
+                    admitted = online_admitted(kept, everyone_drawn, low_mass)
+                    acounted = online_copy(admitted[1])
+                    acut = admitted[2] + 0
                     astored = online_stored_cut(acut, kstride)
                     adiag = worst_ess_rhat(KS, acounted, astored)
                     afinite = adiag[4] & true
@@ -1581,7 +1618,7 @@ end
 # size, the kept draws merged in that order, the barrier's endings (`barrier!`), the window and the store, and the
 # look. Then the first searches (phase 0) or the stream's start (phase 2). A host calls `start` or `carried`, then
 # `coordinate`, then each group and, with every group's blocks back in the record, `coordinate`, until `finished`.
-const HISTORY_FIELDS = (:WX, :WGX, :WS, :WLP, :WC, :KS)
+const HISTORY_FIELDS = (:WX, :WGX, :WS, :WLP, :WC, :KS, :KF)
 const PLACED_STATE = filter(k -> !(k in HISTORY_FIELDS), ONLINE_STATE)
 const PLACED_PARAMS = (COORD_PARAMS..., :learn_dest, :order)
 for (point, params, placed) in ((:online_coord_point, COORD_PARAMS, false),

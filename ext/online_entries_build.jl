@@ -373,7 +373,8 @@ function online_state_exemplar(d, C, J, p, N, F, L, K, rank = 8; learn_slots::In
        settled_pooled = z,
        start = i, PR = M, PF = z, PG = M, Pacc = z, Pn = i, Pdiv = b)
     tail = (; ended_round = i, kept = i, kept_divergent = i, records = 0, first_batch = true, rounds = 0, pool_round = 0, counted = b, cut = 0, status = 0, KS = zeros(d, K * C),
-       kstored = i, kstride = 1, look_mark = 0.0, ess_bulk = NaN, ess_tail = NaN, rhat = NaN, stopped = false,
+       KF = zeros(K * C), kstored = i, kstride = 1, look_mark = 0.0, ess_bulk = NaN, ess_tail = NaN, rhat = NaN,
+       low_mass = b, log_mass = fill(NaN, C), log_mass_se = fill(NaN, C), log_mass_ceiling = fill(NaN, C), stopped = false,
        metric_applied = 0)
     merge(head, tree_state_exemplar(d, C, L, k, max_depth), tail)
 end
@@ -518,7 +519,8 @@ function entry_hints(d, C, J, p, N, F, L, n, D, B, K, fc, kind::Symbol, rank, nu
         kprev = fc, kfit = refitted, knew = zeros(L), knfc = fc, ktaken = false, everyone = bC,
         # the store and the look (online_ess.jl)
         store_columns = 0, stored_now = (zeros(Int, K * C), zeros(Int, C), 0), store_source = zeros(Int, K * C),
-        due = (false, 0.0), reached = false, lwhich = (bC, 0, 0.0),
+        due = (false, 0.0), reached = false, lwhich = (bC, 0, 0.0), masses = (zeros(C), zeros(C), zeros(C)),
+        admitted = (bC, 0), everyone_counted = bC, everyone_drawn = bC,
         lcounted = bC, lcut = 0, lstored = 0, diag = (0.0, 0.0, 0.0, false),
         rhat_all = 0.0, awhich = (bC, 0), acounted = bC, acut = 0, astored = 0, adiag = (0.0, 0.0, 0.0, false),
         afinite = false, gradients = 0.0, z_agree = 0.0, need = 0.0, agreement = (0.0, false), z_cut = 0.0, reached_b = false,
@@ -622,7 +624,7 @@ function PreWarmupHMC.online_entries(@nospecialize(t::Target); chains::Integer,
               rhat_below = Float64(settings.rhat), look_every = Float64(settings.look),
               rounds_per_batch = Int(settings.rounds_per_batch), buffer, sized.log_first_step,
               ess_carried = 0.0, mean_c = zeros(d), sd_c = ones(d), agree = PreWarmupHMC.DailySettings().agree,
-              defer_thinned = false, stop = false, data)
+              max_admitted_log_mass_gap = PreWarmupHMC.LOG_MASS_GAP, min_counted = cld(C, 2), defer_thinned = false, stop = false, data)
     entry_inputs, entry_inputs_bindings, entry_inputs_prepared = nothing, nothing, nothing
     if layout !== nothing
         entry_inputs, entry_inputs_bindings = online_inputs_entry(layout, family, settings, data)
@@ -1116,18 +1118,19 @@ function PreWarmupHMC.frame_draws(E::OnlineEntries, fit::NamedTuple, D::Abstract
 end
 
 """
-    online_step(E, seeds, state; stop = false, defer_thinned = false, data = E.inputs.data) -> (state, reports)
+    online_step(E, seeds, state; stop = false, defer_thinned = false, data = E.inputs.data, carried = nothing,
+                max_admitted_log_mass_gap = 25.0, min_counted = cld(E.chains, 2)) -> (state, reports)
 
 The step entry: from `state` to the next report point, with the chains' `seeds` and runtime model `data`.
 """
 function PreWarmupHMC.online_step(E::OnlineEntries, seeds::AbstractVector{<:Integer}, state::NamedTuple;
                                   stop::Bool = false, defer_thinned::Bool = false,
-                                  data::NamedTuple = E.inputs.data, carried = nothing)
+                                  data::NamedTuple = E.inputs.data, carried = nothing, masses...)
     runnable(E.step_prepared)
     # a state from `online_start` or with a call's reports carries its reports; one without takes the empty ones
     record = merge(E.reports0, state)
     names = (ONLINE_STATE..., ONLINE_REPORTS...)
-    rule = online_carried_rule(E, carried)
+    rule = (; online_carried_rule(E, carried)..., online_mass_rule(E; masses...)...)
     out = owning_charts(E.bindings.advance_frame) do
         transition!(E.step_prepared; seeds = collect(Int64, seeds), defer_thinned, stop, data, rule...,
                     NamedTuple{names}(map(k -> record[k], names))...)
@@ -1144,6 +1147,14 @@ function online_carried_rule(E::OnlineEntries, carried)
     length(rule.mean_c) == length(rule.sd_c) == d || throw(DimensionMismatch(
         "the carried estimate has $(length(rule.mean_c)) means and $(length(rule.sd_c)) standard deviations, the model $d coordinates"))
     rule
+end
+
+# Which counted chains a look may leave out for their mass (online_mass.jl).
+function online_mass_rule(E::OnlineEntries; max_admitted_log_mass_gap::Real = E.inputs.max_admitted_log_mass_gap,
+                          min_counted::Integer = E.inputs.min_counted)
+    1 <= min_counted <= E.chains || throw(ArgumentError("min_counted must be in 1:$(E.chains), got $min_counted"))
+    (; max_admitted_log_mass_gap = PreWarmupHMC.checked_log_mass_gap(max_admitted_log_mass_gap),
+       min_counted = Int(min_counted))
 end
 
 # Joining needs just the layout, even when native execution was disabled.
@@ -1283,7 +1294,7 @@ function apply_history!(s, writes)
     elseif writes.kept_count > 0
         apply_window!(s, writes.stream_dest, s.g_X, s.g_G, s.g_F, 1.0, writes.kept_chain,
                       writes.kept_count, writes.order)
-        online_store_apply!(s.KS, s.kstored, writes.store_dest, writes.compact, s.g_X, writes.order,
+        online_store_apply!(s.KS, s.KF, s.kstored, writes.store_dest, writes.compact, s.g_X, s.g_F, writes.order,
                             writes.kept_chain, writes.kept_count)
     end
     nothing
@@ -1293,7 +1304,7 @@ end
 # to vary. Reject an incompatible checkpoint before the first write.
 function check_histories(E, r)
     q = getfield(E, :plan)
-    size(r.KS) == (q.d, q.K * q.C) ||
+    size(r.KS) == (q.d, q.K * q.C) && size(r.KF) == (q.K * q.C,) ||
         throw(DimensionMismatch("saved-draw store does not fit the entries' dimension, capacity and chains"))
     size(r.WX) == size(r.WGX) == (q.N, q.d) && size(r.WS) == size(r.WLP) == size(r.WC) == (q.N,) ||
         throw(DimensionMismatch("rolling window does not fit the entries' dimension and row count"))
@@ -1318,13 +1329,13 @@ end
 # alternating buffers. Read each report and serialize any checkpoint
 # before stepping again.
 function coordinate_owned!(E::OnlineEntries, seeds, record; stop = false, defer_thinned = false,
-                           data = E.inputs.data, carried = nothing)
+                           data = E.inputs.data, carried = nothing, masses...)
     G = entry_part(E, :slices, :value)
     prepared = entry_part(E, :placed, :value)
     r = merge(E.reports0, G.out0, record)
     check_histories(E, r)
     length(seeds) == E.chains || throw(DimensionMismatch("expected $(E.chains) seeds"))
-    rule = online_carried_rule(E, carried)
+    rule = (; online_carried_rule(E, carried)..., online_mass_rule(E; masses...)...)
     inputs = NamedTuple{HISTORY_INPUTS}(merge(E.inputs, r, (; stop, rows = length(r.WS), store_columns = size(r.KS, 2))))
     writes = transition!(prepared.history; inputs...)
     apply_history!(r, writes)
@@ -1343,27 +1354,27 @@ end
 
 function PreWarmupHMC.online_step!(E::OnlineEntries, seeds::AbstractVector{<:Integer}, state::NamedTuple;
                                    stop::Bool = false, defer_thinned::Bool = false,
-                                   data::NamedTuple = E.inputs.data, carried = nothing)
+                                   data::NamedTuple = E.inputs.data, carried = nothing, masses...)
     getfield(E, :plan).prepare || runnable(nothing)
     length(seeds) == E.chains || throw(DimensionMismatch("expected $(E.chains) seeds"))
     if !stop && state.phase != 4
         if state.phase == 0 || state.phase == 2
-            state, _ = coordinate_owned!(E, seeds, state; data, carried)
+            state, _ = coordinate_owned!(E, seeds, state; data, carried, masses...)
         end
         state = merge(state, all_chains(E, seeds, state; data))
     end
-    record, reports = coordinate_owned!(E, seeds, state; stop, defer_thinned, data, carried)
+    record, reports = coordinate_owned!(E, seeds, state; stop, defer_thinned, data, carried, masses...)
     NamedTuple{ONLINE_STATE}(record), reports
 end
 
 function PreWarmupHMC.online_coordinate(E::OnlineEntries, seeds::AbstractVector{<:Integer}, record::NamedTuple;
                                         stop::Bool = false, defer_thinned::Bool = false,
-                                        data::NamedTuple = E.inputs.data, carried = nothing)
+                                        data::NamedTuple = E.inputs.data, carried = nothing, masses...)
     G = online_grouped(E)
     r = merge(E.reports0, G.out0, record)
     names = (ONLINE_STATE..., GROUP_OUT..., ONLINE_REPORTS...)
     out = transition!(E.groups.coordinate_prepared; seeds = collect(Int64, seeds), defer_thinned, stop, data,
-                      online_carried_rule(E, carried)..., NamedTuple{names}(map(k -> r[k], names))...)
+                      online_carried_rule(E, carried)..., online_mass_rule(E; masses...)..., NamedTuple{names}(map(k -> r[k], names))...)
     reports = outputs_of(out, ONLINE_REPORTS)
     merge(r, outputs_of(out, (ONLINE_STATE..., :ran)), reports), reports
 end

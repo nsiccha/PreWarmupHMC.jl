@@ -2,7 +2,7 @@
 
 Call coordinate(history_module, coordinate_module, record) for each barrier.
 The record contains the fixed inputs as well as the joined group outputs.
-Only the six history buffers are donated. Save a checkpoint before reusing them.
+Only the seven history buffers are donated. Save a checkpoint before reusing them.
 """
 
 from functools import partial
@@ -13,13 +13,13 @@ import jax.numpy as jnp
 
 
 WINDOW = ("WX", "WGX", "WLP", "WS", "WC")
-FIELDS = (*WINDOW, "KS")
+FIELDS = (*WINDOW, "KS", "KF")
 
 
 @partial(jax.jit, donate_argnums=(0,))
 def apply_history(buffers, learn, stream, stored, plan):
     """Update device arrays at the destinations chosen by the emitted entry."""
-    wx, wg, lp, stamps, chains, store = buffers
+    wx, wg, lp, stamps, chains, store, density = buffers
     slots = learn[0].shape[1] // stored.size
     capacity = store.shape[1] // stored.size
 
@@ -38,37 +38,40 @@ def apply_history(buffers, learn, stream, stored, plan):
         return write(w, plan["learn_dest"][i], learn, i, plan["learn_stamp"], i // slots + 1)
 
     def compact(state):
-        ks, live = state
+        ks, kf, live = state
         lengths = (live + 1) // 2
 
-        def move(c, ks):
+        def move(c, saved):
             offset = c * capacity
 
-            def column(j, ks):
-                return ks.at[:, offset + j].set(ks[:, offset + 2 * j])
+            def column(j, saved):
+                ks, kf = saved
+                return (ks.at[:, offset + j].set(ks[:, offset + 2 * j]),
+                        kf.at[offset + j].set(kf[offset + 2 * j]))
 
-            return lax.fori_loop(1, lengths[c], column, ks)
+            return lax.fori_loop(1, lengths[c], column, saved)
 
-        return lax.fori_loop(0, stored.size, move, ks), lengths
+        return (*lax.fori_loop(0, stored.size, move, (ks, kf)), lengths)
 
     def draw(i, state):
-        window, ks, live = state
+        window, ks, kf, live = state
         b, c = plan["order"][i] - 1, plan["kept_chain"][i]
         window = write(window, plan["stream_dest"][i], stream, b, 1.0, c)
-        ks, live = lax.cond(plan["compact"][i], compact, lambda pair: pair, (ks, live))
+        ks, kf, live = lax.cond(plan["compact"][i], compact, lambda saved: saved, (ks, kf, live))
         dest = plan["store_dest"][i]
 
-        def save(pair):
-            ks, live = pair
-            return ks.at[:, dest - 1].set(stream[0][:, b]), live.at[c - 1].add(1)
+        def save(saved):
+            ks, kf, live = saved
+            return (ks.at[:, dest - 1].set(stream[0][:, b]), kf.at[dest - 1].set(stream[2][b]),
+                    live.at[c - 1].add(1))
 
-        ks, live = lax.cond(dest > 0, save, lambda pair: pair, (ks, live))
-        return window, ks, live
+        ks, kf, live = lax.cond(dest > 0, save, lambda saved: saved, (ks, kf, live))
+        return window, ks, kf, live
 
     n = jnp.where(plan["learn_stamp"] > 0, plan["learn_dest"].size, 0)
     window = lax.fori_loop(0, n, learning, (wx, wg, lp, stamps, chains))
-    window, store, _ = lax.fori_loop(0, plan["kept_count"], draw, (window, store, stored))
-    return (*window, store)
+    window, store, density, _ = lax.fori_loop(0, plan["kept_count"], draw, (window, store, density, stored))
+    return (*window, store, density)
 
 
 def coordinate(history, coordinator, record, *, fixed=None):

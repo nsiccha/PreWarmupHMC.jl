@@ -2,7 +2,7 @@
 // Apply their one-based indices to the bindings' column-major buffers.
 export function applyHistory(s, h) {
   const d = s.KS.rows, rows = s.WX.rows;
-  const store = s.KS.data;
+  const store = s.KS.data, density = s.KF;
   const live = Array.from(s.kstored, Number);
   const capacity = s.KS.cols / live.length;
 
@@ -34,12 +34,14 @@ export function applyHistory(s, h) {
         for (let j = 1; j < live[c]; ++j) {
           const from = (offset + 2 * j) * d;
           store.copyWithin((offset + j) * d, from, from + d);
+          density[offset + j] = density[offset + 2 * j];
         }
       }
     }
     const col = Number(h.store_dest[i]) - 1;
     if (col >= 0) {
       store.set(s.g_X.data.subarray(b * d, (b + 1) * d), col * d);
+      density[col] = s.g_F[b];
       ++live[chain - 1];
     }
   }
@@ -54,7 +56,10 @@ export function coordinate(rk, record) {
   // Pass small placeholders for histories the kernel will never access.
   const inputs = { ...record, ...h };
   const blank = () => ({ data: new Float64Array(1), rows: 1, cols: 1 });
-  if (!h.read_store) inputs.KS = blank();
+  if (!h.read_store) {
+    inputs.KS = blank();
+    inputs.KF = new Float64Array(1);
+  }
   if (!h.read_window) {
     inputs.WX = blank();
     inputs.WGX = blank();

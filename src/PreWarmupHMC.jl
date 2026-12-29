@@ -141,7 +141,8 @@ stream directly or falling back to cold learning), and `step` (from a state to t
 the smallest bulk ESS and the smallest tail ESS over every coordinate of the chains that count reach `settings.ess`
 and the largest rank-normalized R-hat is below `settings.rhat` both for those chains and for all chains with at
 least eight kept draws. Checks occur at batch boundaries after each `settings.look` kept draws of the median chain.
-Either R-hat test can keep the stream running after both ESS targets pass. The looks read at most
+Either R-hat test can keep the stream running after both ESS targets pass. A counted chain in a region of negligible
+posterior mass is left out of both ([`online_step`](@ref)). The looks read at most
 `settings.capacity` kept draws a chain, thinned evenly once a chain has more ([`OnlineSettings`](@ref)).
 
 The chart learned is of the chart family `family` (a [`ChartFamily`](@ref)). By default it is
@@ -448,7 +449,8 @@ that ended it counts them), 0 without a run.
 function daily_result end
 
 """
-    online_step(entries, seeds, state; stop = false, defer_thinned = false, data = entries.inputs.data, carried = nothing) -> (state, reports)
+    online_step(entries, seeds, state; stop = false, defer_thinned = false, data = entries.inputs.data, carried = nothing,
+                max_admitted_log_mass_gap = 25.0, min_counted = cld(chains, 2)) -> (state, reports)
 
 The step entry of [`online_entries`](@ref): from `state` to the next report point, with one seed per chain and runtime
 `data`. `reports` holds `finished`, `progress`, `learning`, the `trace` row of the learning segment that ended in the
@@ -507,6 +509,17 @@ The stream ends on its evidence: the chains that count (at least half the median
 or not, agrees with them (their R-hat, each cut to the fewest, is below `settings.rhat` too). A chain left out for
 lagging therefore holds the end until its draws agree; one still warming up, with fewer than 8, does not.
 
+Before those tests each look leaves out the counted chains whose region holds a negligible share of the posterior mass,
+such as a minor mode a chain cannot leave: it keeps as many draws as the others and would never agree with them. The
+score `state.log_mass` is the mean log density of the chain's stored draws plus the log of their volume, the sum of
+the log marginal standard deviations. Its standard error is `state.log_mass_se`, and `state.log_mass_ceiling` is the
+highest score any weighting of the draws could give (`NaN` where the draws give none). A chain is left out
+(`state.low_mass`) when it is more than `max_admitted_log_mass_gap` nats and more than four combined standard errors
+below the best score with an error. A chain without an error is read at its ceiling. No chain is left out where fewer
+than `min_counted` would remain. `Inf` switches the check off, and a chain that does not count is never judged. The rule
+is WarmupHMC's for its `max_admitted_log_mass_gap`. It ignores correlations between coordinates. With carried draws that
+count (below) no chain is judged.
+
 Standalone entries apply these tests to the bounded store. The chart sampler in WarmupHMC keeps the full
 history and sets `defer_thinned = true`. With this option a passing check at `state.kstride > 1` leaves the
 stream open. Under the standard rule `reports.look_row[7] < settings.rhat` signals a passing check. The host
@@ -556,7 +569,8 @@ Neither fraction is a share of a preset warm-up length; there is none, and no re
 function online_step end
 
 """
-    online_step!(E, seeds, state; stop = false, defer_thinned = false, data = E.inputs.data, carried = nothing)
+    online_step!(E, seeds, state; stop = false, defer_thinned = false, data = E.inputs.data, carried = nothing,
+                 max_admitted_log_mass_gap = 25.0, min_counted = cld(chains, 2))
 
 Like [`online_step`](@ref), taking ownership of the state. Pass a fresh start or the state returned by the
 preceding call. The window and the saved draws are updated in place. The other arrays, including reports,
@@ -593,7 +607,8 @@ call: `parts[i]` holds the chains `groups[i]`. No chain may be in two groups. Th
 function online_join end
 
 """
-    online_coordinate(E, seeds, record; stop = false, defer_thinned = false, data = E.inputs.data, carried = nothing) -> (record, reports)
+    online_coordinate(E, seeds, record; stop = false, defer_thinned = false, data = E.inputs.data, carried = nothing,
+                      max_admitted_log_mass_gap = 25.0, min_counted = cld(chains, 2)) -> (record, reports)
 
 The work at a barrier, for entries built with `online_entries(...; groups = true)`. Once every chain has run since the
 last barrier ([`online_group`](@ref), then [`online_join`](@ref)), it does what that phase needs:
@@ -632,7 +647,8 @@ step of a trajectory runs in the groups: the coordinator only starts it.
 function online_coordinate end
 
 """
-    online_coordinate!(E, seeds, record; stop = false, defer_thinned = false, data = E.inputs.data, carried = nothing)
+    online_coordinate!(E, seeds, record; stop = false, defer_thinned = false, data = E.inputs.data, carried = nothing,
+                       max_admitted_log_mass_gap = 25.0, min_counted = cld(chains, 2))
 
 Like [`online_coordinate`](@ref) with the ownership rules of [`online_step!`](@ref). Join all groups before
 calling it. The call updates both histories before a chart refit or a convergence check reads them.
@@ -644,7 +660,7 @@ function online_coordinate! end
 
 Compiled `group`, `history` and `coordinate` entries for hosts that own the window and saved draws. Build
 `E` with `groups = true`. For C++ use the returned `group_bindings` for `group`, no bindings for `history`
-and `E.bindings` for `coordinate`. The latter reads the six `history_fields` without returning them.
+and `E.bindings` for `coordinate`. The latter reads the seven `history_fields` without returning them.
 The initial `out0` and the group layout `per_chain` are the same as for [`online_coordinate`](@ref).
 One group of all chains implements [`online_step!`](@ref).
 
@@ -660,12 +676,12 @@ by these operations, with one-based indices and column-major storage.
 3. For each of those same stream indices, if `compact[i]` is true, move the odd live columns in every
    chain's block of `KS` to the front, in ascending order, leaving the rest untouched. Halve the live counts
    rounding up. Then, if `store_dest[i]` is nonzero, copy column `order[i]` of `g_X` there and increment
-   that chain's live count. A single batch can compact repeatedly.
+   that chain's live count. Move and copy the entries of `KF` with the columns of `KS`, from `g_F`. A single batch can compact repeatedly.
 4. Overlay the `history` results on the record. Call `coordinate` with its named inputs, including `order`
    and `learn_dest`, and the same stop flag. Overlay its outputs. When phase changes from below 3 to 3,
    zero the five window arrays after this call. Only checkpoint a complete barrier.
 
-A host that must copy inputs across a boundary can skip sending the contents of `KS` when `read_store`
+A host that must copy inputs across a boundary can skip sending the contents of `KS` and `KF` when `read_store`
 is false, and of the five window arrays when `read_window` is false. The browser helper uses small
 placeholders for these inputs. The ordinary grouped entries and [`online_step`](@ref) retain their
 single-call interface.
@@ -770,7 +786,7 @@ of a `model` record, or [`online_closed_bindings`](@ref) passed as `bindings`. T
 
 With `groups = true` and `staged = true`, the module uses [`online_barrier_entries`](@ref). It omits
 `online_step` and supplies `online_history` followed by the read-only `online_coordinate`. The host helper
-`history.mjs` applies the writes. See `meta.groups.history_fields` for the six arrays the host retains.
+`history.mjs` applies the writes. See `meta.groups.history_fields` for the seven arrays the host retains.
 
 `inputs.mjs` holds what the entries take besides the starting points, the seeds, the data and the state they pass on: the
 settings, the chart inputs of the exemplar data, a unit `saved_mass`, and with groups the first `group0`. `meta.mjs` says
