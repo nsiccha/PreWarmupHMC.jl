@@ -1171,11 +1171,11 @@ version = "1.6.0"
 
 [[deps.ReactiveKernelMethods]]
 deps = ["DifferentiationInterface", "JSON", "LinearAlgebra", "LogExpFunctions", "MutatingFunctions", "PrecompileTools", "Preferences", "Random", "ReactiveKernels", "ReactiveKernelsJAX", "RuntimeGeneratedFunctions", "SpecialFunctions", "TOML", "Treebars"]
-git-tree-sha1 = "67ed9ec9d3796c499ec72d17d19f0b291de668eb"
-repo-rev = "3db2b2777b3803637f94d1ce329d701a1733922b"
+git-tree-sha1 = "105f021041e389d24f15179c373101ee20c855c0"
+repo-rev = "e2e17c6238de415467db24c015d01fb873c17b29"
 repo-url = "https://github.com/nsiccha/ReactiveKernelMethods.jl.git"
 uuid = "5337a054-8c84-4baa-b1c0-323172177eff"
-version = "0.1.99"
+version = "0.1.100"
 
     [deps.ReactiveKernelMethods.extensions]
     ReactiveKernelMethodsBRMExportExt = ["BayesianRegressionModels", "ReactiveKernelsPPL", "WarmupHMC", "Enzyme", "LogDensityProblems"]
