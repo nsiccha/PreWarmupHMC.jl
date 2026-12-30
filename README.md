@@ -51,8 +51,8 @@ In your own environment, use ReactiveKernels 0.2.438 or later in the 0.2 series 
 0.1.99 or later in the 0.1 series. Load the extension with
 `using PreWarmupHMC, ReactiveKernels, ReactiveKernelMethods`. `lanes` runs in plain Julia without that extension.
 The [manifest](bench/env/Manifest.toml) gives the Git URLs and package subdirectories. Keep ReactiveKernels,
-ReactiveKernelsDistributionKernels, ReactiveKernelsJAX and, for C++ or WebAssembly, ReactiveKernelsCpp on the
-same commit of [ReactiveKernels.jl](https://github.com/nsiccha/ReactiveKernels.jl).
+ReactiveKernelsDistributionKernels and any exporters you use (ReactiveKernelsJAX for JAX, ReactiveKernelsCpp
+for C++ or WebAssembly) on the same commit of [ReactiveKernels.jl](https://github.com/nsiccha/ReactiveKernels.jl).
 
 The first use of each warm-up entry includes compilation. If you run many fits with the same package versions,
 you can build the shared part once in the extension's package image. Add the following setting to
@@ -649,8 +649,15 @@ eigen_headers = joinpath(Eigen_jll.artifact_dir, "include", "eigen3")
 `online_wasm_sources` writes sources for the browser entries and their bindings. Build and deploy them together.
 Entries that fit charts use Eigen for matrix operations. Compile their C++ with Eigen's headers on the include
 path (for example, pass `-isystem` followed by the value of `eigen_headers`).
-These entries have no plain C export. The cold start, carried start and step also emit to JAX. For the step,
-pass the fixed inputs as data with `ReactiveKernelMethods.jax_source(E.step; data = keys(E.inputs))`.
+These entries have no plain C export.
+
+To emit the cold start, carried start or step to JAX, add ReactiveKernelsJAX to your project and import it
+before calling `jax_source`. The test environment already includes it. For the step, pass the fixed inputs as data.
+
+```julia
+import ReactiveKernelsJAX
+jax = ReactiveKernelMethods.jax_source(E.step; data = keys(E.inputs))
+```
 
 In the 0.1.82 comparison on a toy model, a complete C++ step run agreed with Julia within 6e-12 and
 1,277 WebAssembly outputs agreed within 4e-11. JAX finished in the same 40 calls as Julia, with seven

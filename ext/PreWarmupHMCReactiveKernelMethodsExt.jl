@@ -456,7 +456,8 @@ end
 
 The lane step of `PreWarmupHMC` as a ReactiveKernelMethods method, prepared for one target or one function. Made by
 `reactive_lane_step(target)` or `reactive_lbfgs_step(value_and_gradient, d)`; `reactive_step` takes one step.
-`sampler` is the compiled method, from which `ReactiveKernelMethods.jax_source(method.sampler)` emits JAX.
+`sampler` is the compiled method. To emit JAX, run `import ReactiveKernelsJAX` before
+`ReactiveKernelMethods.jax_source(method.sampler)`.
 """
 struct ReactiveLaneStep{S,W}
     sampler::S

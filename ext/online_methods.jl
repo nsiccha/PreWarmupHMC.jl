@@ -2034,7 +2034,7 @@ end
 
 The pieces of the warm-up that learns its chart as ReactiveKernelMethods methods, prepared for one target and one
 window size: `frame` (the sampler's density and gradient in a chart's frame) and `refit` (the chart from a window).
-`jax_source(m.frame)` and `jax_source(m.refit)` emit them.
+To emit JAX, run `import ReactiveKernelsJAX` before `jax_source(m.frame)` or `jax_source(m.refit)`.
 """
 struct OnlineMethods{F,R,PF,PR,D}
     frame::F

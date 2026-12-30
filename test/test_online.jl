@@ -3,6 +3,7 @@
 # entries on a toy.
 if Base.find_package("ReactiveKernelMethods") !== nothing
     using ReactiveKernelsCpp
+    import ReactiveKernelsJAX
 end
 using Random
 using Statistics: cov, quantile
