@@ -37,7 +37,7 @@ end
     if Base.find_package("WarmupHMC") === nothing || Base.find_package("ReactiveKernelMethods") === nothing
         @test_skip "WarmupHMC or ReactiveKernelMethods is not in this environment"
     else
-        @eval using ReactiveKernelMethods, WarmupHMC
+        @eval using ReactiveKernelMethods, ReactiveKernelsCpp, WarmupHMC
         P = PreWarmupHMC
         ext = Base.get_extension(P, :PreWarmupHMCReactiveKernelMethodsExt)
         driver = Base.get_extension(P, :PreWarmupHMCWarmupHMCExt)
@@ -45,6 +45,15 @@ end
         reference(X, lp) = call(WarmupHMC._log_mass_estimate, nothing, X, lp)
         # NaN here is `nothing` there
         same(a, b; rtol = 1e-9) = b === nothing ? isnan(a) : isapprox(a, b; rtol)
+
+        @testset "block widths use split basic ESS with at most 250 lags" begin
+            for x in (fill(0.3, 11), collect(1.0:11), collect(1.0:1000), randn(Xoshiro(4), 401))
+                expected = call(WarmupHMC._mass_correlation_time, x)
+                @test call(ext.online_mass_time, [x; NaN], length(x)) ≈ expected
+            end
+            # Only the middle draw differs. Both halves are constant, so the ESS is undefined.
+            @test call(ext.online_mass_time, [zeros(5); 1.0; zeros(5)], 11) == Inf
+        end
 
         @testset "the scores are WarmupHMC's" begin
             rng, errors = Xoshiro(3), 0

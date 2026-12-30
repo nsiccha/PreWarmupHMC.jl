@@ -2106,6 +2106,17 @@ function PreWarmupHMC.online_refit(m::OnlineMethods, X::AbstractMatrix, GX::Abst
     chart, PreWarmupHMC.RefitInfo(copy(out.effect_loss), copy(out.pop_loss), Int(out.effects_kept), Bool(out.gaussian_kept))
 end
 
+# Which of `v` are at least `bound`, as a `Vector{Bool}`: a dotted comparison is a `BitVector`, and the closed step that
+# C++ is written from takes only the type its example has.
+@traceable function online_at_least(v, bound)
+    C = length(v)
+    out = fill(false, C)
+    for c in 1:C
+        out[c] = v[c] >= bound
+    end
+    out
+end
+
 # After a segment: which chains have arrived and which are in the bulk, whether more than half are (`most`), the
 # weights of the window's rows (their transition numbers `S` and log densities `LP`), and each chain's search seed.
 # `bulk_band` is `bulk * sqrt(d / 2)`. With
@@ -2117,8 +2128,8 @@ end
     quartile = online_upper_quartile(lp_now)
     edge = quartile - band
     learn_edge = ifelse(learn_bulk, quartile - bulk_band, edge)
-    arrived = lp_now .>= edge
-    inside = lp_now .>= quartile - bulk_band
+    arrived = online_at_least(lp_now, edge)
+    inside = online_at_least(lp_now, quartile - bulk_band)
     n_in = online_sum(ifelse.(inside, 1.0, 0.0))
     n_out = online_sum(ifelse.(inside, 0.0, 1.0))
     most = n_in > n_out
@@ -2288,7 +2299,8 @@ function PreWarmupHMC.online_step_methods(d::Integer, chains::Integer, rows::Int
            keep = Float64(settings.keep), forget = Float64(settings.forget), band = PreWarmupHMC.arrival_band(d),
            bulk_band = Float64(settings.bulk) * sqrt(d / 2), target = PreWarmupHMC.online_target(settings.target),
            gain = PreWarmupHMC.ONLINE_GAIN, floor_log_step = log(1e-290), learn_bulk = settings.learn === :bulk);
-        hints = (; quartile = 0.0, learn_edge = 0.0, n_in = 0.0, n_out = 0.0, most = true), outputs = SEGMENT_OUTPUTS)
+        hints = (; quartile = 0.0, learn_edge = 0.0, arrived = fill(false, C), inside = fill(false, C), n_in = 0.0,
+                   n_out = 0.0, most = true), outputs = SEGMENT_OUTPUTS)
     ending = compile_state_transition(online_end_point, online_evaluate!,
         (; transitions = 0.0, most = true, was_most = false, n_in = 0.0, taken = true, loss = 0.0, in_since = -1.0,
            ring = zeros(F), losses = 0.0, mark = 0.0, since = -1.0, last_move = -1.0, held = 0.0, held_since = 0.0, flat_segments = Float64(F), flat_tol = Float64(settings.flat_tol));

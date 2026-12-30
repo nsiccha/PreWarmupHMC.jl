@@ -49,7 +49,8 @@ in each frame. Zero fits a diagonal alone. Metric updates use bulk rows even wit
 
 The resumable entries ([`online_entries`](@ref)) check the stream at batch boundaries every `look` kept draws of the
 median chain. The standard rule requires the minimum bulk and tail effective sample sizes (ESS) across coordinates
-of the counted chains to reach `ess`. The maximum rank-normalized R-hat must also fall below `rhat` for those chains,
+of the counted chains to reach `ess`. Each chain is split in two for ESS, so at least ten stored draws per counted
+chain are needed. The maximum rank-normalized R-hat must also fall below `rhat` for those chains,
 then for all chains with at least eight kept draws. Lowering `ess` alone may save no draws. For a smoke test only,
 `default_settings(t; chains = 4, ess = 40.0, rhat = 1.05)` accepts weaker agreement than the default 1.01.
 Neither setting limits elapsed time. See [`online_step`](@ref) for stopping early.

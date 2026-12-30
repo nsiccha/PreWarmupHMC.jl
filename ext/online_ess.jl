@@ -1,7 +1,8 @@
 # The end of the kept draws on evidence, for the resumable entries (online_entries.jl). At a look the smallest bulk ESS
 # and the smallest tail ESS over all coordinates of the chains that count, and the largest rank-normalized R-hat, are
-# computed (ReactiveKernelMethods' `worst_ess_rhat`, on the definitions of numpyro 0.22); the stream ends when both ESS
-# have reached a target and the R-hat is below a bound. No draw count is set.
+# computed by ReactiveKernelMethods' `worst_ess_rhat`. Bulk and tail ESS use MCMCDiagnosticTools' split-chain rule
+# with all available lags. Fewer than ten stored draws per counted chain give NaN for both. The standard end needs
+# both ESS targets and agreement on R-hat, including the second check on chains with at least eight kept draws.
 #
 # The kept draws the look reads are held in the state, `capacity` a chain (`online_store_push`): every `stride`-th kept
 # draw of a chain, the stride doubling (every chain keeping every other stored draw) when a chain's store is full. Up

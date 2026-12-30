@@ -1,3 +1,4 @@
+using ReactiveKernelsCpp
 using Test, Random, PreWarmupHMC, ReactiveKernels, ReactiveKernelMethods
 using ReactiveKernelMethods: @kernel
 

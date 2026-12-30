@@ -16,7 +16,7 @@ using PreWarmupHMC: online_training_weights, online_select_chart,
 import ReactiveKernels
 using ReactiveKernels: @traceable, rk_try_qr, rk_try_symmetric_eigen, rk_try_triangular_solve
 using ReactiveKernelMethods
-using ReactiveKernelMethods: @kernel, normal_quantile, normalized_log_weights, chain_autocovariance, chain_variances
+using ReactiveKernelMethods: @kernel, normal_quantile, normalized_log_weights, chain_halves, values_change
 using LinearAlgebra: UpperTriangular, dot, norm
 using Statistics: median
 

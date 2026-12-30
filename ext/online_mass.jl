@@ -25,55 +25,14 @@ const LOG_MASS_LAGS = 250
 # count, which has an end rule of its own.
 @traceable online_mass_judged(cutoff, ess_carried) = isfinite(cutoff) & (ess_carried <= 0.0)
 
-# The correlation time of `x[1:n]`: 1 for a constant series, `Inf` where the effective sample size is no number, which
-# leaves the chain without a standard error. The effective sample size is MCMCDiagnosticTools' default `ess` of kind
-# `:basic`, as in WarmupHMC: the series cut in two, and the autocorrelations up to lag 250 summed in pairs, each pair
-# above 0 and at most the one before it, plus the one at the next even lag if it is above 0.
-# ReactiveKernelMethods' `effective_sample_size` is that rule from 0.1.95 on and another one before, so the sum is
-# written out here while this package admits earlier versions.
+# WarmupHMC's block length uses basic ESS on the two halves, with the library's 250-lag limit. The numerator
+# counts the whole series, including the middle draw omitted by the split when n is odd. A constant series
+# imposes no extra width. An undefined ESS for a varying series leaves the score without a standard error.
 @traceable function online_mass_time(x, n)
-    h = div(n, 2)
-    halves = zeros(length(x))
-    lowest = Inf
-    highest = -Inf
-    for i in 1:n
-        lowest = ifelse(x[i] < lowest, x[i], lowest)            # skips a NaN on every target, which `min` does not
-        highest = ifelse(x[i] > highest, x[i], highest)
-    end
-    for i in 1:h
-        halves[i] = x[i]
-        halves[h + i] = x[n - h + i]
-    end
-    stats = chain_variances(halves, 2, h)
-    within = stats[1]
-    estimator = stats[2]
-    means = stats[3]
-    last_lag = min(LOG_MASS_LAGS, h - 4)
-    running = 2.0 - (within - chain_autocovariance(halves, 2, h, means, 1)) / estimator     # lags 0 and 1
-    total = running
-    at = 2                                                      # the even lag after the last pair counted
-    going = true
-    for i in 1:div(LOG_MASS_LAGS, 2)
-        going = going & (2 * i < last_lag - 1)
-        if going
-            even = 1.0 - (within - chain_autocovariance(halves, 2, h, means, 2 * i)) / estimator
-            odd = 1.0 - (within - chain_autocovariance(halves, 2, h, means, 2 * i + 1)) / estimator
-            pair = even + odd
-            going = pair > 0.0
-            running = ifelse(going & (pair < running), pair, running)
-            total = ifelse(going, total + running, total)
-            at = ifelse(going, 2 * i + 2, at)
-        end
-    end
-    single = 0.0
-    if last_lag > 1
-        rho = 1.0 - (within - chain_autocovariance(halves, 2, h, means, at)) / estimator
-        single = ifelse(rho > 0.0, rho, 0.0)
-    end
-    # at least 1 / log10 of the number of draws, as in Stan's estimator
-    tau = max(2.0 * total + single - 1.0, 2.302585092994046 / log(2.0 * h))
-    time = ifelse((h > 4) & isfinite(estimator) & isfinite(total) & isfinite(single), max(1.0, n * tau / (2 * h)), Inf)
-    ifelse(highest > lowest, time, 1.0)
+    halves = chain_halves(x, 1, n)
+    ess = effective_sample_size(halves, 2, div(n, 2); maxlag = LOG_MASS_LAGS)
+    time = ifelse(isfinite(ess) & (ess > 0.0), max(1.0, n / ess), Inf)
+    ifelse(values_change(x, n), time, 1.0)
 end
 
 # The score of chain `c` of `C` from its first `n` stored draws (`KS`, their log densities `KF`), its block jackknife

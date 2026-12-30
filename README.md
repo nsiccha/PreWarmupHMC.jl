@@ -35,17 +35,24 @@ module serves every dataset of the same model.
 
 ## Installation
 
-PreWarmupHMC and some of its dependencies are not registered in Julia's General registry. Add the unregistered
-dependencies of ReactiveKernelsPPL as [its README](https://github.com/nsiccha/ReactiveKernelsPPL.jl#installation)
-describes, then
+PreWarmupHMC and several dependencies are outside Julia's General registry. For the versions used by the tests,
+clone this repository and instantiate its included environment with Julia 1.10. The environment loads PreWarmupHMC
+from the checkout.
 
-```julia-repl
-pkg> add https://github.com/nsiccha/ReactiveKernelMethods.jl https://github.com/nsiccha/PreWarmupHMC.jl
+```sh
+git clone https://github.com/nsiccha/PreWarmupHMC.jl
+cd PreWarmupHMC.jl
+julia --project=bench/env -e 'using Pkg; Pkg.instantiate()'
+julia --project=bench/env
 ```
 
-The lanes of `lanes` are plain Julia and need only ReactiveKernelsPPL. Everything else, the warm-up, the first stage
-and the daily update, is in the package extension, which loads once ReactiveKernels and ReactiveKernelMethods are
-loaded beside PreWarmupHMC.
+In your own environment, use ReactiveKernels 0.2.438 or later in the 0.2 series and ReactiveKernelsPPL
+0.2.150 or later in the 0.2 series. The warm-up, first stage and daily update also need ReactiveKernelMethods
+0.1.99 or later in the 0.1 series. Load the extension with
+`using PreWarmupHMC, ReactiveKernels, ReactiveKernelMethods`. `lanes` runs in plain Julia without that extension.
+The [manifest](bench/env/Manifest.toml) gives the Git URLs and package subdirectories. Keep ReactiveKernels,
+ReactiveKernelsDistributionKernels, ReactiveKernelsJAX and, for C++ or WebAssembly, ReactiveKernelsCpp on the
+same commit of [ReactiveKernels.jl](https://github.com/nsiccha/ReactiveKernels.jl).
 
 The first use of each warm-up entry includes compilation. If you run many fits with the same package versions,
 you can build the shared part once in the extension's package image. Add the following setting to
@@ -324,8 +331,9 @@ needs more than all the memory that looks available. The sampler reports the cho
 
 Targets with more than 64 coordinates outside cells now default to a compact chart. It uses projected slopes
 and a diagonal plus eight learned directions for the shared Gaussian. The fit still uses every coordinate.
-Regenerate emitted entries and refit older wide controls from saved draws. From 0.1.60, checkpoints use schema 3 and
-verify the centre terms, assignments and dependency levels. Resume older checkpoints using the release that wrote them.
+Regenerate emitted entries and refit older wide controls from saved draws. Since 0.1.84 the sampler writes schema 4
+checkpoints and also reads schema 3. It verifies the centre terms, assignments and dependency levels.
+Resume earlier schemas using the release that wrote them.
 An unfinished run also needs the NUTS tree layout it was saved with. ReactiveKernelMethods 0.1.91 and 0.1.99 changed that
 layout, so finish a run saved before either of them with the versions of both packages that saved it. A run that 0.1.84 or
 earlier saved under ReactiveKernelMethods 0.1.99 must also be finished with those two: 0.1.98 misreads it without an error.
@@ -336,7 +344,7 @@ With [WarmupHMC](https://github.com/nsiccha/WarmupHMC.jl) 0.3.45 or later loaded
 package's route, the first stage and then the warm-up above, and returns what it returns for its own adaptation:
 
 ```julia
-using WarmupHMC, Random
+using WarmupHMC, Treebars, Random
 
 rngs = [Xoshiro(i) for i in 1:16]      # one per chain; the same RNGs give the same draws
 (; results, completion) = WarmupHMC.completion_warmup_mcmc(rngs, target; adaptation = :chart, init = x0)
@@ -360,7 +368,18 @@ are refused by name.
 
 The sampler checks the smallest bulk and tail effective sample sizes (ESS) across coordinates. Even when both
 reach `settings.ess`, the largest R-hat must fall below `settings.rhat` for the counted chains and then for all
-chains with at least eight kept draws. A lagging chain can delay completion. Lowering `ess` alone may save no draws.
+admitted chains with at least eight kept draws. A lagging chain can delay completion. Lowering `ess` alone
+may save no draws.
+
+ReactiveKernelMethods 0.1.96 introduced split-chain ESS with all available lags. PreWarmupHMC 0.1.86 requires
+this rule. Older versions could also use it, depending on the resolved dependencies.
+
+Bulk ESS uses rank-normalized draws.
+Tail ESS takes the smaller of the two ESS estimates for indicators of draws at or below the 5th and 95th percentiles.
+Ranks and percentiles use all draws in the check. Splitting drops the middle draw of an odd-length chain.
+Each half needs five draws, so with eight or nine stored draws per counted chain R-hat can be finite while
+both ESS values are NaN. A check on those draws cannot end the run. The same draws may now pass at a different
+check than under the previous ESS rule.
 
 A chain can also settle in a minor mode, where it keeps as many draws as the others and never agrees with them. Since
 0.1.84 each check scores the counted chains and leaves out one whose region holds a negligible share of the posterior
@@ -611,12 +630,31 @@ receives only phases and draw checks. A logger that drops events within a minute
 
 ## Emitted code
 
-The entries are ReactiveKernelMethods methods, so their sources come from ReactiveKernelMethods: with the model's
-closed bindings (`PreWarmupHMC.online_closed_bindings`) every entry emits to portable C++, which ReactiveKernels also
-compiles to WebAssembly. The cold start, the carried start and the step also emit to JAX. On a toy hierarchical model
-the step emitted by version 0.1.13 (11 December 2026) matched the native one call by call within about 1e-9 relative, on
-a CPU and on a GPU. No script in this repository repeats that comparison, and later versions have not been compared. The
-docstring of `PreWarmupHMC.online_entries` lists each entry's call.
+Add ReactiveKernelsCpp to your project and load it before requesting C++ or WebAssembly sources.
+To export the example's `HalfCauchy` prior or a scalar `HalfNormal` prior, use
+ReactiveKernelsDistributionKernels 0.1.58 or later in the 0.1 series. For the closed `model`
+built above, `prepare = false` skips preparation for native calls.
+
+```julia
+using PreWarmupHMC, ReactiveKernels, ReactiveKernelMethods, ReactiveKernelsCpp
+import Eigen_jll
+
+model = PreWarmupHMC.online_rkppl_model(built, plan; cells)
+E = PreWarmupHMC.online_entries(model; chains = 16, prepare = false)
+cpp = ReactiveKernelMethods.cpp_source(E.step; bindings = E.bindings)
+bundle = PreWarmupHMC.online_wasm_sources(mktempdir(), E)
+eigen_headers = joinpath(Eigen_jll.artifact_dir, "include", "eigen3")
+```
+
+`online_wasm_sources` writes sources for the browser entries and their bindings. Build and deploy them together.
+Entries that fit charts use Eigen for matrix operations. Compile their C++ with Eigen's headers on the include
+path (for example, pass `-isystem` followed by the value of `eigen_headers`).
+These entries have no plain C export. The cold start, carried start and step also emit to JAX. For the step,
+pass the fixed inputs as data with `ReactiveKernelMethods.jax_source(E.step; data = keys(E.inputs))`.
+
+In the 0.1.82 comparison on a toy model, a complete C++ step run agreed with Julia within 6e-12 and
+1,277 WebAssembly outputs agreed within 4e-11. JAX finished in the same 40 calls as Julia, with seven
+calls checked value by value within 4e-12. These measurements describe that release.
 
 The ESS and R-hat that end a run, and the Pareto smoothing of the daily update, are ReactiveKernelMethods'
 (`worst_ess_rhat`, `psis_log_weights`).
@@ -628,12 +666,14 @@ julia --project=bench/env test/runtests.jl
 julia -t 8 --project=bench/env test/runtests.jl     # also checks 1 against 8 threads
 ```
 
-The tests take one lane's step both with the ReactiveKernelMethods method and in plain Julia and compare them bit for
-bit, compile the emitted C++ entries and compare them with the native ones, and check the warm-up, the first stage
-and the daily update on hand-written models with exact gradients.
+The tests compare one L-BFGS lane step bit for bit with its plain Julia implementation. They check the
+resumable warm-up against recorded streams and exercise the first stage and daily update on models with
+exact gradients. With a C++17 compiler they also compare compiled starts, frame transformations and parts
+of the warm-up with Julia. The complete compiled step comparison runs separately.
 
 ## Licence
 
 MIT ([LICENSE](LICENSE)). Some routines follow other projects' code step by step: LineSearches.jl, SciPy, BlackJAX,
-NumPy and batched-nuts. The tests hold recorded output of arviz-stats and NumPyro.
+NumPy and batched-nuts. The tests use recorded values from MCMCDiagnosticTools.jl for ESS, NumPyro for
+split R-hat and arviz-stats for Pareto smoothing.
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists what, where, and under which licence.

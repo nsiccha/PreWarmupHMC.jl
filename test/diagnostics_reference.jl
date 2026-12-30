@@ -1,10 +1,10 @@
-# Reference values for ReactiveKernelMethods' ESS and R-hat: numpyro 0.22.0's `effective_sample_size` and
-# `split_gelman_rubin` (with numpy 2.5.5 and scipy 1.18.1), recorded on 22 December 2026 in 64-bit arithmetic, on the draws
-# `reference_draws` makes. For one coordinate `v` of `m` chains of `n` draws:
+# On the same draws as the original nine cases, bulk and tail are the outputs of MCMCDiagnosticTools 0.3.20
+# recorded in ReactiveKernelMethods 0.1.99 (test/diagnostics_reference_values.jl, bulk_all and tail_all).
+# For x = reshape(v, n, m, 1), ess(x; kind = :bulk, maxlag = n) and ess(x; kind = :tail, maxlag = n)
+# split each chain in two. With fewer than five draws per half neither ESS is defined.
+# R-hat retains the NumPyro 0.22.0 split_gelman_rubin values recorded on 22 December 2026 in Float64.
 #
 #   scores(v) = the standard normal quantiles of (r - 3/8) / (m n + 1/4), `r` the average ranks of all of `v`
-#   bulk      = effective_sample_size(scores(v))
-#   tail      = the smaller effective_sample_size of the indicators `v <= q05` and `v >= q95` (numpy's `quantile`)
 #   rhat      = the larger split_gelman_rubin of scores(v) and of scores(|v - median(v)|); NaN if either is
 #
 # The draws are synthetic and are made here, so that the same numbers can be made in any language: whole numbers from
@@ -49,60 +49,60 @@ function reference_draws(kind::Symbol, m, n, seed)
 end
 
 # Nine cases, each probing one part: `chains` chains of `draws` draws, and per coordinate what `reference_draws` takes
-# and numpyro's values. The second autocorrelated coordinate needs lags beyond 64, where the ESS changes to an FFT.
+# and the recorded values. The second autocorrelated coordinate needs lags beyond 64, where the ESS changes to an FFT.
 const DIAGNOSTICS_REFERENCE = [
     (name = "independent", chains = 4, draws = 100, coordinates = [
-     (kind = :normal, seed = 101, bulk = 399.2868056085111, tail = 335.08985896555794,
+     (kind = :normal, seed = 101, bulk = 407.01897617795726, tail = 341.6129958567503,
       rhat = 1.0010078053753213),
-     (kind = :normal, seed = 102, bulk = 405.4585106422835, tail = 368.0886645715735,
+     (kind = :normal, seed = 102, bulk = 410.243370429158, tail = 374.0192224379442,
       rhat = 0.9972752101648824),
-     (kind = :normal, seed = 103, bulk = 283.5822788548051, tail = 347.95460391516855,
+     (kind = :normal, seed = 103, bulk = 282.58507344568, tail = 356.5082236515974,
       rhat = 1.0113796005659412),
     ]),
     (name = "autocorrelated", chains = 4, draws = 257, coordinates = [
-     (kind = :short_memory, seed = 201, bulk = 263.08157881036624, tail = 614.8968575435122,
+     (kind = :short_memory, seed = 201, bulk = 263.05684098203403, tail = 621.7740889346397,
       rhat = 1.008057314070023),
-     (kind = :long_memory, seed = 202, bulk = 18.084590262966262, tail = 36.39343092600998,
+     (kind = :long_memory, seed = 202, bulk = 14.105600606448993, tail = 35.44562970518291,
       rhat = 1.2025631594361263),
     ]),
     (name = "disagreeing", chains = 4, draws = 60, coordinates = [
-     (kind = :shifted, seed = 301, bulk = 5.628993976140222, tail = 119.37313110206449,
+     (kind = :shifted, seed = 301, bulk = 14.064648695427096, tail = 141.24748692924382,
       rhat = 1.2547519360255788),
-     (kind = :shifted, seed = 302, bulk = 5.285988735463461, tail = 26.646171741930054,
+     (kind = :shifted, seed = 302, bulk = 12.8430509904868, tail = 50.356942115094014,
       rhat = 1.2665917201466894),
     ]),
     (name = "ties", chains = 4, draws = 80, coordinates = [
-     (kind = :tied, seed = 401, bulk = 328.43545798350084, tail = 257.89145457020516,
+     (kind = :tied, seed = 401, bulk = 340.023499694054, tail = 261.70902846967556,
       rhat = 1.0002175133718023),
-     (kind = :tied, seed = 402, bulk = 242.4106783707959, tail = 228.7165500708512,
+     (kind = :tied, seed = 402, bulk = 254.1680908490164, tail = 250.34382450657483,
       rhat = 1.0053551333920823),
     ]),
     (name = "one chain", chains = 1, draws = 50, coordinates = [
-     (kind = :drifting, seed = 501, bulk = 17.364186030510144, tail = 31.665468918433337,
+     (kind = :drifting, seed = 501, bulk = 4.9110472361943005, tail = 31.57097154403099,
       rhat = 1.2041751182919265),
-     (kind = :normal, seed = 502, bulk = 53.54467155804994, tail = 57.485322896281815,
+     (kind = :normal, seed = 502, bulk = 57.44993419997429, tail = 62.536699941280084,
       rhat = 0.9955491620705269),
     ]),
     (name = "shortest", chains = 3, draws = 8, coordinates = [
-     (kind = :normal, seed = 601, bulk = 17.864137707451313, tail = 42.35294117647061,
+     (kind = :normal, seed = 601, bulk = NaN, tail = NaN,
       rhat = 1.1172067906500054),
-     (kind = :normal, seed = 602, bulk = 24.763712069784194, tail = 34.2857142857143,
+     (kind = :normal, seed = 602, bulk = NaN, tail = NaN,
       rhat = 0.9792182192071965),
     ]),
     (name = "odd", chains = 5, draws = 9, coordinates = [
-     (kind = :normal, seed = 701, bulk = 46.02278236520274, tail = 64.3457943925233,
+     (kind = :normal, seed = 701, bulk = NaN, tail = NaN,
       rhat = 1.0138543590263827),
     ]),
     (name = "constant", chains = 4, draws = 40, coordinates = [
      (kind = :constant, seed = 801, bulk = NaN, tail = NaN,
       rhat = NaN),
-     (kind = :normal, seed = 802, bulk = 143.8679301955439, tail = 135.41551423343694,
+     (kind = :normal, seed = 802, bulk = 147.89112527560383, tail = 145.74913297905712,
       rhat = 1.022093351179716),
     ]),
     (name = "heavy tails", chains = 4, draws = 200, coordinates = [
-     (kind = :heavy, seed = 901, bulk = 561.1281417102002, tail = 670.9031752634469,
+     (kind = :heavy, seed = 901, bulk = 559.9264359848602, tail = 685.9186280035408,
       rhat = 1.0051036946866754),
-     (kind = :heavy, seed = 902, bulk = 712.9555806098718, tail = 591.6750926971933,
+     (kind = :heavy, seed = 902, bulk = 710.6522890630448, tail = 603.6862990408545,
       rhat = 1.0008451628765187),
     ]),
 ]

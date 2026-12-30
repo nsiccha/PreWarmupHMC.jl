@@ -267,7 +267,10 @@ end
         LP = online_with_entry(LP, c, at[1])
         GX = online_with_column(GX, c, at[2])
     end
-    control = online_zeros(length(default_control))
+    # Use today's length for allocation and validation. In ReactiveKernelMethods 0.1.99, comparing both
+    # lengths inline here fixes the entry to the example sizes because carried_control is a local copy.
+    control_length = length(default_control)
+    control = online_zeros(control_length)
     R = online_copy(X)
     F = online_copy(LP)
     G = online_copy(GX)
@@ -280,7 +283,7 @@ end
     in_chart = online_bools(C, true)
     # `sits` also says whether the control holds a chart at all (non-zero flag, finite numbers, the family's checks).
     # As at a refit, the chains in the bulk must all sit in the chart; any other that does not starts outside it.
-    if length(carried_control) == length(default_control)
+    if length(carried_control) == control_length
         cfc = online_frame_control(carried_control, effects, shared, form, data)
         inside = online_start_bulk(LP, bulk_band)
         sitting = online_bools(C, false)
@@ -1281,7 +1284,8 @@ end)
 # The look at the kept draws: once the median chain has `look_every`
 # more kept draws than at the last look, or when the host asks to stop (`forced`), the chains that count
 # (`online_counted`) are cut to the shortest of them, and if at least 8 draws a chain are there and every stored
-# value is finite, the smallest bulk and tail ESS and the largest R-hat are taken over every coordinate.
+# value is finite, the largest R-hat and the smallest bulk and tail ESS are taken over every coordinate.
+# With fewer than ten stored draws per counted chain both ESS are NaN, so neither end rule can pass.
 # Before that a counted chain in a region of negligible posterior mass is left out (`online_low_mass`): it keeps as many
 # draws as the others and would never agree with them. The verdict is taken afresh at every look. A chain that does
 # not count is not judged, so a lagging chain still holds the end.

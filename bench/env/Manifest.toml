@@ -2,7 +2,7 @@
 
 julia_version = "1.10.12"
 manifest_format = "2.0"
-project_hash = "a31289672c0c011a1db3a49a39882477feeabfe6"
+project_hash = "86139a6b63c346626c6f4eef8a71afd83c174167"
 
 [[deps.ADTypes]]
 deps = ["PrecompileTools"]
@@ -670,6 +670,16 @@ version = "1.13.4"
     ArrowTypes = "31f734f8-188a-4ce0-8406-c8a06bd891cd"
     Serialization = "9e88b42a-f829-5b0c-bbe9-9e923198166b"
 
+[[deps.KrylovKit]]
+deps = ["LinearAlgebra", "PackageExtensionCompat", "Printf", "Random", "VectorInterface"]
+git-tree-sha1 = "a3babd26e875e83b461e1c0f945bff52701e8181"
+uuid = "0b1a1467-8014-51b9-945f-bf0ae24f4b77"
+version = "0.10.4"
+weakdeps = ["ChainRulesCore"]
+
+    [deps.KrylovKit.extensions]
+    KrylovKitChainRulesCoreExt = "ChainRulesCore"
+
 [[deps.LLVM]]
 deps = ["CEnum", "LLVMExtra_jll", "Libdl", "PrecompileTools", "Preferences", "Printf", "ScopedValues", "Unicode"]
 git-tree-sha1 = "4fea21d320d15676c4c2a459c7d62bcaccdf1c13"
@@ -1007,6 +1017,12 @@ git-tree-sha1 = "554bfcb2e56a9928b793a3c99f1d16e324c79ee0"
 uuid = "ce719bf2-d5d0-4fb9-925d-10a81b42ad04"
 version = "0.9.10"
 
+[[deps.PackageExtensionCompat]]
+git-tree-sha1 = "fb28e33b8a95c4cee25ce296c817d89cc2e53518"
+uuid = "65ce6f38-6b18-4e1d-a461-8949797d7930"
+version = "1.0.2"
+weakdeps = ["Requires", "TOML"]
+
 [[deps.Parsers]]
 deps = ["Dates", "PrecompileTools"]
 git-tree-sha1 = "e5ae52d1f4f19a9591d615cb0f1ef8d415b40933"
@@ -1053,7 +1069,7 @@ version = "0.2.4"
 deps = ["ADTypes", "DifferentiationInterface", "Enzyme", "LineSearches", "LinearAlgebra", "PrecompileTools", "Preferences", "ReactiveKernels", "ReactiveKernelsPPL", "Serialization", "Statistics"]
 path = "../.."
 uuid = "43c545f7-d0b4-41fe-bd80-6887ff200c43"
-version = "0.1.85"
+version = "0.1.86"
 weakdeps = ["ReactiveKernelMethods", "Treebars", "WarmupHMC"]
 
     [deps.PreWarmupHMC.extensions]
@@ -1154,28 +1170,35 @@ uuid = "e6cf234a-135c-5ec9-84dd-332b85af5143"
 version = "1.6.0"
 
 [[deps.ReactiveKernelMethods]]
-deps = ["ADTypes", "LinearAlgebra", "LogDensityProblems", "LogExpFunctions", "MutatingFunctions", "PrecompileTools", "Preferences", "Random", "ReactiveKernels", "RuntimeGeneratedFunctions", "SpecialFunctions", "Treebars"]
-git-tree-sha1 = "897cdf39e2c68dcfe125ce5a8d0c704290a3984b"
-repo-rev = "6a6c09b1b43b407b2f9a09f04db76aac57f315b0"
+deps = ["DifferentiationInterface", "JSON", "LinearAlgebra", "LogExpFunctions", "MutatingFunctions", "PrecompileTools", "Preferences", "Random", "ReactiveKernels", "ReactiveKernelsJAX", "RuntimeGeneratedFunctions", "SpecialFunctions", "TOML", "Treebars"]
+git-tree-sha1 = "67ed9ec9d3796c499ec72d17d19f0b291de668eb"
+repo-rev = "3db2b2777b3803637f94d1ce329d701a1733922b"
 repo-url = "https://github.com/nsiccha/ReactiveKernelMethods.jl.git"
 uuid = "5337a054-8c84-4baa-b1c0-323172177eff"
-version = "0.1.93"
+version = "0.1.99"
 
     [deps.ReactiveKernelMethods.extensions]
+    ReactiveKernelMethodsBRMExportExt = ["BayesianRegressionModels", "ReactiveKernelsPPL", "WarmupHMC", "Enzyme", "LogDensityProblems"]
     ReactiveKernelMethodsBRMExt = "BayesianRegressionModels"
     ReactiveKernelMethodsBRMPythonCallExt = ["BayesianRegressionModels", "PythonCall"]
 
     [deps.ReactiveKernelMethods.weakdeps]
     BayesianRegressionModels = "cdd3e328-398d-47a6-a87b-6047aaf4b4bc"
+    Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
+    LogDensityProblems = "6fdf6af0-433a-55f7-b3ed-c6c6e0b8df7c"
     PythonCall = "6099a3de-0909-46bc-b1f4-468b9a2dfc0d"
+    ReactiveKernelsCpp = "7aed6336-22ab-4d7f-8166-6ae0ccaa516a"
+    ReactiveKernelsPPL = "e266ea2a-6817-46cd-8bec-6238f0035f44"
+    WarmupHMC = "60658175-6863-4866-a322-ab51a11c0cfe"
 
 [[deps.ReactiveKernels]]
-deps = ["DiffRules", "DifferentiationInterface", "EnzymeCore", "InteractiveUtils", "InverseFunctions", "LinearAlgebra", "LogExpFunctions", "OutputSignatures", "PrecompileTools", "Preferences", "Profile", "Random", "Random123", "RuntimeGeneratedFunctions", "SHA", "SLEEFPirates", "Treebars"]
-git-tree-sha1 = "65a922e421edd98db7278a0e2c45133fbde576a6"
-repo-rev = "7b0025a878a052b062036ea097c3e919011ae9b7"
+deps = ["DiffRules", "DifferentiationInterface", "EnzymeCore", "InteractiveUtils", "InverseFunctions", "KrylovKit", "LinearAlgebra", "LogExpFunctions", "OutputSignatures", "PrecompileTools", "Preferences", "Profile", "Random", "Random123", "RuntimeGeneratedFunctions", "SHA", "SLEEFPirates", "Treebars"]
+git-tree-sha1 = "f1090f941705e82f3a09717f6787c34f6179468a"
+repo-rev = "aac2718b4bfdbc8c55dc5e6b5ea47536d68d727f"
+repo-subdir = "packages/ReactiveKernels"
 repo-url = "https://github.com/nsiccha/ReactiveKernels.jl.git"
 uuid = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
-version = "0.2.277"
+version = "0.2.458"
 
     [deps.ReactiveKernels.extensions]
     ReactiveKernelsAbstractFFTsExt = "AbstractFFTs"
@@ -1207,30 +1230,81 @@ version = "0.2.277"
     SpecialFunctions = "276daf66-3868-5448-9aa4-cd146d93841b"
     Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
 
+[[deps.ReactiveKernelsCpp]]
+deps = ["LinearAlgebra", "LogExpFunctions", "ReactiveKernels", "SHA"]
+git-tree-sha1 = "b70431f3e2e46a66a423024296d30cbd343971ef"
+repo-rev = "aac2718b4bfdbc8c55dc5e6b5ea47536d68d727f"
+repo-subdir = "packages/ReactiveKernelsCpp"
+repo-url = "https://github.com/nsiccha/ReactiveKernels.jl.git"
+uuid = "7aed6336-22ab-4d7f-8166-6ae0ccaa516a"
+version = "0.1.25"
+
+    [deps.ReactiveKernelsCpp.extensions]
+    ReactiveKernelsCppAbstractFFTsExt = "AbstractFFTs"
+    ReactiveKernelsCppFourierToolsExt = ["FourierTools", "AbstractFFTs"]
+    ReactiveKernelsCppSpecialFunctionsExt = "SpecialFunctions"
+    ReactiveKernelsCppStatisticsExt = "Statistics"
+
+    [deps.ReactiveKernelsCpp.weakdeps]
+    AbstractFFTs = "621f4979-c628-5d54-868e-fcf4e3e8185c"
+    FourierTools = "b18b359b-aebc-45ac-a139-9c0ccbb2871e"
+    SpecialFunctions = "276daf66-3868-5448-9aa4-cd146d93841b"
+    Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
+
 [[deps.ReactiveKernelsDistributionKernels]]
 deps = ["LinearAlgebra", "LogExpFunctions", "ReactiveKernels", "SpecialFunctions"]
-git-tree-sha1 = "45c53080f822b1e95b90e9ffb18cf5b06464c9d5"
-repo-rev = "7b0025a878a052b062036ea097c3e919011ae9b7"
+git-tree-sha1 = "ae87f692cc1820b6bb815e1578ff51e184126285"
+repo-rev = "aac2718b4bfdbc8c55dc5e6b5ea47536d68d727f"
 repo-subdir = "packages/ReactiveKernelsDistributionKernels"
 repo-url = "https://github.com/nsiccha/ReactiveKernels.jl.git"
 uuid = "4b169cd9-fc12-43fd-ba39-43e54ed8db7a"
-version = "0.1.45"
+version = "0.1.58"
+
+    [deps.ReactiveKernelsDistributionKernels.extensions]
+    ReactiveKernelsDistributionKernelsFlatPPLExt = "ReactiveKernelsFlatPPL"
+
+    [deps.ReactiveKernelsDistributionKernels.weakdeps]
+    ReactiveKernelsFlatPPL = "1f8f89e9-96c1-4952-82ad-0a68024c30c4"
+
+[[deps.ReactiveKernelsJAX]]
+deps = ["LinearAlgebra", "LogExpFunctions", "ReactiveKernels", "SHA"]
+git-tree-sha1 = "fb079e874bed72febece03417d618db3836be297"
+repo-rev = "aac2718b4bfdbc8c55dc5e6b5ea47536d68d727f"
+repo-subdir = "packages/ReactiveKernelsJAX"
+repo-url = "https://github.com/nsiccha/ReactiveKernels.jl.git"
+uuid = "fa048812-0f9d-4efb-96ab-a06c7e29b4a8"
+version = "0.1.28"
+
+    [deps.ReactiveKernelsJAX.extensions]
+    ReactiveKernelsJAXAbstractFFTsExt = "AbstractFFTs"
+    ReactiveKernelsJAXFourierToolsExt = ["FourierTools", "AbstractFFTs"]
+    ReactiveKernelsJAXSpecialFunctionsExt = "SpecialFunctions"
+    ReactiveKernelsJAXStatisticsExt = "Statistics"
+
+    [deps.ReactiveKernelsJAX.weakdeps]
+    AbstractFFTs = "621f4979-c628-5d54-868e-fcf4e3e8185c"
+    FourierTools = "b18b359b-aebc-45ac-a139-9c0ccbb2871e"
+    SpecialFunctions = "276daf66-3868-5448-9aa4-cd146d93841b"
+    Statistics = "10745b16-79ce-11e8-11f9-7d13ad32a3b2"
 
 [[deps.ReactiveKernelsPPL]]
 deps = ["Compat", "DataAPI", "LinearAlgebra", "LogExpFunctions", "MutatingFunctions", "PrecompileTools", "Preferences", "ReactiveKernels", "ReactiveKernelsDistributionKernels", "SHA", "Serialization", "SparseArrays", "SpecialFunctions", "Statistics", "Treebars"]
-git-tree-sha1 = "c5563df1b704b6da9a30bd93a5190a896db69f82"
-repo-rev = "de5f3d43275ab105265bc76cc5bedd8380c02721"
+git-tree-sha1 = "0601ebfb1841bb14de4e466ebfb0fa7490f3bbe1"
+repo-rev = "045fe7f70605b9e49e50347b4fd24542ee71916b"
 repo-url = "https://github.com/nsiccha/ReactiveKernelsPPL.jl.git"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
-version = "0.2.142"
+version = "0.2.183"
 
     [deps.ReactiveKernelsPPL.extensions]
     ReactiveKernelsPPLCategoricalArraysExt = "CategoricalArrays"
+    ReactiveKernelsPPLCppExt = "ReactiveKernelsCpp"
     ReactiveKernelsPPLDistributionsExt = "Distributions"
     ReactiveKernelsPPLEnzymeExt = "Enzyme"
     ReactiveKernelsPPLEnzymePreparationExt = ["DifferentiationInterface", "Enzyme", "EnzymeCore", "ReactiveKernels", "MutatingFunctions"]
     ReactiveKernelsPPLFilterExt = ["Distributions", "Random", "SequentialMonteCarlo"]
+    ReactiveKernelsPPLFlatPPLExt = "ReactiveKernelsFlatPPL"
     ReactiveKernelsPPLGibbsExt = ["WarmupHMC", "LogDensityProblems", "Random"]
+    ReactiveKernelsPPLJAXExt = "ReactiveKernelsJAX"
     ReactiveKernelsPPLJSONExt = "JSON"
     ReactiveKernelsPPLLogDensityProblemsExt = "LogDensityProblems"
     ReactiveKernelsPPLOptimExt = "Optim"
@@ -1249,6 +1323,9 @@ version = "0.2.142"
     LogDensityProblems = "6fdf6af0-433a-55f7-b3ed-c6c6e0b8df7c"
     Optim = "429524aa-4258-5aef-a3af-852621145aeb"
     Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+    ReactiveKernelsCpp = "7aed6336-22ab-4d7f-8166-6ae0ccaa516a"
+    ReactiveKernelsFlatPPL = "1f8f89e9-96c1-4952-82ad-0a68024c30c4"
+    ReactiveKernelsJAX = "fa048812-0f9d-4efb-96ab-a06c7e29b4a8"
     SequentialMonteCarlo = "8c675823-c5d5-50f8-acb2-29aff48dfc1d"
     WarmupHMC = "60658175-6863-4866-a322-ab51a11c0cfe"
     WrenCore = "008b59e7-bbda-4991-901b-b08f5cfc584d"
@@ -1809,6 +1886,24 @@ uuid = "cf7118a7-6976-5b1a-9a39-7adc72f591a4"
 
 [[deps.Unicode]]
 uuid = "4ec0a83e-493e-50e2-b9ac-8f72acf5a8f5"
+
+[[deps.VectorInterface]]
+deps = ["LinearAlgebra"]
+git-tree-sha1 = "616c7ddfed0c9e991602f247cb754b3d632dbc14"
+uuid = "409d34a3-91d5-4945-b6ec-7529ddf182d8"
+version = "0.6.1"
+
+    [deps.VectorInterface.extensions]
+    VectorInterfaceChainRulesCoreExt = "ChainRulesCore"
+    VectorInterfaceEnzymeExt = "Enzyme"
+    VectorInterfaceMooncakeExt = "Mooncake"
+    VectorInterfaceStaticArraysExt = "StaticArrays"
+
+    [deps.VectorInterface.weakdeps]
+    ChainRulesCore = "d360d2e6-b24c-11e9-a2a3-2a2ae2dbcce4"
+    Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
+    Mooncake = "da2b9cff-9c12-43a0-ae48-6db2b0edb7d6"
+    StaticArrays = "90137ffa-7385-5640-81b9-e52037218182"
 
 [[deps.VectorizationBase]]
 deps = ["ArrayInterface", "CPUSummary", "HostCPUFeatures", "IfElse", "LayoutPointers", "Libdl", "LinearAlgebra", "SIMDTypes", "Static", "StaticArrayInterface"]

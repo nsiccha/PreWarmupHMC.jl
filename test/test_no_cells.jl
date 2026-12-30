@@ -2,6 +2,7 @@
 # regression. `online_rkppl_model` and `Target` take `cells = (;)`, the chart is the shared values' Gaussian alone,
 # and the entries run to their end and emit as with effects. Every emitted entry, compiled and called beside the
 # native one through every phase, is compared in bench/online_entries_check.jl (`entries_cpp(; J = 0)`).
+using ReactiveKernelsCpp
 using Random, Statistics
 using ReactiveKernelMethods
 

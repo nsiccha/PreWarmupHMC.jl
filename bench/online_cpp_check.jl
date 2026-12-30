@@ -13,6 +13,7 @@
 # Every C++ call goes through ReactiveKernels' record ABI: the inputs and outputs are C records (a pointer with a length,
 # or rows and columns, an integer, a float or a bool), laid out by C's rules from the header the emission writes. The
 # C++ is built without floating-point contraction.
+using ReactiveKernelsCpp
 using Libdl, LinearAlgebra, Random
 using PreWarmupHMC, ReactiveKernels, ReactiveKernelMethods
 using PreWarmupHMC: online_chart_steps

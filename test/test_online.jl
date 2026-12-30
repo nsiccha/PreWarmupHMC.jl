@@ -1,6 +1,9 @@
 # The warm-up that learns its chart: the frame density of the per-effect chart (src/online/chart.jl) and its gradient,
 # the refit, the end of learning and the step size as methods (ext/online_methods.jl), and whole runs of the resumable
 # entries on a toy.
+if Base.find_package("ReactiveKernelMethods") !== nothing
+    using ReactiveKernelsCpp
+end
 using Random
 using Statistics: cov, quantile
 
@@ -637,8 +640,8 @@ end
         end
     end
 
-    # The pieces are meant to reach C (through ReactiveKernels' portable C++): a slice or a call it cannot translate,
-    # added to a method, would stop that. bench/online_cpp_check.jl emits the methods, compiles them and calls them
+    # A new operation in a method must also reach portable C++.
+    # bench/online_cpp_check.jl emits the methods, compiles them and calls them
     # beside the same closed method run natively (the frame beside the plain Julia too), on a small model written as graphs.
     @testset "the pieces emitted as portable C++" begin
         compiler = something(Sys.which("clang++-21"), Sys.which("c++"), Some(nothing))
@@ -651,6 +654,21 @@ end
             for (name, r) in checked
                 @test all(<(1e-13), values(r.worst))
                 @test all(<(1e-13), values(r.beside_plain))
+            end
+        end
+    end
+
+    @testset "a closed start with a HalfCauchy scale emits to C++" begin
+        if Base.find_package("ReactiveKernelMethods") === nothing
+            @test_skip "ReactiveKernelMethods is not in this environment"
+        else
+            @eval using ReactiveKernelMethods
+            Base.invokelatest() do
+                plan, built = toy_model()
+                cells = (; x = (; location = :m, log_scale = :x_ls, target = 1.0))
+                model = P_ONLINE.online_rkppl_model(built, plan; cells)
+                E = P_ONLINE.online_entries(model; chains = 4, prepare = false)
+                @test !isempty(string(ReactiveKernelMethods.cpp_source(E.start; bindings = (; E.bindings.vg_model))))
             end
         end
     end
@@ -1714,6 +1732,8 @@ end
                 @test ca5 == ca7
 
                 # ONE compiled C++ binary serving 3 datasets across J=5 (A & B) and J=7 (C), cold and carried
+                # A failed @test continues execution. Never pass J=7 buffers to a size-specific J=5 binary.
+                st5 == st7 && ca5 == ca7 || error("start or carried start generated size-specific C++")
                 with_compiled(st5) do f_st
                     with_compiled(ca5) do f_ca
                         st_s, ca_s = abi_structs(st5), abi_structs(ca5)
@@ -1747,11 +1767,15 @@ end
                                 @test rel(got_c[:F][c_idx], fv) < 1e-11
                                 @test rel(got_c[:G][:, c_idx], gv) < 1e-10
                             end
-                            got_fb = abi_call(f_ca, ca_s, merge(E5.carried_inputs, ds_in.carried, saved,
-                                                                (; X0 = x0, control = zeros(length(ctrl_ok)), log_step = ls_in)), sz)
-                            # the fallback is the cold start, whose metric is fitted from the starts (the learned metric line)
-                            @test rel(got_fb[:inverse_mass], got[:inverse_mass]) < 1e-12 && got_fb[:metric_applied] == 0
-                            @test got_fb[:phase] == 0 && !got_fb[:learned] && rel(got_fb[:LP], got[:LP]) < 1e-13
+                            # A zero flag or a chart of the other size must fall back to today's cold start.
+                            other = some_chart(Xoshiro(19), J_ == 5 ? 7 : 5, p_)
+                            for control in (zeros(length(ctrl_ok)), [1.0; P_ONLINE.chart_vector(other)])
+                                got_fb = abi_call(f_ca, ca_s, merge(E5.carried_inputs, ds_in.carried, saved,
+                                                                   (; X0 = x0, control, log_step = ls_in)), sz)
+                                @test got_fb[:control] == got[:control] && got_fb[:next_control] == got[:next_control]
+                                @test rel(got_fb[:inverse_mass], got[:inverse_mass]) < 1e-12 && got_fb[:metric_applied] == 0
+                                @test got_fb[:phase] == 0 && !got_fb[:learned] && rel(got_fb[:LP], got[:LP]) < 1e-13
+                            end
                         end
                         @test rel(fs["5a"], fs["5b"]) > 0.1
                     end
@@ -1761,7 +1785,9 @@ end
                 # density that is linear with the draw's gradient; a chart that does not sit leaves `holds` false, `R` and `G` NaN.
                 frame_bindings(E) = (; frame_rows = E.bindings.frame_rows, sits = E.bindings.sits)
                 fr5 = string(ReactiveKernelMethods.cpp_source(E5.frame; bindings = frame_bindings(E5)))
-                @test fr5 == string(ReactiveKernelMethods.cpp_source(E7.frame; bindings = frame_bindings(E7)))
+                fr7 = string(ReactiveKernelMethods.cpp_source(E7.frame; bindings = frame_bindings(E7)))
+                @test fr5 == fr7
+                fr5 == fr7 || error("frame generated size-specific C++")
                 with_compiled(fr5) do f_fr
                     fr_s = abi_structs(fr5)
                     for (y_, s_, c_) in ((y5a, s5a, c5a), (y7, s7, c7))
@@ -2083,8 +2109,12 @@ end
                 # one emitted module gives each binding its own inputs, bitwise as natively
                 in_src(E) = ReactiveKernels.cpp_entry(ReactiveKernelMethods.resolved_kernel(E.entry_inputs;
                     bindings = E.entry_inputs_bindings); want = :result, name = :online_inputs).source
-                @test in_src(Er5) == in_src(Er7)
-                in_cpp = string(ReactiveKernelMethods.cpp_source(Er5.entry_inputs; bindings = Er5.entry_inputs_bindings))
+                entry5, entry7 = in_src(Er5), in_src(Er7)
+                @test entry5 == entry7
+                inputs_cpp(E) = string(ReactiveKernelMethods.cpp_source(E.entry_inputs; bindings = E.entry_inputs_bindings))
+                in_cpp, in_cpp7 = inputs_cpp(Er5), inputs_cpp(Er7)
+                @test in_cpp == in_cpp7
+                entry5 == entry7 && in_cpp == in_cpp7 || error("inputs entry generated size-specific C++")
                 with_compiled(in_cpp) do f_in
                     in_s = abi_structs(in_cpp)
                     for m in (mr5, mr7)

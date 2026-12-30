@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.1.86
+
+- **A run can stop at a different check on the same draws.** The entries now require ReactiveKernelMethods
+  0.1.99 or later in the 0.1 series. This makes the split-chain ESS rule introduced in ReactiveKernelMethods
+  0.1.96 mandatory. Bulk and tail use the MCMCDiagnosticTools estimator with all available lags.
+  A counted chain needs ten stored draws before either ESS can pass. The R-hat checks
+  and their eight-draw eligibility rule are unchanged.
+- The low-mass check uses the same package's basic ESS on two halves with a 250-lag limit. The cutoff and
+  the rule for a constant series are unchanged.
+- **C++ and WebAssembly generation work with ReactiveKernelMethods 0.1.99.** Add and load
+  `ReactiveKernelsCpp` before generating sources. Exporting scalar `HalfCauchy` and `HalfNormal` priors
+  requires ReactiveKernelsDistributionKernels 0.1.58 or later in the 0.1 series.
+  The step now produces the declared Boolean vectors for
+  `arrived` and `inside`. The carried start checks the chart length at run time, so one binary can handle
+  different numbers of effects and start cold if yesterday's chart has the wrong length.
+  Rebuild all entries together. The checkpoint protection from 0.1.85 still applies.
+- The minimum ReactiveKernels version is 0.2.438, which corrects indexing by logical masks returned by
+  functions in a plate. The minimum ReactiveKernelsPPL version is 0.2.150.
+
 ## 0.1.85
 
 - **An unfinished chart run saved with ReactiveKernelMethods 0.1.91 to 0.1.98 is refused under 0.1.99,** which stores
@@ -14,9 +33,9 @@
   Emitted sources compute the same numbers.
 - ReactiveKernelMethods 0.1.99 writes C++ only where ReactiveKernelsCpp is loaded. With it, add that package to your
   project and load it before `online_wasm_sources`, `cpp_source` or `cpp_entry`.
-- Known gap: with ReactiveKernelMethods 0.1.99 the step entry cannot be written as C++ yet. The writer refuses a vector
-  of flags (`book`) whose type is not the declared one. Native runs are not affected. Write it with 0.1.93, which
-  `bench/env` pins.
+- In 0.1.85, ReactiveKernelMethods 0.1.99 could not write the step entry as C++ because the type of the flags
+  in `book` differed from the declared one. This affected code generation only. The 0.1.85 environment pinned
+  ReactiveKernelMethods 0.1.93. Version 0.1.86 fixes the flags.
 
 ## 0.1.84
 
