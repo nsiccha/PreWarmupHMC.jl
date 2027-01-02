@@ -11,12 +11,7 @@ using Statistics: cov, quantile
 const P_ONLINE = PreWarmupHMC
 include("psis_reference.jl")
 include("online_reference.jl")
-
-# Include signed zeros, NaN payloads, and unwritten tails of sampler buffers.
-online_same_bits(x::AbstractArray{Float64}, y::AbstractArray{Float64}) =
-    size(x) == size(y) && reinterpret(UInt64, vec(x)) == reinterpret(UInt64, vec(y))
-online_same_bits(x::Float64, y::Float64) = x === y
-online_same_bits(x, y) = isequal(x, y)
+include("online_bits.jl")
 
 function compare_owned_barrier(ext, E, seeds, before, state, report; stop = false)
     # Keep a snapshot only here. The chart driver gives up the old state.
@@ -798,7 +793,7 @@ end
             # The consuming call borrows alternating outputs. Feed them back
             # directly, then continue from a private checkpoint instead.
             let owned = Base.invokelatest(P_ONLINE.online_start, E, x0), ref = deepcopy(owned)
-                for k in (:KS, :KF, :WX, :WGX, :WS, :WLP, :WC)
+                for k in EXT_ONLINE.HISTORY_FIELDS
                     bad = merge(owned, NamedTuple{(k,)}((selectdim(owned[k], 1, 1:1),)))
                     @test_throws DimensionMismatch Base.invokelatest(P_ONLINE.online_coordinate!, E, seeds, bad)
                 end
