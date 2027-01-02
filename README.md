@@ -332,7 +332,9 @@ needs more than all the memory that looks available. The sampler reports the cho
 Targets with more than 64 coordinates outside cells now default to a compact chart. It uses projected slopes
 and a diagonal plus eight learned directions for the shared Gaussian. The fit still uses every coordinate.
 Regenerate emitted entries and refit older wide controls from saved draws. Since 0.1.84 the sampler writes schema 4
-checkpoints and also reads schema 3. It verifies the centre terms, assignments and dependency levels.
+checkpoints and also reads schema 3. To fill the new log-density store, resuming an unfinished schema-3 run
+evaluates the density once per stored draw. Finished saves keep their original chain selection.
+The sampler verifies the centre terms, assignments and dependency levels.
 Resume earlier schemas using the release that wrote them.
 An unfinished run also needs the NUTS tree layout it was saved with. ReactiveKernelMethods 0.1.91 and 0.1.99 changed that
 layout, so finish a run saved before either of them with the versions of both packages that saved it. A run that 0.1.84 or
@@ -381,18 +383,22 @@ Each half needs five draws, so with eight or nine stored draws per counted chain
 both ESS values are NaN. A check on those draws cannot end the run. The same draws may now pass at a different
 check than under the previous ESS rule.
 
-A chain can also settle in a minor mode, where it keeps as many draws as the others and never agrees with them. Since
-0.1.84 each check scores the counted chains and leaves out one whose region holds a negligible share of the posterior
-mass. The score is the chain's mean log density plus the log of the volume it covers. A chain is left out when it is
-more than `max_admitted_log_mass_gap` nats (default 25) and more than four combined standard errors below the best one.
-The run then ends on the others, logs a warning and reports the chain with `stuck_reason = :low_mass`.
+A chain can settle in a minor mode and keep as many draws as the others. Since 0.1.84 each check estimates
+the mass of the region each counted chain explores. It uses the common prefix of stored draws. The score adds
+the mean log density to a bias-corrected estimate of log volume from the marginal standard deviations.
 
-- Every chain's `log_mass`, `log_mass_se` and `reference_log_mass` are in `completion.chains`.
-- A check never leaves fewer chains than `min_completed`, or than half of them when it is not set. The run goes on instead.
-- A lagging chain does not count, so it is not judged and still holds the end.
-- The score ignores correlations between coordinates, so in a large, strongly correlated model it can leave out a real
-  mode. If the warning names a region that could be one, rerun with `max_admitted_log_mass_gap = Inf`, which keeps every
-  chain.
+- The reference is the highest score with a standard error. Without a reference, all chains pass the mass test.
+  A chain with an error is excluded only if its gap exceeds both `max_admitted_log_mass_gap` (default 25 nats)
+  and four combined standard errors. For a score without an error, exclude only when
+  `reference_log_mass - 4 * reference_log_mass_se - log_mass_ceiling` exceeds the cutoff.
+  Unscored chains pass this test.
+- If fewer than `min_completed` counted chains would remain, the check cancels all mass exclusions and tests
+  the original set. By default this safeguard uses half the requested chains rounded up. The final quorum
+  defaults to one. A lagging chain can still delay completion through the second R-hat test.
+- The exclusions apply to both R-hat tests, ESS, full confirmation and the results. Inspect
+  `completion.omitted_chain_indices` and `completion.chains[i]` for the scores and `stuck_reason = :low_mass`.
+  The sampler warns about these exclusions when it ends on evidence. The score ignores correlations and can
+  exclude a real mode. Set `max_admitted_log_mass_gap = Inf` to disable the mass test alone.
 
 Routine checks use up to `settings.capacity` draws per chain, keeping every second draw when full, then every
 fourth and so on. A passing subset can hide disagreement in the intervening draws. Before declaring success,
@@ -525,9 +531,10 @@ divergences: — common cut 9 of 60 (15.0%): first 20 draws of 3 counted chains,
 ```
 
 A high median means the chains share the problem. A high maximum over a low median points to single chains. A resumed
-run shows the line for its saved draws before its first call. A chain counts once it has kept 8 draws and at least half
-the median chain's number. Until then the line says there is no common cut. Both the cut and the counted chains can
-change between calls. The line does not stop the run: use `stop_requested` with `on_progress` for that.
+run shows the line for its saved draws before its first call. To count, a chain must pass the mass test and keep
+at least 8 draws and at least half the median chain's number. Without any counted chains the line reports no
+common cut. Both the cut and the counted chains can change between calls. To stop the run use `stop_requested`
+with `on_progress`.
 
 The sampler ignores observer return values and propagates observer errors. Keep observers quick. To request an
 early stop, use `stop_requested = () -> ...`, polled before each online step after setup. A Treebars interrupt
@@ -585,8 +592,8 @@ end
   `charted` says whether the run has a chart yet, and `refused` why the last one fitted was not
   taken (see [above](#a-run-without-a-chart)).
   `refit_at` is the last refit and `progress` the step's own fraction, 1 once learning has ended.
-  Losses that keep rising and a `moved_at` that keeps advancing mean the chains are still
-  travelling, and learning cannot end before `losses_needed` more segments.
+  Rising losses alone can satisfy the test for lack of improvement. Each advance of `moved_at`
+  restarts the count of clean losses. Learning can still reach the cap before the test passes.
 - During `:pooling`, inspect both `pool.metric` and `pool.step`. Each gives `reports`,
   `required` and `met`. For example, 32 step reports with 46 required means the step last
   moved at report 23. Another movement can raise the goal. A restart resets the step

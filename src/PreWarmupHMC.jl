@@ -139,11 +139,11 @@ stream directly or falling back to cold learning), and `step` (from a state to t
 `settings.rounds_per_batch` rounds, in learning as in the stream). No number of transitions or draws is preset: learning ends on its evidence
 (`settings.cap` ends learning that the evidence has not ended; then `learned` stays false), and the stream ends once
 the smallest bulk ESS and the smallest tail ESS over every coordinate of the chains that count reach `settings.ess`
-and the largest rank-normalized R-hat is below `settings.rhat` both for those chains and for all chains with at
-least eight kept draws. Checks occur at batch boundaries after each `settings.look` kept draws of the median chain.
-Either R-hat test can keep the stream running after both ESS targets pass. A counted chain in a region of negligible
-posterior mass is left out of both ([`online_step`](@ref)). The looks read at most
-`settings.capacity` kept draws a chain, thinned evenly once a chain has more ([`OnlineSettings`](@ref)).
+and the largest rank-normalized R-hat is below `settings.rhat` both for those chains and for all admitted chains
+with at least eight kept draws. Checks occur at batch boundaries after each `settings.look` kept draws of the median chain.
+Either R-hat test can keep the stream running after both ESS targets pass. See [`online_step`](@ref) for mass
+admission. Checks read at most `settings.capacity` kept draws per chain, thinned evenly once a chain has more
+([`OnlineSettings`](@ref)).
 
 The chart learned is of the chart family `family` (a [`ChartFamily`](@ref)). By default it is
 [`default_family`](@ref)'s: the few-directions chart ([`FewChartFamily`](@ref)) when a cell is coupled (`coupled =
@@ -195,9 +195,9 @@ calls use. See the package extension. It exists once ReactiveKernelMethods and R
 See [`chart_memory`](@ref) for sizing. The estimate is checked before preparing the entries. Read
 `entries.rows` for the effective pooled window and `entries.memory` for the estimate. The budget covers a
 sampling run even when the caller uses only the saved-draw scoring entries. In one state, positions and
-gradients alone use `16 * dimension(t) * entries.rows` bytes. The separate kept-draw store uses
-`8 * dimension(t) * chains * settings.capacity` bytes. The trees pin one chart per chain, independent of
-the window. Several states and workspaces coexist.
+gradients alone use `16 * dimension(t) * entries.rows` bytes. The separate kept-draw store holds a position
+and a log density per draw, using `8 * (dimension(t) + 1) * chains * settings.capacity` bytes.
+The trees pin one chart per chain, independent of the window. Several states and workspaces coexist.
 
 With `groups = true` the result also holds, in `groups`, two entries that run the chains in groups:
 [`online_group`](@ref) steps any of the chains from one barrier to the next, and [`online_coordinate`](@ref) does the
@@ -504,21 +504,22 @@ The full chart needs 32 training rows for [`EffectChartFamily`](@ref) or `2 (1 +
 On small samples a ridge shrinks the slopes on shared values, and the shared Gaussian fit shrinks its input covariances toward their diagonals. The chart
 is accepted only if its loss on the newest segment is no larger than the benchmark's. The winner's loss informs learning.
 
-The stream ends on its evidence: the chains that count (at least half the median number of kept draws, and 8) reach
-`settings.ess` in bulk and tail ESS with R-hat below `settings.rhat`, and every chain with at least 8 kept draws, counted
-or not, agrees with them (their R-hat, each cut to the fewest, is below `settings.rhat` too). A chain left out for
-lagging therefore holds the end until its draws agree; one still warming up, with fewer than 8, does not.
+At each check, start with chains that have kept at least eight draws and at least half the median number.
+Estimate the posterior mass each explores from their common prefix of stored draws. A finite score requires
+more than ten stored draws and variation in every coordinate. `state.log_mass` adds mean log density to the
+bias-corrected sum of log marginal standard deviations. `state.log_mass_se` gives its standard error and
+`state.log_mass_ceiling` an upper bound (`NaN` for unavailable values). The estimate ignores correlations.
 
-Before those tests each look leaves out the counted chains whose region holds a negligible share of the posterior mass,
-such as a minor mode a chain cannot leave: it keeps as many draws as the others and would never agree with them. The
-score `state.log_mass` is the mean log density of the chain's stored draws plus the log of their volume, the sum of
-the log marginal standard deviations. Its standard error is `state.log_mass_se`, and `state.log_mass_ceiling` is the
-highest score any weighting of the draws could give (`NaN` where the draws give none). A chain is left out
-(`state.low_mass`) when it is more than `max_admitted_log_mass_gap` nats and more than four combined standard errors
-below the best score with an error. A chain without an error is read at its ceiling. No chain is left out where fewer
-than `min_counted` would remain. `Inf` switches the check off, and a chain that does not count is never judged. The rule
-is WarmupHMC's for its `max_admitted_log_mass_gap`. It ignores correlations between coordinates. With carried draws that
-count (below) no chain is judged.
+The highest score with an error is the reference. Without one, no chain is excluded for mass. With an error,
+a chain's gap below the reference must exceed both `max_admitted_log_mass_gap` nats and four combined standard
+errors to exclude it. For a score without an error, subtract four reference errors and the chain's ceiling
+from the reference score. Exclude only if the difference exceeds the cutoff. Unscored chains pass this test.
+If fewer than `min_counted` chains would remain, cancel all exclusions for this check. `state.low_mass` flags
+the exclusions. A cutoff of `Inf` or positive `ess_carried` skips the mass test.
+
+The stream ends on evidence when the remaining counted chains reach `settings.ess` in both bulk and tail ESS
+with R-hat below `settings.rhat`, and R-hat is also below that threshold for all admitted chains with at least
+eight kept draws. Each set uses its shortest prefix. A lagging chain can therefore delay the end.
 
 Standalone entries apply these tests to the bounded store. The chart sampler in WarmupHMC keeps the full
 history and sets `defer_thinned = true`. With this option a passing check at `state.kstride > 1` leaves the

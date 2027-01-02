@@ -9,24 +9,22 @@
 
 The settings of the warm-up, with their defaults. No warm-up count is set:
 
-- learning ends when the loss on held-out draws levels off ([`online_ending`](@ref), `flat_segments`, `flat_tol`),
-  shared positions and gradients are stable across chains, and every chain is in the bulk: within `bulk * sqrt(d / 2)`
-  of the upper quartile of the chains' log densities. Or learning has waited for the others as long again as the
-  evidence took: a chain that cannot move is then left to the stream, which counts a chain only once it has ended its
-  warm-up in the bulk. The clock starts once more than half of the chains are in the bulk, or once fewer, but at
-  least two, have been there for as long again as it took their number to form;
-- then one stream of batched-nuts' warm-up without a budget settles one step size within a factor `tolerance`, ends
-  warm-up chain by chain and yields the kept draws. The chains that count have at least half the median number, cut to
-  the shortest of them. The stream is looked at every `rounds_per_batch` rounds;
-- a chart still improving after `cap` transitions is frozen as it is, the run is reported as not settled, and the
-  stream follows as always.
+- Learning watches for improvement in held-out loss ([`online_ending`](@ref), `flat_segments`, `flat_tol`).
+  Even rising losses can satisfy the test. A shift in shared positions or gradients resets the evidence.
+  Chains in the bulk are within `bulk * sqrt(d / 2)` of the upper quartile of the chains' log densities.
+  The clock starts once more than half the chains are in the bulk, or once a smaller group of at least two
+  has held its count for as long as that count took to form. A chain outside the bulk gives learning extra
+  time. Learning can end without accepting a chart.
+- Reaching `cap` first freezes the current chart with `learned = false`. Either way the stream follows.
+- The stream settles a shared step size within a factor `tolerance` and ends warm-up chain by chain in the
+  bulk. A chain needs at least eight kept draws and at least half the median number to count. See
+  [`online_step`](@ref) for the mass test and the common prefix used for diagnostics.
 
 The chart learns from the draws at or above the learning edge: with `learn = :bulk` (the default) the edge of the
 bulk, with `learn = :band` the arrival edge ([`arrival_band`](@ref) below the upper quartile).
 
-`ending`, `warm`, `final` and `draws` have no effect. They belonged to a second warm-up loop that 0.1.79 removed. The
-fields stay because a saved run (`checkpoint_dir`) holds this struct field by field, and could not be read without
-them. [`online_entries`](@ref) accepts only `ending = :evidence`.
+[`online_entries`](@ref) requires `ending = :evidence` and ignores `warm`, `final` and `draws`.
+These fields remain in the saved settings for checkpoint compatibility after the removal of the second loop in 0.1.79.
 
 A draw is learned from while it is among the latest share `keep` of the transitions so far, with weight
 `(s / now)^forget` for a draw made at transition `s`. Once more than half of the chains are in the bulk, draws made before that are no longer learned from. The newest segment is held out to score the fit.
@@ -51,7 +49,7 @@ The resumable entries ([`online_entries`](@ref)) check the stream at batch bound
 median chain. The standard rule requires the minimum bulk and tail effective sample sizes (ESS) across coordinates
 of the counted chains to reach `ess`. Each chain is split in two for ESS, so at least ten stored draws per counted
 chain are needed. The maximum rank-normalized R-hat must also fall below `rhat` for those chains,
-then for all chains with at least eight kept draws. Lowering `ess` alone may save no draws. For a smoke test only,
+then for all admitted chains with at least eight kept draws. Lowering `ess` alone may save no draws. For a smoke test only,
 `default_settings(t; chains = 4, ess = 40.0, rhat = 1.05)` accepts weaker agreement than the default 1.01.
 Neither setting limits elapsed time. See [`online_step`](@ref) for stopping early.
 
